@@ -37,8 +37,7 @@ use std::sync::{Arc, Mutex};
 fn param_str(params: &Value, key: &str) -> Result<String> {
     params
         .get(key)
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+        .and_then(|v| v.as_str())        .map(|s| s.to_string())
         .ok_or_else(|| anyhow!("missing {key}"))
 }
 
@@ -52,6 +51,43 @@ fn parse_serve_token(value: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// `fetch_models` RPC: list the model ids of the configured (or supplied)
+/// endpoint so the settings dialog can offer a dropdown instead of free text.
+///
+/// The credential is resolved inside this host process and only ever travels as
+/// a bearer header; the error strings handed back to the renderer never contain
+/// it.  Deliberately **not** in `allowed_lan_method`: a tablet must not be able
+/// to point the desktop credential at an arbitrary external address.
+fn fetch_models(lib: &Arc<Library>, params: &Value) -> Result<Value> {
+    let config = lib.gateway_config();
+    let base_url = params
+        .get("base_url")
+        .or_else(|| params.get("upstream"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| config.as_ref().map(|config| config.upstream.clone()))
+        .ok_or_else(|| anyhow!("缺少 API 地址：请先填写 Base URL"))?;
+    let bearer = params
+        .get("api_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| config.as_ref().map(|config| config.api_key.clone()).filter(|key| !key.is_empty()))
+        .or_else(|| std::env::var("MOONLIGHT_UPSTREAM_KEY").ok().filter(|key| !key.trim().is_empty()))
+        .ok_or_else(|| anyhow!("缺少 API Key：请先填写 API Key"))?;
+    let timeout_ms = params
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .filter(|value| (500..=30_000).contains(value))
+        .unwrap_or(8_000);
+    let base_url = engine::normalize_upstream(&base_url)?;
+    let models = engine::fetch_models(&base_url, &bearer, std::time::Duration::from_millis(timeout_ms))?;
+    Ok(json!({"models": models, "base_url": base_url}))
 }
 
 /// Strict LAN RPC policy (BUG-05 §1).
@@ -350,7 +386,7 @@ fn executor_for(method: &str) -> Option<Executor> {
     match method {
         // 网络往返为主、不写本地库（`explain` 只把问答结果追加进 chats）。
         "explain" | "translate_text" | "ai_digest" | "claim_verify" | "organize_plan" | "synthesis_matrix" | "translation_probe" | "refresh_citations"
-        | "refresh_metadata" | "check_babeldoc" => Some(Executor::Network),
+        | "refresh_metadata" | "check_babeldoc" | "fetch_models" => Some(Executor::Network),
         // 会批量写库或搬运大文件的本地重任务，必须串行。
         "import_pdfs" | "zotero_import" | "zotero_api_import" | "export"
         | "backup_create" | "backup_restore" => Some(Executor::LocalWrite),
@@ -580,6 +616,9 @@ fn dispatch(lib: &Arc<Library>, method: &str, params: &Value) -> Result<Value> {
             &param_str(params, "paper_id")?,
             params.get("pages").and_then(|v| v.as_str()).map(|s| s.to_string()),
             params.get("version_id").and_then(Value::as_str).map(str::to_string),
+            // Whole-document 深度思考 opt-in (default off: translation is
+            // latency-critical).  The job row keeps the choice for a retry.
+            params.get("thinking").and_then(Value::as_bool).unwrap_or(false),
         ),
         "cancel_job" => {
             lib.cancel_job(&param_str(params, "job_id")?)?;
@@ -645,6 +684,12 @@ fn dispatch(lib: &Arc<Library>, method: &str, params: &Value) -> Result<Value> {
         // headless transports (quick explain, digest, LAN tablet bridge) that
         // call `explain`/`ai_digest` without going through the AI service.
         "set_chat_model" => lib.set_chat_model(params["model"].as_str().unwrap_or("")),
+        // § C02: persisted Q&A thinking policy (desktop + tablet share it).
+        "set_chat_thinking" => lib.set_chat_thinking(params["enabled"].as_bool().unwrap_or(true)),
+        // § C01: model list for the settings dialog.  Host-only on purpose:
+        // a tablet must never be able to probe an arbitrary external address
+        // with the desktop credential (see `allowed_lan_method`).
+        "fetch_models" => fetch_models(lib, params),
         "ai_cancel" => {
             let request_id = param_str(params, "request_id")?;
             Ok(json!({"ok": true, "cancelled": lib.cancel_ai(&request_id)}))
@@ -699,6 +744,8 @@ fn dispatch(lib: &Arc<Library>, method: &str, params: &Value) -> Result<Value> {
                     stream.as_ref(),
                     // §3.4.3 画布框选裁剪出的 `data:image/...` DataURL；缺省为纯文字问答。
                     params.get("image_data_url").and_then(Value::as_str),
+                    // § C02：平板/桌面都可逐条指定本轮是否深度思考；缺省读持久化策略。
+                    params.get("thinking").and_then(Value::as_bool),
                 );
                 if let Some(stream) = stream.as_ref() { lib.end_ai_request(&stream.request_id); }
                 result
@@ -815,6 +862,67 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn thinking_rpcs_round_trip_through_dispatch() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("moonlight-main-thinking-{}-{stamp}", std::process::id()));
+        let lib = Library::new(&root).unwrap();
+
+        // § C01: the model list is a network round trip but stays host-only.
+        assert!(matches!(executor_for("fetch_models"), Some(Executor::Network)));
+        assert!(!allowed_lan_method("fetch_models"), "a tablet must not probe external addresses");
+        assert!(!allowed_lan_method("set_chat_thinking"), "the thinking policy is a desktop setting");
+
+        // § C02: the policy is persisted and defaults back to on.
+        assert_eq!(
+            dispatch(&lib, "set_chat_thinking", &json!({"enabled": false})).unwrap(),
+            json!({"ok": true, "chat_thinking": false})
+        );
+        assert!(!lib.chat_thinking());
+        assert_eq!(
+            dispatch(&lib, "set_chat_thinking", &json!({})).unwrap(),
+            json!({"ok": true, "chat_thinking": true}),
+            "a missing flag means enabled"
+        );
+        assert!(lib.chat_thinking());
+
+        // § C08: `ai_save` persists the streamed chain of thought and `ai_history`
+        // reads it back.
+        lib.conn().execute("INSERT INTO papers(id,title,authors,imported_at,updated_at) VALUES('p','Paper','',0,0)", []).unwrap();
+        dispatch(
+            &lib,
+            "ai_save",
+            &json!({
+                "paper_id": "p",
+                "question": "为什么？",
+                "answer": "因为注意力 [1]",
+                "reasoning": "先核对原文，再给出结论。",
+                "sources": [{"n": 1, "page": 0}],
+                "kind": "ask",
+                "model": "deepseek-flash"
+            }),
+        )
+        .unwrap();
+        let history = dispatch(&lib, "ai_history", &json!({"paper_id": "p"})).unwrap();
+        assert_eq!(history[0]["answer"], json!("因为注意力 [1]"), "{history}");
+        assert_eq!(history[0]["reasoning"], json!("先核对原文，再给出结论。"), "{history}");
+
+        // Without any endpoint/credential the RPC fails locally with an
+        // actionable message (never an HTTP spin).
+        if std::env::var("MOONLIGHT_UPSTREAM_KEY").map_or(true, |value| value.trim().is_empty()) {
+            let error = dispatch(&lib, "fetch_models", &json!({}))
+                .err()
+                .expect("fetch_models must need a configured endpoint")
+                .to_string();
+            assert!(error.contains("Base URL"), "{error}");
+        }
+        drop(lib);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// The LAN policy is an allowlist: a new RPC is private until it is added,
     /// and every host-path/process/credential/backup method stays host-only.
     #[test]
@@ -838,6 +946,7 @@ mod tests {
             "translation_probe", "check_babeldoc", "sync_configure", "sync_start", "sync_status",
             "sync_cancel", "sync_conflicts", "sync_resolve", "shutdown", "purge_paper",
             "empty_trash", "bulk_purge", "set_categories", "set_tags", "set_chat_model",
+            "set_chat_thinking", "fetch_models",
             "refresh_metadata", "refresh_citations", "ping", "",
         ];
         for method in host_only {

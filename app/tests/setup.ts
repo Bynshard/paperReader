@@ -1,6 +1,13 @@
 import { afterEach, vi } from 'vitest';
 import { cleanup } from '@testing-library/react';
-afterEach(() => { cleanup(); localStorage.clear(); vi.restoreAllMocks(); });
+afterEach(() => {
+  cleanup();
+  // The provider-less ConfirmDialog fallback mounts its own root; never let a
+  // dialog outlive the test that opened it.
+  document.querySelectorAll('[data-confirm-fallback]').forEach((host) => host.remove());
+  localStorage.clear();
+  vi.restoreAllMocks();
+});
 Object.defineProperty(HTMLElement.prototype, 'offsetHeight', { configurable: true, get() { return 600; } });
 Object.defineProperty(HTMLElement.prototype, 'offsetWidth', { configurable: true, get() { return 900; } });
 Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get() { return 600; } });

@@ -1,6 +1,8 @@
 # Windows 测试包与 GitHub CI
 
-CI 构建 Windows x64（ZIP + MSI）和 Android 平板 APK，触发方式为每次 push、pull request，以及 Actions 中手动运行。编译、测试和打包均在 GitHub 的 Windows Server 2025 / Ubuntu runner 执行，本地无需运行构建。首次远端 Windows 流水线已通过，包含打包后桌面测试。
+CI 构建 Windows x64（ZIP + MSI）和 Android 平板 APK，触发方式为 **main 分支 push、`v*` 标签和手动运行**；文档/产物目录的 push 不会触发。编译和打包在 GitHub 的 Windows Server 2025 / Ubuntu runner 执行，本地无需运行构建。
+
+> 为节省 GitHub Actions 免费额度，安装包工作流**不再自动运行测试**。单元/集成测试改为手动的 **Tests (manual)** 工作流（Actions → Tests (manual) → Run workflow），或按文末命令在本地/发布前执行。
 
 ## 下载和使用
 
@@ -17,6 +19,7 @@ ZIP 同时提供 SHA-256 文件与构建清单。每次包的文件名包含项�
 ## 可以测试的功能
 
 - 导入 PDF、去重、检索、排序、编辑元数据、分类与标签、笔记。
+- 原生菜单栏为中文（文件/编辑/视图/窗口/帮助），含打开论文库目录、缩放、全屏、开发者工具与“关于”；标题栏与窗体菜单不再出现 Electron 默认英文项。
 - PDF 阅读、文本选区、划线批注、重启后保存状态。
 - 在“设置与状态”点击“通过浏览器登录 Codex”，完成认证后选择“Codex 账号额度”，测试问答、总结、选段翻译、停止生成和回答保存。
 - 任务中心、完整备份、恢复到新库。
@@ -25,20 +28,24 @@ ZIP 同时提供 SHA-256 文件与构建清单。每次包的文件名包含项�
 
 实际论文库路径在“设置与状态”中查看。先使用测试论文库，体验和迁移验证后再接管原库；恢复功能会创建新库并保留旧库。
 
-## CI 的检查与产物门槛
+## CI 的构建与产物门槛
 
-工作流为 `.github/workflows/validate.yml`，包含 Windows 与 Android 两个构建 job，标签发布 job 汇总两者：
+安装包工作流为 `.github/workflows/validate.yml`，包含 Windows 与 Android 两个构建 job，标签发布 job 汇总两者；自动测试不在其中：
 
 1. 安装 Node 22、Python 3.11、Rust 1.99.1；使用锁文件安装依赖。
-2. 在真实 Windows/MSVC 上运行 Rust 单元测试、React 测试和 Node 协议测试。
-3. 原生编译 Windows x64 核心，使用静态 CRT；不使用 Linux 交叉编译工具。
-4. 下载固定版本 rclone 和官方 Codex App Server，核验上游 SHA-256 以及解压后二进制哈希。
-5. 在中文临时路径测试真实 PDF 导入、去重、资料/标签/笔记、批注、正文检索、本地 AI 上下文、备份恢复和重启持久化。
-6. 生成带 ASAR 的 Windows ZIP，检查包内 PE 架构、必需文件与哈希，实际启动包内核心和 rclone。
-7. 解压发布 ZIP，在源码目录之外启动真实 `moonlight.exe`，测试资料编辑、PDF.js 渲染、实际离线 OCR、可选择文字层与索引，并初始化包内官方 Codex App Server、读取隔离的未登录状态。
-8. 使用 WiX Toolset 3 从已打包目录生成 MSI，校验文件大小与 SHA-256。
-9. Android job 安装 JDK 17、Android SDK 35、Gradle 8.9，构建 `android/` WebView 外壳的 debug APK 并生成 SHA-256。
-10. 上述检查全部成功，才上传 ZIP/MSI/APK。失败时保留 `windows-checks-运行编号` 中已有的 JSON 报告及截图；编译/单元测试日志见对应步骤。
+2. 原生编译 Windows x64 核心，使用静态 CRT；不使用 Linux 交叉编译工具。
+3. 使用缓存下载固定版本 rclone、官方 Codex App Server 和自包含 BabelDOC（缓存 `tools/windows`，源码/依赖哈希变化时重建）。
+4. 生成带 ASAR 的 Windows ZIP；配置证书时先签名 `moonlight.exe`/`moonlight-core.exe`，再压缩并计算校验和。
+5. 使用 WiX Toolset 3 从已打包目录生成 MSI；配置证书时签名 MSI 后再计算 SHA-256。
+6. Android job 安装 JDK 17、Android SDK 35、Gradle 8.9，构建 `android/` WebView 外壳；配置 keystore 时产出 release APK + AAB，否则 debug APK。
+7. 上述构建成功才上传 ZIP/MSI/APK/AAB。测试（Rust/Vitest/Node 协议）改由手动 **Tests (manual)** 工作流运行，避免每次安装包构建都消耗 Windows 分钟。
+
+手动测试工作流 `.github/workflows/tests.yml` 仅在 `workflow_dispatch` 触发，执行：
+
+```powershell
+cargo test --manifest-path core/Cargo.toml --release --locked --target x86_64-pc-windows-msvc
+npm --prefix app test
+```
 
 CI 不打开浏览器认证、不调用收费模型、不访问真实论文库或真实云账户。它不能替代你在 Windows 桌面上的人工体验、账户认证和真实服务验证。
 
@@ -46,15 +53,15 @@ Windows 测试中已避开 shell glob 和 `.cjs` shebang，原生 helper 与同�
 
 ## 如遇失败
 
-- CI 构建失败：查看第一个红色步骤，下载 `windows-checks`（若已生成），保留失败日志。
+- 构建失败：查看 Actions 中第一个红色步骤的日志；安装包工作流不再产出 `windows-checks` 诊断 artifact。
 - 软件启动或操作失败：记录对应 artifact 的运行编号、Windows 版本、触发步骤和错误提示。资料管理失败与“尚未配置全文翻译引擎”应分别记录。
-- 首次成功运行：[Windows build #1](https://github.com/Bynshard/paperReader/actions/runs/41289973781)。
+- 发布前需要回归时，手动运行 **Tests (manual)** 工作流或在本机执行测试命令。
 
 ## 发布新版本
 
-先将 `app/package.json`、锁文件及核心版本更新为一致的版本号，提交后推送对应的 `v版本号` 标签。标签触发完整 Windows + Android 构建和测试，全部通过后自动创建预发布 Release，上传 ZIP、MSI、APK、各自的 SHA-256 和构建清单；标签必须与包版本一致。普通分支提交仅上传 Actions artifact。
+先将 `app/package.json`、锁文件及核心版本更新为一致的版本号，提交后推送对应的 `v版本号` 标签。标签触发 Windows + Android 安装包构建，成功后自动创建预发布 Release，上传 ZIP、MSI、APK/AAB、各自 SHA-256 和构建清单；标签必须与包版本一致。普通 main 分支提交仅上传 Actions artifact。测试不会随标签自动运行，发布前请手动触发 **Tests (manual)** 或本地跑全套回归。
 
-APK 目前是 **debug 签名**的 WebView 外壳，用于内测侧载：正式发布到应用商店前需配置固定 release keystore、隐私政策/权限说明，并决定是否继续采用“连接桌面 LAN PWA”的形态。签名、分发与独立 Android 客户端路线见 [SIGNING_AND_ANDROID_DISTRIBUTION.md](SIGNING_AND_ANDROID_DISTRIBUTION.md)。
+APK 默认是 debug 签名的 WebView 外壳；配置 `ANDROID_KEYSTORE_*` secrets 后为 release 签名 APK + AAB。正式商店分发仍需隐私政策/权限说明，并评估 WebView 外壳的审核风险。签名、分发与独立 Android 客户端路线见 [SIGNING_AND_ANDROID_DISTRIBUTION.md](SIGNING_AND_ANDROID_DISTRIBUTION.md)。
 
 Windows 代码签名：配置 `WINDOWS_SIGN_PFX_BASE64` / `WINDOWS_SIGN_PFX_PASSWORD` 后，CI 会签名 `moonlight.exe`、`moonlight-core.exe` 与 MSI；未配置时自动跳过并产出未签名测试包。公共 CA 的 HSM/EV 证书建议接 SignPath/Azure Trusted Signing。
 

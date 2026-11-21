@@ -1,5 +1,21 @@
 const { contextBridge, ipcRenderer, webUtils } = require("electron");
 
+/**
+ * Only ids and small, validated option objects cross this bridge.  File paths
+ * are resolved by the main process from a paper/version id, so the renderer can
+ * never point an export/reveal at an arbitrary location.
+ */
+const pdfTarget = (input) => {
+  const source = input && typeof input === "object" ? input : {};
+  const text = (value) => (typeof value === "string" && value.trim() ? value.trim() : undefined);
+  return {
+    paperId: text(source.paperId),
+    kind: source.kind === "source" ? "source" : "translated",
+    versionId: text(source.versionId),
+    defaultName: text(source.defaultName),
+  };
+};
+
 contextBridge.exposeInMainWorld("moonlight", {
   call: (method, params, timeoutMs) => ipcRenderer.invoke("api:call", { method, params, timeoutMs }),
   pickPdfs: () => ipcRenderer.invoke("dialog:pick-pdfs"),
@@ -7,6 +23,10 @@ contextBridge.exposeInMainWorld("moonlight", {
   importIdentifier: (input) => ipcRenderer.invoke("dialog:import-identifier", { input }),
   getPathForFile: (file) => webUtils.getPathForFile(file),
   readPdf: (paperId, kind, versionId) => ipcRenderer.invoke("pdf:bytes", { paperId, kind, versionId }),
+  // 导出译文/原文 PDF（另存新路径）与在文件管理器中定位版本文件。
+  exportPdf: (input) => ipcRenderer.invoke("pdf:export", pdfTarget(input)),
+  revealVersion: (input) => ipcRenderer.invoke("pdf:reveal", pdfTarget(input)),
+  exportAnnotatedPdf: (input) => ipcRenderer.invoke("pdf:exportAnnotated", pdfTarget(input)),
   pickDirectory: () => ipcRenderer.invoke("dialog:pick-directory"),
   revealAttachment: (paperId, fileId) => ipcRenderer.invoke("attachment:reveal", { paperId, fileId }),
   syncSettings: () => ipcRenderer.invoke('sync:settings'),

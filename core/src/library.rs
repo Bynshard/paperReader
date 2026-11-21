@@ -70,7 +70,7 @@ CREATE TABLE IF NOT EXISTS annotations (
 CREATE TABLE IF NOT EXISTS jobs (
   id TEXT PRIMARY KEY, paper_id TEXT NOT NULL, status TEXT NOT NULL, pages TEXT,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, error TEXT, output_version_id TEXT,
-  source_version_id TEXT
+  source_version_id TEXT, thinking INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS zotero_map (
   item_key TEXT PRIMARY KEY, paper_id TEXT NOT NULL, imported_at INTEGER NOT NULL
@@ -78,7 +78,7 @@ CREATE TABLE IF NOT EXISTS zotero_map (
 CREATE TABLE IF NOT EXISTS chats (
   id TEXT PRIMARY KEY, paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
   kind TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL, sources TEXT NOT NULL,
-  model TEXT, created_at INTEGER NOT NULL
+  model TEXT, created_at INTEGER NOT NULL, reasoning TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_categories_paper ON paper_categories(category_id, paper_id);
 CREATE INDEX IF NOT EXISTS idx_tags_paper ON paper_tags(tag_id, paper_id);
@@ -97,7 +97,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, appli
 "#;
 
 /// Bump whenever a migration in [`apply_migrations`] is added.
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 /// Upper bound for expanding a `--pages` selector into a page map.  A selector
 /// is user input (or an engine argument), so an absurd range like `1-99999999`
@@ -170,6 +170,13 @@ pub struct GatewayConfig {
     pub api_key: String,
     pub qps: u32,
     pub babeldoc: String,
+    /// Provider preset (`"deepseek" | "openai" | "custom"`).  Drives the
+    /// loopback gateway's `ApiDialect` so a DeepSeek key gets the DeepSeek
+    /// `thinking` wire format.
+    pub preset: String,
+    /// Q&A thinking policy (default `true`): translation always answers with
+    /// thinking off, while the reader's questions opt into deep reasoning.
+    pub chat_thinking: bool,
 }
 
 pub struct Library {
@@ -177,7 +184,7 @@ pub struct Library {
     root: PathBuf,
     _lock: Option<fs::File>,
     pub(crate) maintenance: Mutex<()>,
-    translation_tx: std::sync::mpsc::SyncSender<(String,String,PathBuf,Option<String>,Option<String>)>,
+    translation_tx: std::sync::mpsc::SyncSender<(String,String,PathBuf,Option<String>,Option<String>,bool)>,
     conn: Mutex<Connection>,
     emitter: Mutex<Option<Emitter>>,
     gateway: Mutex<Option<Gateway>>,
@@ -467,6 +474,13 @@ fn apply_migrations(conn: &Connection, from: i64) -> Result<()> {
              CREATE INDEX IF NOT EXISTS idx_glossary_enabled ON glossary_terms(enabled, source);",
         )?;
     }
+    if from < 8 {
+        // G1 / C01-C02: per-job thinking switch and the streamed chain of
+        // thought of one answer.  Both are additive with a back-compatible
+        // default, so an existing v7 library keeps every row untouched.
+        ensure_column(conn, "jobs", "thinking", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(conn, "chats", "reasoning", "TEXT NOT NULL DEFAULT ''")?;
+    }
     Ok(())
 }
 
@@ -518,7 +532,7 @@ impl Library {
         // orphan one.  With the single-instance lock held it is safe to sweep.
         sweep_orphan_translation_dirs(root);
         conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_active_paper ON jobs(paper_id) WHERE status NOT IN ('completed','failed','cancelled'); CREATE INDEX IF NOT EXISTS idx_jobs_recent ON jobs(created_at DESC,id);")?;
-        let (translation_tx,translation_rx)=std::sync::mpsc::sync_channel::<(String,String,PathBuf,Option<String>,Option<String>)>(32);
+        let (translation_tx,translation_rx)=std::sync::mpsc::sync_channel::<(String,String,PathBuf,Option<String>,Option<String>,bool)>(32);
         let lib = Arc::new(Self {
             sync: crate::sync::Manager::default(),
             root: root.to_path_buf(),
@@ -533,9 +547,9 @@ impl Library {
         });
         let weak=Arc::downgrade(&lib);
         std::thread::Builder::new().name("translation-queue".into()).spawn(move||{
-            while let Ok((job,paper,source,pages,source_version_id))=translation_rx.recv(){
+            while let Ok((job,paper,source,pages,source_version_id,thinking))=translation_rx.recv(){
                 let Some(lib)=weak.upgrade() else {break};
-                engine::run_translation(lib,job,paper,source,pages,source_version_id);
+                engine::run_translation(lib,job,paper,source,pages,source_version_id,thinking);
             }
         })?;
         lib.seed_categories()?;
@@ -630,6 +644,38 @@ impl Library {
             .flatten()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
+    }
+
+    /// Q&A thinking policy (§ C02): `true` (the default) lets the reader's
+    /// questions use DeepSeek deep reasoning, while every translation path
+    /// stays hard-disabled for first-token latency.
+    ///
+    /// Stored in `app_settings` so a restart, the LAN tablet bridge and the
+    /// headless sidecar all resolve the same policy without Electron settings.
+    pub fn chat_thinking(&self) -> bool {
+        self.conn()
+            .query_row("SELECT value FROM app_settings WHERE key='chat_thinking'", [], |r| r.get::<_, String>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .map(|value| !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+            .unwrap_or(true)
+    }
+
+    /// Persist the Q&A thinking policy and return it in the RPC shape.
+    pub fn set_chat_thinking(&self, enabled: bool) -> Result<Value> {
+        {
+            let conn = self.conn();
+            conn.execute(
+                "INSERT OR REPLACE INTO app_settings(key,value) VALUES('chat_thinking',?)",
+                [if enabled { "1" } else { "0" }],
+            )?;
+        }
+        if let Some(mut config) = self.gateway_config() {
+            config.chat_thinking = enabled;
+            *self.gateway_config.lock().unwrap() = Some(config);
+        }
+        Ok(json!({"ok": true, "chat_thinking": enabled}))
     }
 
     // ---- glossary (FEAT-UX-03) -----------------------------------------
@@ -1525,7 +1571,11 @@ impl Library {
         Ok((id, if p.is_absolute() { p } else { self.root.join(p) }))
     }
 
-    pub fn start_translation(self: &Arc<Self>, paper_id: &str, pages: Option<String>, source_version_id: Option<String>) -> Result<Value> {
+    /// Queue one translation job.  `thinking=false` (the default for the
+    /// reader's selection and whole-document translation) keeps DeepSeek
+    /// reasoning off; `true` opts this job into deep reasoning and is also
+    /// stored on the job row so a retry can restore it.
+    pub fn start_translation(self: &Arc<Self>, paper_id: &str, pages: Option<String>, source_version_id: Option<String>, thinking: bool) -> Result<Value> {
         if self.gateway.lock().unwrap().is_none() {self.ensure_gateway()?;}
         // Fail before queueing a job when the translation kernel is missing, so
         // the user sees an actionable message instead of a background
@@ -1542,15 +1592,15 @@ impl Library {
             anyhow::ensure!(available,"回收站中的论文不能启动翻译");
             let active:i64=conn.query_row("SELECT count(*) FROM jobs WHERE paper_id=? AND status NOT IN ('completed','failed','cancelled')",[paper_id],|r|r.get(0))?;
             anyhow::ensure!(active==0,"该论文已有任务，请等待完成或先停止");
-            conn.execute("INSERT INTO jobs(id,paper_id,status,pages,created_at,updated_at,source_version_id) VALUES(?,?,?,?,?,?,?)",params![job_id,paper_id,"queued",pages,now_ms(),now_ms(),source_id])?;
+            conn.execute("INSERT INTO jobs(id,paper_id,status,pages,created_at,updated_at,source_version_id,thinking) VALUES(?,?,?,?,?,?,?,?)",params![job_id,paper_id,"queued",pages,now_ms(),now_ms(),source_id,if thinking {1} else {0}])?;
         }
         self.cancels.lock().unwrap().insert(job_id.clone(),Arc::new(AtomicBool::new(false)));
-        if self.translation_tx.try_send((job_id.clone(),paper_id.into(),src,pages,Some(source_id))).is_err(){
+        if self.translation_tx.try_send((job_id.clone(),paper_id.into(),src,pages,Some(source_id),thinking)).is_err(){
             self.set_job_status(&job_id,"failed",Some("翻译队列已满，请稍后重试"),None);
             self.clear_cancel(&job_id);
             return Err(anyhow!("翻译队列已满，请稍后重试"));
         }
-        Ok(json!({"job_id":job_id}))
+        Ok(json!({"job_id":job_id,"thinking":thinking}))
     }
 
     pub fn cancel_job(&self, job_id: &str) -> Result<()> {
@@ -1605,13 +1655,14 @@ impl Library {
     pub fn get_job(&self, job_id: &str) -> Result<Value> {
         let conn = self.conn();
         let row = conn
-            .query_row("SELECT j.id,j.paper_id,j.status,j.pages,j.created_at,j.updated_at,j.error,j.output_version_id,j.source_version_id,p.title FROM jobs j LEFT JOIN papers p ON p.id=j.paper_id WHERE j.id=?", params![job_id], |r| {
+            .query_row("SELECT j.id,j.paper_id,j.status,j.pages,j.created_at,j.updated_at,j.error,j.output_version_id,j.source_version_id,p.title,j.thinking FROM jobs j LEFT JOIN papers p ON p.id=j.paper_id WHERE j.id=?", params![job_id], |r| {
                 Ok(json!({
                     "id": r.get::<_, String>(0)?, "paper_id": r.get::<_, String>(1)?, "status": r.get::<_, String>(2)?,
                     "pages": r.get::<_, Option<String>>(3)?, "created_at": r.get::<_, i64>(4)?, "updated_at": r.get::<_, i64>(5)?,
                     "error": r.get::<_, Option<String>>(6)?, "output_version_id": r.get::<_, Option<String>>(7)?,
                     "source_version_id": r.get::<_, Option<String>>(8)?,
                     "title": r.get::<_, Option<String>>(9)?,
+                    "thinking": r.get::<_, i64>(10).unwrap_or(0) != 0,
                 }))
             })
             .optional()?;
@@ -1727,14 +1778,25 @@ impl Library {
         if key.is_empty() {
             return Err(anyhow!("model credential is not configured"));
         }
-        let upstream = std::env::var("MOONLIGHT_UPSTREAM").unwrap_or_else(|_| "https://opencode.ai/zen/go/v1".into());
-        let model = std::env::var("MOONLIGHT_MODEL").unwrap_or_else(|_| "qwen3.8-flash".into());
+        let upstream = std::env::var("MOONLIGHT_UPSTREAM").unwrap_or_else(|_| "https://api.deepseek.com/v1".into());
+        let model = std::env::var("MOONLIGHT_MODEL").unwrap_or_else(|_| "deepseek-flash".into());
+        // Batch G4 fix: an older saved config (or a plain env override) may have
+        // no MOONLIGHT_PRESET.  Inferring "deepseek" from its absence injected
+        // DeepSeek-only `thinking` fields into OpenAI/relay/Ollama endpoints after
+        // a restart.  Only a real DeepSeek host may default to the DeepSeek dialect.
+        let preset = std::env::var("MOONLIGHT_PRESET")
+            .ok()
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| engine::infer_preset(&upstream).to_string());
         let config = GatewayConfig {
             upstream: upstream.clone(),
             model: model.clone(),
             api_key: key.clone(),
             qps: env_qps(),
             babeldoc: std::env::var("MOONLIGHT_BABELDOC_BIN").unwrap_or_default(),
+            preset: preset.trim().to_ascii_lowercase(),
+            chat_thinking: self.chat_thinking(),
         };
         self.apply_gateway(&config)?;
         *self.gateway_config.lock().unwrap() = Some(config);
@@ -1752,12 +1814,13 @@ impl Library {
     fn apply_gateway(&self, config: &GatewayConfig) -> Result<()> {
         let mut guard = self.gateway.lock().unwrap();
         match guard.as_mut() {
-            Some(gateway) => gateway.update(config.upstream.clone(), config.model.clone(), config.api_key.clone()),
+            Some(gateway) => gateway.update(config.upstream.clone(), config.model.clone(), config.api_key.clone(), config.preset.clone()),
             None => {
                 let gateway = engine::start_gateway(
                     config.upstream.clone(),
                     config.model.clone(),
                     config.api_key.clone(),
+                    config.preset.clone(),
                     self.root.join("model-usage.jsonl"),
                 )
                 .map_err(|err| anyhow!("模型网关启动失败：{err}"))?;
@@ -1804,6 +1867,10 @@ impl Library {
         let config = self.resolve_gateway_config(params)?;
         self.apply_gateway(&config)?;
         *self.gateway_config.lock().unwrap() = Some(config.clone());
+        // The dialog can flip the Q&A thinking policy in the same save.
+        if let Some(enabled) = params.get("chat_thinking").and_then(Value::as_bool) {
+            self.set_chat_thinking(enabled)?;
+        }
         // Hot-updating credentials must not drop the glossary constraint.
         self.sync_gateway_glossary();
         Ok(json!({
@@ -1812,6 +1879,8 @@ impl Library {
             "base_url": config.upstream,
             "qps": config.qps,
             "babeldoc": config.babeldoc,
+            "preset": config.preset,
+            "chat_thinking": config.chat_thinking,
         }))
     }
 
@@ -1826,15 +1895,16 @@ impl Library {
                 .filter(|value| !value.is_empty())
                 .map(str::to_string)
         };
-        let upstream = field("base_url")
-            .or_else(|| field("upstream"))
+        let explicit_upstream = field("base_url").or_else(|| field("upstream"));
+        let upstream = explicit_upstream
+            .clone()
             .or_else(|| current.as_ref().map(|config| config.upstream.clone()))
             .unwrap_or_else(|| {
-                std::env::var("MOONLIGHT_UPSTREAM").unwrap_or_else(|_| "https://opencode.ai/zen/go/v1".into())
+                std::env::var("MOONLIGHT_UPSTREAM").unwrap_or_else(|_| "https://api.deepseek.com/v1".into())
             });
         let model = field("model")
             .or_else(|| current.as_ref().map(|config| config.model.clone()))
-            .unwrap_or_else(|| std::env::var("MOONLIGHT_MODEL").unwrap_or_else(|_| "qwen3.8-flash".into()));
+            .unwrap_or_else(|| std::env::var("MOONLIGHT_MODEL").unwrap_or_else(|_| "deepseek-flash".into()));
         let api_key = field("api_key")
             .or_else(|| current.as_ref().map(|config| config.api_key.clone()).filter(|key| !key.is_empty()))
             .or_else(|| std::env::var("MOONLIGHT_UPSTREAM_KEY").ok().filter(|key| !key.is_empty()))
@@ -1852,7 +1922,37 @@ impl Library {
             Some(value) => value.trim().to_string(),
             None => current.as_ref().map(|config| config.babeldoc.clone()).unwrap_or_default(),
         };
-        Ok(GatewayConfig { upstream: engine::normalize_upstream(&upstream)?, model, api_key, qps, babeldoc })
+        // `provider_preset` is the Electron settings key (G2); `preset` is the
+        // shorter wire name used by the sidecar and the tests.
+        //
+        // Batch G4 fix: when the caller changes the endpoint without an explicit
+        // preset (older renderer, direct RPC user, "test connection" before the
+        // first save), the preset is inferred from the *new* host instead of
+        // inheriting the previous "deepseek" and sending DeepSeek-only fields to
+        // an OpenAI/relay/Ollama endpoint.
+        let preset = field("preset")
+            .or_else(|| field("provider_preset"))
+            .or_else(|| {
+                explicit_upstream
+                    .as_deref()
+                    .map(|url| engine::infer_preset(url).to_string())
+            })
+            .or_else(|| current.as_ref().map(|config| config.preset.clone()))
+            .or_else(|| {
+                std::env::var("MOONLIGHT_PRESET")
+                    .ok()
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .filter(|value| !value.is_empty())
+            })
+            .unwrap_or_else(|| engine::infer_preset(&upstream).to_string())
+            .trim()
+            .to_ascii_lowercase();
+        let chat_thinking = params
+            .get("chat_thinking")
+            .and_then(Value::as_bool)
+            .or_else(|| current.as_ref().map(|config| config.chat_thinking))
+            .unwrap_or_else(|| self.chat_thinking());
+        Ok(GatewayConfig { upstream: engine::normalize_upstream(&upstream)?, model, api_key, qps, babeldoc, preset, chat_thinking })
     }
 
     /// Minimal chat/completions probe with the current or supplied configuration.
@@ -1875,7 +1975,7 @@ impl Library {
         };
         // An unsaved edit in the settings dialog is probed directly: testing a
         // connection must never replace the live gateway.
-        Ok(engine::probe_url(&config.upstream, &config.api_key, &config.model, timeout))
+        Ok(engine::probe_url(&config.upstream, &config.api_key, &config.model, Some(&config.preset), timeout))
     }
 
     /// Locate BabelDOC: saved path first, then MOONLIGHT_BABELDOC_BIN, then PATH.
@@ -2149,7 +2249,7 @@ mod gateway_tests {
         let first_gateway_url = gateway.base_url.clone();
         let first_gateway_token = gateway.token.clone();
         assert_eq!(
-            engine::chat(&gateway, vec![json!({"role": "user", "content": "ping"})], 0.0).unwrap(),
+            engine::chat(&gateway, vec![json!({"role": "user", "content": "ping"})], 0.0, crate::engine::ThinkingMode::Disabled).unwrap(),
             "first"
         );
         {
@@ -2168,7 +2268,7 @@ mod gateway_tests {
         lib.reload_gateway(&json!({"base_url": second.base_url, "model": "academic-v2", "api_key": "second-key", "qps": 5}))
             .unwrap();
         assert_eq!(
-            engine::chat(&gateway, vec![json!({"role": "user", "content": "ping"})], 0.0).unwrap(),
+            engine::chat(&gateway, vec![json!({"role": "user", "content": "ping"})], 0.0, crate::engine::ThinkingMode::Disabled).unwrap(),
             "second",
             "the pre-reload client must keep using the same live listener"
         );
@@ -2177,7 +2277,7 @@ mod gateway_tests {
         assert_eq!(gateway.token, first_gateway_token, "热更新不得轮换网关 token（否则进行中的翻译会 401）");
         assert_eq!(gateway.model, "academic-v2");
         assert_eq!(
-            engine::chat(&gateway, vec![json!({"role": "user", "content": "ping"})], 0.0).unwrap(),
+            engine::chat(&gateway, vec![json!({"role": "user", "content": "ping"})], 0.0, crate::engine::ThinkingMode::Disabled).unwrap(),
             "second"
         );
         let seen = second.seen.lock().unwrap();
@@ -2617,7 +2717,7 @@ mod gateway_tests {
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
         let upstream = fake_upstream(200, "ok", Duration::ZERO);
         lib.reload_gateway(&json!({"base_url": upstream.base_url, "model": "academic-test", "api_key": "fixture-key", "babeldoc": fake.to_string_lossy()})).unwrap();
-        let job_id = lib.start_translation(&paper_id, None, Some(supplement_id.clone())).unwrap()["job_id"].as_str().unwrap().to_string();
+        let job_id = lib.start_translation(&paper_id, None, Some(supplement_id.clone()), false).unwrap()["job_id"].as_str().unwrap().to_string();
         let mut status = String::new();
         for _ in 0..200 {
             let job = lib.get_job(&job_id).unwrap();
@@ -2809,6 +2909,164 @@ mod gateway_tests {
         let too_long = "m".repeat(201);
         assert!(reopened.set_chat_model(&too_long).is_err(), "a model name is capped at 200 characters");
         drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn chat_thinking_defaults_on_and_persists_across_restarts() {
+        let (lib, root) = temp_library();
+        assert!(lib.chat_thinking(), "Q&A thinking is on by default");
+        assert_eq!(lib.set_chat_thinking(false).unwrap(), json!({"ok": true, "chat_thinking": false}));
+        assert!(!lib.chat_thinking());
+        let stored: String = lib
+            .conn()
+            .query_row("SELECT value FROM app_settings WHERE key='chat_thinking'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, "0", "the policy lives in the library, not only in memory");
+        drop(lib);
+
+        let reopened = Library::new(&root).unwrap();
+        assert!(!reopened.chat_thinking(), "the policy survives a restart");
+        reopened.set_chat_thinking(true).unwrap();
+        assert!(reopened.chat_thinking());
+        // The settings dialog saves credentials and the policy in one call.
+        let saved = reopened
+            .reload_gateway(&json!({
+                "base_url": "http://127.0.0.1:1/v1",
+                "model": "deepseek-flash",
+                "api_key": "fixture-key",
+                "preset": "deepseek",
+                "chat_thinking": false
+            }))
+            .unwrap();
+        assert_eq!(saved["preset"], json!("deepseek"), "{saved}");
+        assert_eq!(saved["chat_thinking"], json!(false), "{saved}");
+        assert!(!reopened.chat_thinking(), "reload_gateway persists the policy");
+        if let Some(gateway) = reopened.gateway() {
+            gateway.shutdown();
+        }
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn deepseek_is_the_default_preset_and_model() {
+        let (lib, root) = temp_library();
+        let config = lib.resolve_gateway_config(&json!({"api_key": "fixture-key"})).unwrap();
+        assert_eq!(config.preset, "deepseek", "DeepSeek is the out-of-the-box preset");
+        assert!(config.chat_thinking, "Q&A thinking defaults to on");
+        if std::env::var("MOONLIGHT_UPSTREAM").map_or(true, |value| value.trim().is_empty()) {
+            assert_eq!(config.upstream, "https://api.deepseek.com/v1", "the official DeepSeek root");
+        }
+        if std::env::var("MOONLIGHT_MODEL").map_or(true, |value| value.trim().is_empty()) {
+            assert_eq!(config.model, "deepseek-flash", "DeepSeek V4.1-Flash is the default model");
+        }
+        // An explicit preset wins over the default.
+        let openai = lib
+            .resolve_gateway_config(&json!({
+                "api_key": "fixture-key",
+                "preset": "openai",
+                "base_url": "https://api.openai.com/v1",
+                "model": "gpt-test"
+            }))
+            .unwrap();
+        assert_eq!(openai.preset, "openai");
+        assert_eq!(openai.model, "gpt-test");
+        drop(lib);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Batch G4 regression: changing the endpoint without an explicit preset
+    /// must infer the dialect from the new host.  A stale saved "deepseek"
+    /// preset used to leak DeepSeek-only `thinking` fields into OpenAI/relay
+    /// endpoints after a restart or a "test connection" before saving.
+    #[test]
+    fn endpoint_change_without_preset_infers_the_dialect_from_the_host() {
+        let (lib, root) = temp_library();
+        let openai = lib
+            .resolve_gateway_config(&json!({
+                "api_key": "fixture-key",
+                "base_url": "https://api.openai.com/v1",
+                "model": "gpt-test"
+            }))
+            .unwrap();
+        assert_eq!(openai.preset, "custom", "OpenAI is an OpenAI-compatible preset");
+        let deepseek = lib
+            .resolve_gateway_config(&json!({
+                "api_key": "fixture-key",
+                "base_url": "https://api.deepseek.com/v1",
+                "model": "deepseek-flash"
+            }))
+            .unwrap();
+        assert_eq!(deepseek.preset, "deepseek");
+        // A previously saved DeepSeek preset stays authoritative for the same
+        // endpoint, but must not be inherited when the endpoint changes.
+        lib.reload_gateway(&json!({
+            "base_url": "https://relay.example/v1",
+            "model": "relay-model",
+            "api_key": "fixture-key",
+            "preset": "deepseek"
+        }))
+        .unwrap();
+        let same = lib.resolve_gateway_config(&json!({"model": "relay-model"})).unwrap();
+        assert_eq!(same.preset, "deepseek", "unchanged endpoint keeps the saved preset");
+        let relay = lib
+            .resolve_gateway_config(&json!({
+                "base_url": "http://127.0.0.1:11434/v1",
+                "model": "qwen3"
+            }))
+            .unwrap();
+        assert_eq!(relay.preset, "custom", "a new Ollama endpoint is not DeepSeek");
+        if let Some(gateway) = lib.gateway() {
+            gateway.shutdown();
+        }
+        drop(lib);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// G1 schema v7 -> v8: both new columns are additive and every existing row
+    /// (papers, jobs, chats) survives the upgrade with the documented defaults.
+    #[test]
+    fn schema_upgrade_from_v7_adds_thinking_and_reasoning_without_losing_rows() {
+        let root = std::env::temp_dir().join(format!("moonlight-schema-v8-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        {
+            let conn = Connection::open(root.join("library.db")).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            // Roll the fixture back to a real v7 file: no v8 columns, no v8 row.
+            conn.execute_batch(
+                "ALTER TABLE jobs DROP COLUMN thinking;\n\
+                 ALTER TABLE chats DROP COLUMN reasoning;\n\
+                 DELETE FROM schema_migrations WHERE version>=8;",
+            )
+            .unwrap();
+            assert!(!column_exists(&conn, "jobs", "thinking").unwrap(), "fixture must start at v7");
+            assert!(!column_exists(&conn, "chats", "reasoning").unwrap(), "fixture must start at v7");
+            conn.execute("INSERT INTO papers(id,title,authors,imported_at,updated_at) VALUES('p','Old Paper','',0,0)", []).unwrap();
+            conn.execute("INSERT INTO jobs(id,paper_id,status,pages,created_at,updated_at) VALUES('j','p','completed',NULL,1,2)", []).unwrap();
+            conn.execute("INSERT INTO chats(id,paper_id,kind,question,answer,sources,model,created_at) VALUES('c','p','ask','q','a','[]','m',3)", []).unwrap();
+            // The migration alone must add both columns.
+            apply_migrations(&conn, 7).unwrap();
+            assert!(column_exists(&conn, "jobs", "thinking").unwrap(), "v8 migration must add jobs.thinking");
+            assert!(column_exists(&conn, "chats", "reasoning").unwrap(), "v8 migration must add chats.reasoning");
+            let thinking: i64 = conn.query_row("SELECT thinking FROM jobs WHERE id='j'", [], |r| r.get(0)).unwrap();
+            assert_eq!(thinking, 0, "an old job defaults to thinking off");
+            let reasoning: String = conn.query_row("SELECT reasoning FROM chats WHERE id='c'", [], |r| r.get(0)).unwrap();
+            assert_eq!(reasoning, "", "an old answer keeps an empty chain of thought");
+        }
+        let lib = Library::new(&root).unwrap();
+        let version: i64 = lib.conn().query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let job = lib.get_job("j").unwrap();
+        assert_eq!(job["status"], json!("completed"), "old job rows survive the upgrade: {job}");
+        assert_eq!(job["thinking"], json!(false), "old jobs report thinking off: {job}");
+        assert_eq!(lib.get_paper("p").unwrap()["title"], json!("Old Paper"), "old papers survive the upgrade");
+        let history = crate::ai::history_on(&lib.conn(), "p").unwrap();
+        assert_eq!(history[0]["answer"], json!("a"), "old chat rows survive the upgrade");
+        assert_eq!(history[0]["reasoning"], json!(""), "old answers expose an empty reasoning field");
+        let backups = fs::read_dir(root.join("backups")).map(|items| items.count()).unwrap_or(0);
+        assert!(backups >= 1, "a pre-upgrade snapshot is taken");
+        drop(lib);
         fs::remove_dir_all(root).unwrap();
     }
 

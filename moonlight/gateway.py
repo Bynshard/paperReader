@@ -4,9 +4,10 @@ Why it exists
 -------------
 The desktop app must never hand the provider credential to the engine, the
 renderer or the command line.  The engine (BabelDOC) only speaks plain
-OpenAI, while the configured provider in this environment (OpenCode Zen)
-requires an extra ``x-opencode-session`` routing header and is faster when
-reasoning is disabled.  A tiny loopback gateway solves both, and doubles as
+OpenAI, while the configured provider (DeepSeek by default, or any
+OpenAI-compatible relay) needs a dialect translation and is far faster when
+reasoning is disabled for translation.  A tiny loopback gateway solves both, and
+doubles as
 
 * the place where token usage is accounted per request,
 * the ``fake`` provider used by fault-injection tests (no network, no cost),
@@ -18,8 +19,8 @@ here), never logs prompts or the upstream key.
 
 Run::
 
-    python -m moonlight.gateway --upstream https://opencode.ai/zen/go/v1 \\
-        --model qwen3.8-flash --key-env OPENCODE_GO_API_KEY --port 0
+    python -m moonlight.gateway --upstream https://api.deepseek.com/v1 \\
+        --model deepseek-flash --key-env DEEPSEEK_API_KEY --port 0
 
 It prints one JSON line ``{"event": "ready", "base_url": ...}`` on stdout.
 """
@@ -38,10 +39,18 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
 MAX_BODY = 8 * 1024 * 1024
+
+DISABLED_EFFORTS = {"none", "minimal", "disabled", "off", "false"}
+ENABLED_EFFORTS = {"low", "medium", "high", "enabled", "true"}
+DISABLED_HEADERS = {"disabled", "disable", "none", "off", "false"}
+ENABLED_HEADERS = {"enabled", "enable", "on", "true", "low", "medium", "high"}
+#: Fields DeepSeek rejects while thinking is enabled.
+SAMPLING_FIELDS = ("temperature", "presence_penalty", "frequency_penalty")
 
 
 class UsageLog:
@@ -74,11 +83,13 @@ class Gateway:
         session_id: str | None = None,
         request_timeout: float = 600.0,
         fake_sleep: float = 0.0,
+        preset: str | None = None,
     ):
         self.upstream = upstream.rstrip("/")
         self.model = model
         self.key = key
         self.provider = provider
+        self.preset = (preset or "").strip().lower()
         self.log = log or UsageLog(None)
         self.session_id = session_id or str(uuid.uuid4())
         self.request_timeout = request_timeout
@@ -98,23 +109,84 @@ class Gateway:
             headers["x-opencode-session"] = self.session_id
         return headers
 
-    def forward_chat(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    def dialect(self) -> str:
+        """Which upstream wire dialect this configuration speaks."""
+        if self.preset == "deepseek":
+            return "deepseek"
+        host = (urlsplit(self.upstream).hostname or "").lower()
+        if host == "deepseek.com" or host == "api.deepseek.com" or host.endswith(".deepseek.com"):
+            return "deepseek"
+        return "openai"
+
+    @staticmethod
+    def thinking_mode(payload: dict[str, Any], headers: dict[str, str] | None = None) -> str:
+        """Per-request thinking switch: header first, then the body fields.
+
+        The gateway serves BabelDOC and the reader concurrently, so this is
+        never read from a process-wide flag.
+        """
+        raw = ""
+        if headers:
+            for key, value in headers.items():
+                if str(key).lower() == "x-moonlight-thinking":
+                    raw = str(value)
+                    break
+        header = raw.strip().lower()
+        if header in DISABLED_HEADERS:
+            return "disabled"
+        if header in ENABLED_HEADERS:
+            return "enabled"
+        reasoning = payload.get("reasoning")
+        effort: Any = None
+        if isinstance(reasoning, dict):
+            effort = reasoning.get("effort")
+        elif isinstance(reasoning, str):
+            effort = reasoning
+        if not effort:
+            effort = payload.get("reasoning_effort")
+        effort = effort.strip().lower() if isinstance(effort, str) else ""
+        if effort in DISABLED_EFFORTS:
+            return "disabled"
+        if effort in ENABLED_EFFORTS:
+            return "enabled"
+        return "auto"
+
+    def prepare_body(self, payload: dict[str, Any], headers: dict[str, str] | None = None) -> dict[str, Any]:
+        """Translate one OpenAI-style payload into the configured dialect."""
+        body = dict(payload)
+        if self.model:
+            body["model"] = self.model
+        thinking = self.thinking_mode(payload, headers)
+        if self.dialect() == "deepseek":
+            # OpenAI-only switches are unknown fields on DeepSeek.
+            body.pop("reasoning", None)
+            body.pop("reasoning_effort", None)
+            if thinking == "disabled":
+                body["thinking"] = {"type": "disabled"}
+            elif thinking == "enabled":
+                body["thinking"] = {"type": "enabled"}
+                for field in SAMPLING_FIELDS:
+                    body.pop(field, None)
+        else:
+            # BabelDOC sends {"reasoning": {"effort": "none"}}; OpenAI-compatible
+            # relays only honour the flat ``reasoning_effort`` field.
+            reasoning = body.pop("reasoning", None)
+            if isinstance(reasoning, dict) and reasoning.get("effort"):
+                body.setdefault("reasoning_effort", reasoning["effort"])
+            elif isinstance(reasoning, str) and reasoning:
+                body.setdefault("reasoning_effort", reasoning)
+            if "opencode.ai" not in self.upstream and body.get("reasoning_effort") == "none":
+                body.pop("reasoning_effort", None)
+        return body
+
+    def forward_chat(
+        self, payload: dict[str, Any], headers: dict[str, str] | None = None
+    ) -> tuple[int, dict[str, Any]]:
         if self.provider == "fake":
             return self._fake(payload)
         if payload.get("stream"):
             return 400, {"error": {"message": "streaming is not supported by the gateway", "type": "unsupported"}}
-        body = dict(payload)
-        if self.model:
-            body["model"] = self.model
-        # BabelDOC sends {"reasoning": {"effort": "none"}.  OpenAI-compatible
-        # providers (including the configured OpenCode Go endpoint) only honour
-        # the flat ``reasoning_effort`` field; without the mapping every
-        # paragraph pays for hidden reasoning tokens and gets slower by ~20x.
-        reasoning = body.pop("reasoning", None)
-        if isinstance(reasoning, dict) and reasoning.get("effort"):
-            body.setdefault("reasoning_effort", reasoning["effort"])
-        elif isinstance(reasoning, str) and reasoning:
-            body.setdefault("reasoning_effort", reasoning)
+        body = self.prepare_body(payload, headers)
         started = time.time()
         try:
             resp = self.client.post(
@@ -147,6 +219,8 @@ class Gateway:
                 "elapsed_ms": int((time.time() - started) * 1000),
                 "messages": len(body.get("messages") or []),
                 "reasoning_effort": body.get("reasoning_effort"),
+                "thinking": body.get("thinking"),
+                "dialect": self.dialect(),
                 "usage": usage,
             }
         )
@@ -245,7 +319,7 @@ def build_handler(gateway: Gateway, auth_token: str):
             except (ValueError, UnicodeDecodeError):
                 self._send(400, {"error": {"message": "invalid JSON body", "type": "invalid_json"}})
                 return
-            status, data = gateway.forward_chat(payload)
+            status, data = gateway.forward_chat(payload, dict(self.headers))
             self._send(status, data)
 
     return Handler
@@ -263,7 +337,8 @@ def serve(gateway: Gateway, host: str = "127.0.0.1", port: int = 0) -> tuple[Thr
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Moonlight local OpenAI-compatible gateway")
-    parser.add_argument("--upstream", default=os.environ.get("MOONLIGHT_UPSTREAM", "https://opencode.ai/zen/go/v1"))
+    parser.add_argument("--upstream", default=os.environ.get("MOONLIGHT_UPSTREAM", "https://api.deepseek.com/v1"))
+    parser.add_argument("--preset", default=os.environ.get("MOONLIGHT_PRESET"))
     parser.add_argument("--model", default=os.environ.get("MOONLIGHT_MODEL"))
     parser.add_argument("--key-env", default=os.environ.get("MOONLIGHT_KEY_ENV", "MOONLIGHT_UPSTREAM_KEY"))
     parser.add_argument("--provider", choices=["openai", "fake"], default=os.environ.get("MOONLIGHT_PROVIDER", "openai"))
@@ -285,6 +360,7 @@ def main(argv: list[str] | None = None) -> int:
         provider=args.provider,
         log=UsageLog(args.log),
         fake_sleep=args.fake_sleep,
+        preset=args.preset,
     )
     httpd, token, base_url = serve(gateway, args.host, args.port)
     print(

@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import FloatingLayer from './FloatingLayer';
+import { useConfirm } from './ConfirmDialog';
 import { api } from './api';
 import { isPaperDrag, readPaperDragData } from './drag';
 import { tagColor } from './PaperTable';
@@ -8,17 +9,28 @@ import type { Tag } from './types';
 
 const TAG_COLORS = ['#f7ce4b', '#6fce93', '#64b2f2', '#ea7f77', '#8158a0', '#366ca0', '#97601f', '#4d6b34'];
 
-export default function TaxonomyList({ items, selected, onSelect, label, onDropPapers, onChanged }: {
+export default function TaxonomyList({ items, selected, onSelect, label, onDropPapers, onChanged, onError }: {
   items: Tag[]; selected?: string; onSelect: (id: string, name: string) => void; label: string;
   onDropPapers?: (paperIds: string[], tagName: string) => void;
   onChanged?: () => void;
+  /** Surfaces a tag action failure as a toast instead of a native alert. */
+  onError?: (message: string) => void;
 }) {
+  const askConfirm = useConfirm();
+  const [error, setError] = useState("");
   const scroll = useRef<HTMLDivElement>(null);
   const [over, setOver] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ item: Tag; x: number; y: number } | null>(null);
   const [editing, setEditing] = useState<{ item: Tag; text: string } | null>(null);
   const virtual = useVirtualizer({ count: items.length, getScrollElement: () => scroll.current, estimateSize: () => 34, overscan: 3, getItemKey: (i) => items[i].id });
-  const run = (task: Promise<unknown>) => { void task.then(() => onChanged?.()).catch((error) => window.alert(String((error as Error).message || error))); };
+  const run = (task: Promise<unknown>) => {
+    setError("");
+    void task.then(() => onChanged?.()).catch((failure) => {
+      const message = String((failure as Error).message || failure);
+      setError(message);
+      onError?.(message);
+    });
+  };
   const closeMenu = () => { setMenu(null); setEditing(null); };
   const saveRename = () => {
     const value = editing?.text.trim();
@@ -33,7 +45,7 @@ export default function TaxonomyList({ items, selected, onSelect, label, onDropP
     return TAG_COLORS[(index + 1) % TAG_COLORS.length];
   };
   return <div ref={scroll} className="taxonomy-list" aria-label={label} style={{ height: Math.min(204, items.length * 34) }}>
-    <div style={{ height: virtual.getTotalSize(), position: 'relative' }}>
+    {error && <p className="error-box small" role="alert">{error}</p>}    <div style={{ height: virtual.getTotalSize(), position: 'relative' }}>
       {virtual.getVirtualItems().map((row) => {
         const item = items[row.index];
         return <button key={row.key}
@@ -59,7 +71,12 @@ export default function TaxonomyList({ items, selected, onSelect, label, onDropP
       </div> : <>
         <button onClick={() => setEditing({ item: menu.item, text: menu.item.name })}>重命名标签</button>
         <button onClick={() => { const item = menu.item; closeMenu(); run(api.tagSetColor(item.id, cycleColor(item))); }}>切换颜色</button>
-        <button className="danger" onClick={() => { const item = menu.item; closeMenu(); if (window.confirm(`删除标签「${item.name}」？论文本身不会被删除。`)) run(api.tagDelete(item.id)); }}>删除标签</button>
+        <button className="danger" onClick={() => { const item = menu.item; closeMenu(); void askConfirm({
+          title: `删除标签「${item.name}」？`,
+          description: "只会解除论文与该标签的关联，不会删除论文。",
+          confirmLabel: "删除标签",
+          danger: true,
+        }).then((ok) => { if (ok) run(api.tagDelete(item.id)); }); }}>删除标签</button>
       </>}
     </FloatingLayer>}
   </div>;

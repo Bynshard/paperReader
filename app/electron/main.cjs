@@ -9,9 +9,12 @@
  *    environment; the renderer receives only a configured flag;
  *  - external navigation and new windows are denied.
  */
-const { app, BrowserWindow, ipcMain, dialog, shell, session, safeStorage, protocol, net } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, shell, session, safeStorage, protocol, net, Menu, screen } = require("electron");
+const { createMenuTemplate } = require('./app-menu.cjs');
+const { WINDOW_STATE_FILE, defaultBounds, loadWindowState, saveWindowState } = require('./window-state.cjs');
 const { createAiService } = require('./ai-service.cjs');
-const { createTranslationSettings, TRANSLATION_SETTINGS_ACTIONS } = require('./translation-settings.cjs');
+const { createTranslationSettings, TRANSLATION_SETTINGS_ACTIONS, appInfoSummary } = require('./translation-settings.cjs');
+const { createPdfExport } = require('./pdf-export.cjs');
 const { createSyncSettings } = require('./sync-settings.cjs');
 const { createLanService } = require('./lan-service.cjs');
 const { importBatches } = require('./import-batches.cjs');
@@ -36,6 +39,10 @@ let sidecar = null;
 let seq = 0;
 let syncSettings;
 let translationSettings;
+// Set once the encrypted settings file has been read: before that, `app:info`
+// still falls back to the boot-time environment.
+let translationSettingsReady = false;
+let pdfExport;
 let aiService;
 let lanService;
 // Last `serve_ready` event forwarded by the Rust sidecar: the active pairing
@@ -177,14 +184,47 @@ function withTimeout(promise, timeoutMs, message) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+/**
+ * Mirror the saved "问答默认开启深度思考" preference into the running sidecar
+ * (`set_chat_thinking`).  Best effort on purpose: an older sidecar without the
+ * RPC keeps its own default instead of failing startup or a settings save.
+ */
+async function applyChatThinking(enabled) {
+  try {
+    await callSidecar('set_chat_thinking', {enabled: enabled !== false}, 5000);
+  } catch (error) {
+    console.warn('[chat-thinking]', String(error && error.message ? error.message : error).slice(0, 200));
+  }
+}
+
+/** `<userData>/window-state.json`: size/position/maximised across restarts (G4). */
+function windowStateFile() {
+  return path.join(app.getPath("userData"), WINDOW_STATE_FILE);
+}
+
+function displaysForWindowState() {
+  try {
+    return screen.getAllDisplays();
+  } catch {
+    return [];
+  }
+}
+
 function createWindow() {
+  const saved = loadWindowState(windowStateFile(), displaysForWindowState());
+  const bounds = saved || defaultBounds(screen.getPrimaryDisplay());
   win = new BrowserWindow({
-    width: 1440,
-    height: 940,
+    x: bounds.x,
+    y: bounds.y,
+    width: bounds.width,
+    height: bounds.height,
     minWidth: 1100,
     minHeight: 700,
     backgroundColor: "#f6f4ef",
     title: "Moonlight",
+    // Windows/Linux: drop the dated native menu bar; Alt still reveals the
+    // Chinese menu installed by app-menu.cjs.  macOS keeps its global bar.
+    autoHideMenuBar: true,
     show: !process.env.MOONLIGHT_HEADLESS,
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
@@ -194,6 +234,31 @@ function createWindow() {
       spellcheck: false,
     },
   });
+  if (saved && saved.isMaximized) win.maximize();
+  // Debounced geometry writes: a drag/resize emits dozens of events per second.
+  let stateTimer = null;
+  const persistWindowState = () => {
+    if (!win || win.isDestroyed()) return;
+    // `getNormalBounds()` is the unmaximized rectangle, which is what must be
+    // restored next launch; the maximized flag is saved separately.
+    const normal = win.getNormalBounds();
+    saveWindowState(windowStateFile(), {
+      x: normal.x,
+      y: normal.y,
+      width: normal.width,
+      height: normal.height,
+      isMaximized: win.isMaximized(),
+    });
+  };
+  const schedulePersist = () => {
+    clearTimeout(stateTimer);
+    stateTimer = setTimeout(persistWindowState, 300);
+  };
+  win.on("resize", schedulePersist);
+  win.on("move", schedulePersist);
+  win.on("maximize", schedulePersist);
+  win.on("unmaximize", schedulePersist);
+  win.on("close", () => { clearTimeout(stateTimer); persistWindowState(); });
   win.on("closed", () => {
     win = null;
   });
@@ -201,6 +266,67 @@ function createWindow() {
   if (devUrl) win.loadURL(devUrl);
   else win.loadFile(path.join(__dirname, "..", "dist", "index.html"));
   return win;
+}
+
+/**
+ * Install the Chinese menu bar. Electron's default menu is English
+ * (File/Edit/View/Window/Help) and is the only English text left in the
+ * product, so the template lives in `app-menu.cjs` and its actions are wired
+ * here. Commands resolve the window on every click: the menu is
+ * application-wide and must keep working if the window is recreated.
+ */
+function installMenu() {
+  const current = () => (win && !win.isDestroyed() ? win : null);
+  const contents = () => current()?.webContents;
+  const zoomBy = (delta) => {
+    const web = contents();
+    if (!web) return;
+    const level = web.getZoomLevel();
+    // Chromium's zoom level runs from -8 to 9; clamp instead of letting the
+    // renderer swallow an out-of-range value.
+    const next = Math.min(9, Math.max(-8, level + delta));
+    if (next !== level) web.setZoomLevel(next);
+  };
+  Menu.setApplicationMenu(Menu.buildFromTemplate(createMenuTemplate({
+    openLibrary: () => {
+      const root = libraryRoot();
+      fs.promises.mkdir(root, { recursive: true }).then(() => shell.openPath(root)).catch(() => {});
+    },
+    quit: () => app.quit(),
+    undo: () => contents()?.undo(),
+    redo: () => contents()?.redo(),
+    cut: () => contents()?.cut(),
+    copy: () => contents()?.copy(),
+    paste: () => contents()?.paste(),
+    delete: () => contents()?.delete(),
+    selectAll: () => contents()?.selectAll(),
+    reload: () => contents()?.reload(),
+    forceReload: () => contents()?.reloadIgnoringCache(),
+    resetZoom: () => contents()?.setZoomLevel(0),
+    zoomIn: () => zoomBy(0.5),
+    zoomOut: () => zoomBy(-0.5),
+    toggleFullScreen: () => { const target = current(); if (target) target.setFullScreen(!target.isFullScreen()); },
+    toggleDevTools: () => contents()?.toggleDevTools(),
+    minimize: () => current()?.minimize(),
+    close: () => current()?.close(),
+    about: () => {
+      const options = {
+        type: "info",
+        title: "关于 Moonlight",
+        message: "Moonlight",
+        detail: [`版本 ${app.getVersion()}`, `论文库 ${libraryRoot()}`].join("\n"),
+        // Chromium's default button label is English; every visible string
+        // here has to be Chinese as well.
+        buttons: ["确定"],
+        noLink: true,
+        defaultId: 0,
+        cancelId: 0,
+      };
+      const target = current();
+      const box = target ? dialog.showMessageBox(target, options) : dialog.showMessageBox(options);
+      box.catch(() => {});
+    },
+  })));
 }
 
 const ownsInstance=app.requestSingleInstanceLock();
@@ -282,21 +408,41 @@ app.whenReady().then(async () => {
     if(fs.existsSync(location)){const saved=JSON.parse(fs.readFileSync(location,'utf8'));if(typeof saved.path!=='string'||!fs.existsSync(path.join(saved.path,'library.db')))throw new Error('已选择的论文库不可用，请恢复目录后重试');libraryOverride=saved.path;}
     translationSettings=createTranslationSettings({file:path.join(app.getPath('userData'),'translation-credentials.json'),safeStorage,call:callSidecar});
     await translationSettings.load();
+    translationSettingsReady=true;
     Object.assign(process.env,translationSettings.environment());
     // LAN pairing settings must be known before the sidecar spawns: the
     // --serve/--static flags are fixed for the lifetime of the process.
     lanService=createLanService({file:path.join(app.getPath('userData'),'lan-service.json')});
     await lanService.load();
     await startSidecar();
+    // 问答默认开思考（Batch G2）：push the persisted preference once, before the
+    // renderer can send its first question.
+    await applyChatThinking(translationSettings.summary().chat_thinking);
   } catch (err) {
     dialog.showErrorBox("Moonlight 启动失败", String(err && err.message ? err.message : err));
     app.exit(1);return;
   }
+  // 导出/定位只解析 id 与路径，渲染进程永远拿不到库内绝对路径。
+  pdfExport = createPdfExport({
+    call: callSidecar,
+    dialog,
+    shell,
+    fs,
+    path,
+    getWindow: () => (win && !win.isDestroyed() ? win : null),
+    libraryRoot,
+  });
   ipcMain.handle("api:call", async (_e, { method, params, timeoutMs }) => callSidecar(method, params, timeoutMs));
   syncSettings=createSyncSettings({file:path.join(app.getPath('userData'),'sync-credentials.json'),safeStorage,call:callSidecar});
   await syncSettings.load();
   ipcMain.handle('translation:action',async(_e,{action,input})=>{
-    if(TRANSLATION_SETTINGS_ACTIONS.includes(action))return translationSettings.handle(action,input);
+    if(TRANSLATION_SETTINGS_ACTIONS.includes(action)){
+      const result=await translationSettings.handle(action,input);
+      // Saving a new thinking preference must reach the sidecar immediately, so
+      // the very next question already honours it.
+      if(action==='save'&&result&&typeof result.chat_thinking==='boolean')await applyChatThinking(result.chat_thinking);
+      return result;
+    }
     if(action==='pickBabeldoc'){
       const choice=await dialog.showOpenDialog(win,{title:'选择 BabelDOC 可执行文件',properties:['openFile'],...(process.platform==='win32'?{filters:[{name:'BabelDOC',extensions:['exe']}]}:{})});
       return choice.canceled?null:choice.filePaths[0];
@@ -368,13 +514,22 @@ app.whenReady().then(async () => {
     fs.writeFileSync(res.filePath, text, "utf8");
     return { saved: true, path: res.filePath };
   });
-  ipcMain.handle("app:info", async () => ({
-    version: app.getVersion(),
-    library: libraryRoot(),
-    headless: !!process.env.MOONLIGHT_HEADLESS,
-    model: process.env.MOONLIGHT_MODEL || "qwen3.8-flash",
-    credentialConfigured: !!process.env.MOONLIGHT_UPSTREAM_KEY,
-  }));
+  // Batch G2 · 译文导出与定位：导出永远另存新路径，库内原文/译文绝不被覆盖
+  // （`pdf-export.cjs` 会拒绝任何落在论文库目录内的目标）。
+  ipcMain.handle("pdf:export", (_e, input) => pdfExport.exportPdf(input || {}));
+  ipcMain.handle("pdf:reveal", (_e, input) => pdfExport.revealVersion(input || {}));
+  ipcMain.handle("pdf:exportAnnotated", (_e, input) => pdfExport.exportAnnotatedPdf(input || {}));
+  ipcMain.handle("app:info", async () => {
+    // 实时读取已保存的配置（C03）：改完设置后摘要必须立即反映新模型与凭据，
+    // 旧实现读的是启动时的 process.env，导致设置页永远显示旧值/未配置。
+    const summary = translationSettingsReady && translationSettings ? translationSettings.summary() : null;
+    return {
+      version: app.getVersion(),
+      library: libraryRoot(),
+      headless: !!process.env.MOONLIGHT_HEADLESS,
+      ...appInfoSummary(summary, process.env),
+    };
+  });
   // --- 平板伴读 (vivo Pad 5 Pro) pairing -----------------------------------
   ipcMain.handle("lan:info", () => {
     const settings = lanService.summary();
@@ -419,6 +574,7 @@ app.whenReady().then(async () => {
     setTimeout(()=>{app.relaunch();app.quit();},500);return result;
   });
   createWindow();
+  installMenu();
 });
 
 app.on("window-all-closed", () => {

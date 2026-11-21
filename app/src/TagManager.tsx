@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 import { Palette, Tag, Trash2 } from "lucide-react";
 import { api } from "./api";
+import { useConfirm } from "./ConfirmDialog";
 import type { Tag as TagType } from "./types";
 
 const SWATCHES = ["#256353", "#8158a0", "#366ca0", "#97601f", "#9a4d63", "#4d6b34", "#a63b32", "#6b7076"];
 
 /** Rename, recolor and delete tags without touching the papers themselves. */
 export default function TagManager({ tags, onChanged, onClose }: { tags: TagType[]; onChanged: () => Promise<void>; onClose: () => void }) {
+  const askConfirm = useConfirm();
   const [filter, setFilter] = useState("");
   const [selected, setSelected] = useState<string>("");
   const [name, setName] = useState("");
@@ -38,12 +40,19 @@ export default function TagManager({ tags, onChanged, onClose }: { tags: TagType
   };
   const remove = () => {
     if (!current) return;
-    if (!confirm(`删除标签「${current.name}」？只会解除论文与该标签的关联，不会删除论文。`)) return;
-    void run(async () => {
-      const result = await api.tagDelete(current.id);
-      setSelected("");
-      setMessage(`标签已删除，${result.papers_unassigned} 篇论文解除关联`);
-    }, "标签已删除");
+    void askConfirm({
+      title: `删除标签「${current.name}」？`,
+      description: "只会解除论文与该标签的关联，不会删除论文。",
+      confirmLabel: "删除标签",
+      danger: true,
+    }).then((ok) => {
+      if (!ok) return;
+      void run(async () => {
+        const result = await api.tagDelete(current.id);
+        setSelected("");
+        setMessage(`标签已删除，${result.papers_unassigned} 篇论文解除关联`);
+      }, "标签已删除");
+    });
   };
 
   return <div className="modal-backdrop" onClick={onClose}>

@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import {
-  ArrowLeft, BookOpen, ChevronDown, ChevronLeft, ChevronRight, Copy, Crop, FileText,
-  Languages, Lightbulb, ListTree, Loader2, Lock, Maximize2, Menu, MessageSquareQuote, Minimize2, Minus, MoreHorizontal, MoveHorizontal, NotebookPen, PanelRightClose,
-  PanelRightOpen, Pencil, Plus, RotateCcw, Search, Send, Sparkles, Square, Trash2, Undo2, Redo2, X,
+  ArrowLeft, BookOpen, ChevronDown, ChevronLeft, ChevronRight, Copy, Crop, Download, FileText,
+  FolderOpen, Languages, Lightbulb, ListTree, Loader2, Lock, Maximize2, Menu, MessageSquareQuote, Minimize2, Minus, MoreHorizontal, MoveHorizontal, NotebookPen, PanelRightClose,
+  PanelRightOpen, Pencil, Plus, RotateCcw, ScanText, Search, Send, Settings, Sparkles, Square, Trash2, Undo2, Redo2, X,
 } from "lucide-react";
 import type { Annotation, Block, ImportedAttachment, Paper, PdfBytes, Source } from "./types";
 import PaperEditor from "./PaperEditor";
@@ -14,8 +14,10 @@ import FloatingLayer from "./FloatingLayer";
 import ReaderNav from "./ReaderNav";
 import FindBar from "./FindBar";
 import { api, type ChatMessage } from "./api";
+import { useConfirm } from "./ConfirmDialog";
 import { annotationsOnTranslatedPages, sourcePageForTranslated, translatedPageNumber } from "./pageMap";
 import { interpolatedTargetFraction } from "./readerScroll";
+import type { AnchorRect } from "./popoverPosition";
 
 type Mode = "source" | "translated" | "dual";
 
@@ -89,6 +91,24 @@ const NOTE_TEMPLATE = "## 一句话总结 (TL;DR)\n\n## 核心问题与动机\n\
 
 /** `1-5, 8` style page ranges accepted by the custom translation option. */
 const PAGE_RANGE_PATTERN = /^\d+(-\d+)?(\s*,\s*\d+(-\d+)?)*$/;
+
+/**
+ * Batch G2 landed the export/reveal RPCs on `api` (`VersionTarget` in, typed
+ * `PdfExportResult` / `RevealVersionResult` out). They are still read
+ * defensively at the call site so a LAN build or an older desktop renderer
+ * degrades to a friendly toast instead of `undefined is not a function` (§0.2).
+ */
+type ExportPdfRpc = (input: { paperId?: string; kind?: "source" | "translated"; versionId?: string; defaultName?: string }) => Promise<{
+  saved: boolean; canceled?: boolean; cancelled?: boolean; path?: string; download?: boolean;
+}>;
+type RevealVersionRpc = (input: { paperId?: string; kind?: "source" | "translated"; versionId?: string }) => Promise<{ ok: boolean; error?: string }>;
+const exportPdfRpc = () => (api as unknown as { exportPdf?: ExportPdfRpc }).exportPdf;
+const revealVersionRpc = () => (api as unknown as { revealVersion?: RevealVersionRpc }).revealVersion;
+
+/** Floating panels never slide above the fixed reader header. */
+const FLOATING_BOUNDS_TOP = 56;
+/** Right-aligned width of the anchored translate menu. */
+const TRANSLATE_MENU_WIDTH = 240;
 
 /** 1–2 touch-first prompt pills inferred from the selected text (§3.4.2). */
 function contextualChips(text: string): { label: string; question: string }[] {
@@ -177,6 +197,7 @@ export function pickReferenceBlock(reference: TextReference, blocks: Block[], pa
 }
 
 export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav, initialPage, initialSearch, initialVersionId, active = true, onOpenSettings }: Props) {
+  const askConfirm = useConfirm();
   // Reading progress lives in the library database (Schema v3) and is written
   // through `set_reading_position`; only per-device UI settings stay local.
   const initialReading = useMemo(() => {
@@ -225,10 +246,38 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const [activeSide, setActiveSide] = useState<"source" | "translated">(searchOnTranslatedSide || mode === "translated" ? "translated" : "source");
   const [findMatches, setFindMatches] = useState<FindMatch[]>([]);
   const [findIndex, setFindIndex] = useState(0);
+  // Batch G3 · C04: the reader opens in fit-width so any paper immediately
+  // matches the current window width (a saved "custom"/"fit-page" still wins).
   const [zoomMode, setZoomMode] = useState<"custom" | "fit-width" | "fit-page">(() => {
-    try { const saved = localStorage.getItem("moonlight-reader-zoom-mode"); return saved === "fit-width" || saved === "fit-page" ? saved : "custom"; } catch { return "custom"; }
+    try {
+      const saved = localStorage.getItem("moonlight-reader-zoom-mode");
+      if (saved === "custom" || saved === "fit-page") return saved;
+      return "fit-width";
+    } catch { return "fit-width"; }
   });
   useEffect(() => { try { localStorage.setItem("moonlight-reader-zoom-mode", zoomMode); } catch { /* ignore */ } }, [zoomMode]);
+  /** Bumped whenever a pane registers its API so fit-width can re-measure. */
+  const [paneReadyTick, setPaneReadyTick] = useState(0);
+  /** Batch G3: “深度思考模式” for the NEXT translation (default off = fastest). */
+  const [translateThinking, setTranslateThinking] = useState(false);
+  /** Batch G3 · C05: auto-translate a 2–1800 character text selection. */
+  const [autoTranslateSelection, setAutoTranslateSelection] = useState(() => {
+    try { return localStorage.getItem("moonlight-auto-translate-selection") === "1"; } catch { return false; }
+  });
+  useEffect(() => { try { localStorage.setItem("moonlight-auto-translate-selection", autoTranslateSelection ? "1" : "0"); } catch { /* ignore */ } }, [autoTranslateSelection]);
+  /** Dedupe key of the last auto-translated selection (same text never re-fires). */
+  const autoTranslatedSelectionKeyRef = useRef("");
+  /** Trigger button of the anchored translate menu. */
+  const translateBtnRef = useRef<HTMLButtonElement>(null);
+  /** Whole `翻译 ▾` group: clicks inside it must toggle, not "outside-close". */
+  const translateWrapRef = useRef<HTMLDivElement>(null);
+  const [translateMenuAnchor, setTranslateMenuAnchor] = useState<{ x: number; y: number }>({ x: 0, y: 64 });
+  /** `⋯ 更多工具` dropdown (find / history / crop / marquee / OCR / edit / export). */
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreBtnRef = useRef<HTMLButtonElement>(null);
+  const [moreAnchor, setMoreAnchor] = useState<{ x: number; y: number }>({ x: 0, y: 64 });
+  /** Sticky “index status” pill: only shown for scan pages or when opened from ⋯. */
+  const [parsePillPinned, setParsePillPinned] = useState(false);
   // Auto-crop margins is a per-device display preference: it changes nothing in
   // the PDF bytes nor in the normalised 0-1 annotation coordinates.
   const [autoCrop, setAutoCrop] = useState(() => {
@@ -290,6 +339,8 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const [quickResult, setQuickResult] = useState<{
     kind: "translate" | "explain" | "claim"; quote: string; answer: string;
     loading: boolean; error?: string; x: number; y: number; imageDataUrl?: string;
+    /** Viewport rect of the selection: the bubble is fitted around it (G3). */
+    anchorRect?: AnchorRect;
     /** FEAT-AI-05: three-state verdict of 「核查原文依据」. */
     verdict?: ClaimVerdict;
   } | null>(null);
@@ -395,7 +446,13 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
 
   const refreshAiHistory = () => api.aiHistory(paper.id).then(setAiHistory).catch(() => undefined);
   const clearChat = async () => {
-    if (!confirm("清空本篇论文的全部 AI 对话记录？")) return;
+    const ok = await askConfirm({
+      title: "清空本篇论文的全部 AI 对话记录？",
+      description: "对话历史与思考过程将被删除，已归档的笔记和批注不受影响。",
+      confirmLabel: "清空对话",
+      danger: true,
+    });
+    if (!ok) return;
     try { await api.aiClear(paper.id); setAiHistory([]); setLive(null); onToast("本篇对话已清空"); }
     catch (e) { setAiError((e as Error).message); }
   };
@@ -436,12 +493,21 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const sourceApi = useRef<PaneApi | null>(null);
   const transApi = useRef<PaneApi | null>(null);
   const activePane = useRef<"source" | "translated">(searchOnTranslatedSide || mode === "translated" ? "translated" : "source");
-  const registerSource = useCallback((pane: PaneApi | null) => { sourceApi.current = pane; pane?.goTo(positionRef.current.page, positionRef.current.fraction); }, []);
+  // A freshly mounted pane has no measured width yet; bumping the tick re-runs
+  // the debounced fit-width measurement (Batch G3 · C04).
+  const registerSource = useCallback((pane: PaneApi | null) => {
+    sourceApi.current = pane;
+    if (!pane) return;
+    setPaneReadyTick((tick) => tick + 1);
+    pane.goTo(positionRef.current.page, positionRef.current.fraction);
+  }, []);
   const registerTranslated = useCallback((pane: PaneApi | null) => {
     transApi.current = pane;
+    if (!pane) return;
+    setPaneReadyTick((tick) => tick + 1);
     // Partial translations have fewer pages: never clamp the source page onto
     // the wrong translated page; fall back to the first translated page.
-    pane?.goTo(translatedPageNumber(pageMapRef.current, positionRef.current.page) ?? 1, positionRef.current.fraction);
+    pane.goTo(translatedPageNumber(pageMapRef.current, positionRef.current.page) ?? 1, positionRef.current.fraction);
   }, []);
   const toTranslatedPage = (sourcePageOne: number) => translatedPageNumber(pageMapRef.current, sourcePageOne);
   const goToTranslated = (sourcePageOne: number, fraction = 0, bbox?: number[]) => {
@@ -679,6 +745,13 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   // version change (or closing FindBar, handled there) invalidates matches.
   useEffect(() => { setFindMatches([]); setFindIndex(0); }, [source?.versionId, translated?.versionId]);
   useEffect(() => { setPageInput(String(page)); }, [page]);
+  // Batch G3 · C04: the indexing capsule is no longer a permanent header fixture
+  // (a healthy PDF used to sit there with “已索引 12/12”). It only appears for a
+  // scan page (no native text layer) or when the reader opens it from ⋯ 更多.
+  useEffect(() => { setParsePillPinned(false); }, [source?.versionId]);
+  /** 0-based page index, matching PdfPane#onNativeText. */
+  const currentPageHasText = nativeText[page - 1];
+  useEffect(() => { if (currentPageHasText === false) setParsePillPinned(true); }, [currentPageHasText]);
   useEffect(() => () => {
     // Leaving the reader flushes the debounce so a quick page turn still lands
     // in the database, and drops the legacy localStorage copy for good.
@@ -773,20 +846,40 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     cropRefit.current = setTimeout(() => setCropTick((tick) => tick + 1), 140);
   }, [zoomMode]);
   const applyFit = useCallback(() => {
-    // A hidden Multi-Tab has clientWidth 0; fitting it would collapse scale to
-    // 40%. Only the active reader may fit, and PdfPane also guards zero sizes.
+    // A hidden Multi-Tab has clientWidth 0; PdfPane returns 0 for panes it cannot
+    // measure, so this only ever applies a real measurement (never the 40% floor).
     if (!active || zoomMode === "custom") return;
-    const pane = activeSide === "translated" ? transApi.current : sourceApi.current;
-    if (!pane) return;
-    pane.prepareZoom?.();
-    // `fit("width")` measures the cropped body width when auto-crop is on, so
-    // the page edge whitespace turns into larger body text.
-    const next = pane.fit(zoomMode === "fit-width" ? "width" : "page");
+    const kind = zoomMode === "fit-width" ? "width" : "page";
+    const measure = (pane: PaneApi | null) => {
+      if (!pane) return 0;
+      pane.prepareZoom?.();
+      // `fit("width")` measures the cropped body width when auto-crop is on, so
+      // the page edge whitespace turns into larger body text.
+      const value = pane.fit(kind);
+      return Number.isFinite(value) && value > 0 ? value : 0;
+    };
+    // Batch G4 fix: in translated-only mode the source pane is unmounted, so
+    // `sourceApi.current` is null.  Measuring only for "dual" left both values
+    // at 0 and the 适配页宽 button did nothing.  Measure every mounted pane.
+    const sourceFit = mode === "translated" ? 0 : measure(sourceApi.current);
+    const translatedFit = mode === "dual" || mode === "translated" ? measure(transApi.current) : 0;
+    // Dual mode: the narrower column wins, otherwise dragging one side thinner
+    // would leave that column with a horizontal scrollbar (Batch G3 · C04).
+    const fits = [sourceFit, translatedFit].filter((value) => value > 0);
+    if (!fits.length) return;
+    const next = mode === "dual" ? Math.min(...fits) : (fits[0] ?? 0);
     if (next) setScale(next);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, zoomMode, activeSide, autoCrop]);
+  }, [active, zoomMode, mode, activeSide, autoCrop]);
   useEffect(() => {
     if (!active || zoomMode === "custom") return;
+    // Debounced so a splitter drag (dozens of ResizeObserver ticks per frame)
+    // only refits once the width settles.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => requestAnimationFrame(applyFit), 90);
+    };
     const run = () => requestAnimationFrame(applyFit);
     const initial = setTimeout(run, 80);
     // The cropped envelope of a page is only known once its text layer has
@@ -795,9 +888,12 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     run();
     const element = panesRef.current;
     let observer: ResizeObserver | undefined;
-    if (element) { observer = new ResizeObserver(run); observer.observe(element); }
-    return () => { clearTimeout(initial); clearTimeout(late); observer?.disconnect(); };
-  }, [active, zoomMode, activeSide, mode, sideOpen, sideWidth, source?.versionId, translated?.versionId, autoCrop, cropTick, applyFit]);
+    if (element) {
+      observer = new ResizeObserver(() => schedule());
+      observer.observe(element);
+    }
+    return () => { clearTimeout(initial); clearTimeout(late); clearTimeout(timer); observer?.disconnect(); };
+  }, [active, zoomMode, activeSide, mode, sideOpen, sideWidth, source?.versionId, translated?.versionId, autoCrop, cropTick, splitRatio, paneReadyTick, applyFit]);
   useEffect(() => {
     // Returning to a background tab: recompute fit-width now that the layout
     // has a real width again.
@@ -833,6 +929,8 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       if (event.altKey && event.key === "ArrowRight") { event.preventDefault(); goForward(); return; }
       if (event.key === "Escape") { setFindOpen(false); setFindMatches([]); setFindIndex(0); setNavTab(null); setTool("select"); setAreaLocked(false); return; }
       if (typing || !source) return;
+      // Batch G3: W (and Ctrl/Cmd+0) snap back to fit-width.
+      if (event.key === "w" || event.key === "W") { event.preventDefault(); setZoomMode("fit-width"); return; }
       if (event.ctrlKey || event.metaKey) {
         if (event.key === "+" || event.key === "=") { event.preventDefault(); zoomTo(scale * 1.2); return; }
         if (event.key === "-") { event.preventDefault(); zoomTo(scale / 1.2); return; }
@@ -905,14 +1003,82 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     setShowTranslateMenu(false);
     setTranslateRangeOpen(false);
     try {
-      const { job_id } = await api.startTranslate(paper.id, pages, source?.versionId);
+      // Batch G2/C02: the thinking flag rides on this one request only (never a
+      // global switch); translations default to thinking-off for speed.
+      const { job_id } = await api.startTranslate(paper.id, pages, source?.versionId, translateThinking);
       setJob({ id: job_id, status: "queued", startedAt: Date.now() });
-      onToast(pages ? `开始翻译第 ${pages} 页` : "开始翻译全文（后台运行，可继续阅读）");
+      onToast(pages ? `开始翻译第 ${pages} 页${translateThinking ? "（深度思考）" : ""}` : `开始翻译全文（后台运行，可继续阅读）${translateThinking ? " · 深度思考模式" : ""}`);
     } catch (e) {
       const message = String((e as Error).message || e);
       onToast(`无法启动翻译：${message}`);
       noteSettingsHint(message);
     }
+  };
+  /** Batch G3: the translate menu is anchored to the real button rect, not the screen corner. */
+  const openTranslateMenu = () => {
+    const rect = translateBtnRef.current?.getBoundingClientRect();
+    const width = window.innerWidth || 1024;
+    setTranslateMenuAnchor(rect && rect.width > 0
+      ? { x: rect.right - TRANSLATE_MENU_WIDTH / 2, y: rect.bottom }
+      : { x: width - 24 - TRANSLATE_MENU_WIDTH / 2, y: 64 });
+    setMoreOpen(false);
+    setTranslateRangeOpen(false);
+    setTranslateRangeError("");
+    setShowTranslateMenu(true);
+  };
+  const toggleTranslateMenu = () => (showTranslateMenu ? setShowTranslateMenu(false) : openTranslateMenu());
+  /** `⋯ 更多工具` opens right-aligned under its own trigger button. */
+  const openMoreMenu = () => {
+    const rect = moreBtnRef.current?.getBoundingClientRect();
+    const width = window.innerWidth || 1024;
+    setMoreAnchor(rect && rect.width > 0
+      ? { x: rect.right - 110, y: rect.bottom }
+      : { x: width - 120, y: 64 });
+    setShowTranslateMenu(false);
+    setMoreOpen((value) => !value);
+  };
+  const safeFileName = (value: string) => value.replace(/[\\/:*?"<>|]/g, "_").slice(0, 60) || "paper";
+  /** Save the translated PDF as a NEW file (never overwrite the source, §0.2). */
+  const exportTranslatedPdf = async () => {
+    setMoreOpen(false);
+    setShowTranslateMenu(false);
+    const run = exportPdfRpc();
+    if (!run) { onToast("当前版本不支持导出译文 PDF，请在桌面端使用"); return; }
+    try {
+      const result = await run({
+        paperId: paper.id, kind: "translated", versionId: translated?.versionId,
+        defaultName: `${safeFileName(paper.title)}-译文.pdf`,
+      });
+      if (result?.canceled || result?.cancelled) return;
+      if (result?.saved) onToast(result.download ? "译文 PDF 已开始下载" : result.path ? `译文已另存为：${result.path}` : "译文已另存");
+      else onToast("导出失败：请重试，或在桌面端「翻译 ▾ → 导出译文 PDF」中另存");
+    } catch (e) { onToast(`导出失败：${(e as Error).message}`); }
+  };
+  /** Reveal the translated PDF in the OS file manager (desktop only). */
+  const revealTranslatedPdf = async () => {
+    setMoreOpen(false);
+    setShowTranslateMenu(false);
+    const run = revealVersionRpc();
+    if (!run) { onToast("请在桌面端打开文件夹查看译文"); return; }
+    try {
+      const result = await run({ paperId: paper.id, kind: "translated", versionId: translated?.versionId });
+      if (!result?.ok) onToast(result?.error ?? "无法定位译文文件");
+    } catch (e) { onToast(`无法定位译文文件：${(e as Error).message}`); }
+  };
+  /** `⋯ 更多` → 强制 OCR 当前页: re-parse the visible page with OCR and index it. */
+  const ocrCurrentPage = async () => {
+    setMoreOpen(false);
+    const pane = activeSide === "translated" ? transApi.current : sourceApi.current;
+    if (!pane) { onToast("原文 PDF 尚未加载"); return; }
+    const versionId = activeSide === "translated" ? translated?.versionId : source?.versionId;
+    if (!versionId) { onToast("当前 PDF 尚未加载"); return; }
+    onToast(`正在 OCR 第 ${page} 页…`);
+    try {
+      const blocks = await pane.parsePage(page, { forceOcr: true });
+      if (blocks.length) await api.setBlocks(paper.id, versionId, page - 1, blocks);
+      setTextRevision((value) => value + 1);
+      onToast(blocks.length ? `第 ${page} 页 OCR 已完成` : `第 ${page} 页没有识别到文字`);
+    } catch (e) { onToast(`OCR 失败：${(e as Error).message}`); }
   };
 
   const scheduleNoteSave = (text: string) => {
@@ -993,7 +1159,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     if (!quote) { onToast("选区内没有可识别的文字"); return; }
     const sourcePageZero = selection.side === "translated" ? sourcePageForTranslated(pageMapRef.current, selection.page - 1) : selection.page - 1;
     const anchor = selection.anchor ?? { x: window.innerWidth / 2, y: window.innerHeight * 0.35 };
-    setQuickResult({ kind, quote, answer: "", loading: true, x: anchor.x, y: anchor.y, imageDataUrl });
+    setQuickResult({ kind, quote, answer: "", loading: true, x: anchor.x, y: anchor.y, imageDataUrl, anchorRect: selection.anchorRect });
     if (kind === "translate") {
       try {
         const result = await api.translateText(quote);
@@ -1039,7 +1205,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     const anchor = selection.anchor ?? { x: window.innerWidth / 2, y: window.innerHeight * 0.35 };
     const requestId = crypto.randomUUID();
     quickRequest.current = requestId;
-    setQuickResult({ kind: "claim", quote: claim, answer: "", loading: true, x: anchor.x, y: anchor.y });
+    setQuickResult({ kind: "claim", quote: claim, answer: "", loading: true, x: anchor.x, y: anchor.y, anchorRect: selection.anchorRect });
     try {
       const result = await api.claimVerify(paper.id, claim, source?.versionId);
       const raw = String(result?.verdict ?? "").trim().toLowerCase() as ClaimVerdict;
@@ -1053,8 +1219,31 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       if (quickRequest.current === requestId) quickRequest.current = null;
     }
   };
-  const generateDigest = async (force = false) => {
-    setDigestBusy(true); setAiError(null);
+  /**
+   * Batch G4 · C05: the quick-answer bubble is positioned by FloatingLayer from
+   * the selection's own rect (`anchorRect`).  The old implementation measured a
+   * global `.quick-answer` node and pre-computed a `top`, which then fought
+   * FloatingLayer's own flip pass and could read another hidden tab's DOM.
+   */
+
+  /**
+   * Batch G3 · C05: 「划词即译」. A 2–1800 character text selection is translated
+   * once (deduped by `autoTranslatedSelectionKeyRef`) through the fast
+   * thinking-disabled translate path instead of silently doing nothing.
+   */
+  useEffect(() => {
+    if (!selection) { autoTranslatedSelectionKeyRef.current = ""; return; }
+    if (!autoTranslateSelection || selection.area) return;
+    const text = selection.quote.trim();
+    if (text.length < 2 || text.length > 1800) return;
+    const key = `${selection.side}:${selection.page}:${text}`;
+    if (autoTranslatedSelectionKeyRef.current === key) return;
+    autoTranslatedSelectionKeyRef.current = key;
+    void quickAsk("translate");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selection, autoTranslateSelection]);
+
+  const generateDigest = async (force = false) => {    setDigestBusy(true); setAiError(null);
     try {
       const result = await api.aiDigest(paper.id, source?.versionId, force);
       setDigest(result);
@@ -1290,6 +1479,21 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   /** Header/title of the in-place bubble, including the new claim check (FEAT-AI-05). */
   const quickTitle = quickResult?.kind === "claim" ? "核查原文依据" : quickResult?.imageDataUrl ? "多模态解读" : quickResult?.kind === "translate" ? "就地译文" : "就地释义";
   const quickPlaceholder = quickResult?.kind === "claim" ? "正在检索原文证据…" : quickResult?.kind === "translate" ? "正在翻译…" : "正在解释…";
+  /**
+   * Batch G3 · C05: the selection toolbar sits above the selected text when the
+   * viewport allows it and BELOW the text otherwise — it never flips onto the
+   * selection the way the old fixed `above` anchor could.
+   */
+  const selectionToolbarAnchor = (() => {
+    const rect = selection?.anchorRect;
+    const x = rect ? rect.left + rect.width / 2 : (selection?.anchor?.x ?? window.innerWidth / 2);
+    const fallbackY = selection?.anchor?.y ?? window.innerHeight * 0.32;
+    if (!rect) return { x, y: fallbackY, placement: "above" as const };
+    const roomAbove = rect.top - FLOATING_BOUNDS_TOP > 190;
+    return roomAbove
+      ? { x, y: rect.top, placement: "above" as const }
+      : { x, y: rect.top + rect.height, placement: "below" as const };
+  })();
 
   if (loading) return <div className="reader loading">正在打开论文…</div>;
   if (error || !source) {
@@ -1327,64 +1531,85 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   return (
     <div className="reader">
       {editing && <PaperEditor paper={paper} onClose={() => setEditing(false)} onSaved={(fresh) => { onChanged(fresh); setEditing(false); }} />}
-      <header className="reader-head">
-        {onToggleNav && <button className="icon-btn" aria-label="打开论文库导航" onClick={onToggleNav}><Menu size={17} /></button>}
-        <button className="icon-btn" aria-label="返回论文库" title="返回论文库" onClick={onBack}><ArrowLeft size={17} /></button>
-        <button className="icon-btn" aria-label="编辑论文资料" title="编辑论文资料" onClick={() => setEditing(true)}><Pencil size={15} /></button>
-        <div className="reader-title" title={paper.title}>{paper.title}</div>
-        <button className="icon-btn" aria-label="上次阅读位置" title="上次阅读位置（Alt+←）" disabled={!historyBack.current.length} onClick={goBack}><Undo2 size={16} /></button>
-        <button className="icon-btn" aria-label="下次阅读位置" title="下次阅读位置（Alt+→）" disabled={!historyForward.current.length} onClick={goForward}><Redo2 size={16} /></button>
-        <button className={navTab ? "icon-btn on" : "icon-btn"} aria-label="目录与页面导航" aria-pressed={!!navTab} title="目录大纲 / 页面缩略图 / 图表画廊" onClick={() => setNavTab(navTab ? null : "outline")}><ListTree size={16} /></button>
-        <button className={findOpen ? "icon-btn on" : "icon-btn"} aria-label="查找文内关键词" title="文内查找（Ctrl+F）" onClick={() => setFindOpen((value) => !value)}><Search size={16} /></button>
-        <button className={autoCrop ? "icon-btn on" : "icon-btn"} aria-label="自动裁白边" aria-pressed={autoCrop} title="自动裁白边：按正文包络裁掉页边空白（不改 PDF 与批注坐标）" onClick={() => setAutoCrop((value) => !value)}><Crop size={16} /></button>
-        <button className={tool === "area" ? "btn tiny on" : "btn tiny"} aria-label={areaLocked ? "连续框选已锁定" : "框选模式"} aria-pressed={tool === "area"} title={areaLocked ? "连续框选已锁定：再次点击或按 Esc 退出" : "框选模式：单击开启单次框选，双击锁定连续框选（Alt+拖拽与手写笔侧键仍可用）"} onClick={toggleAreaTool}>{areaLocked ? <Lock size={13} /> : <Square size={13} />}{areaLocked ? "连续框选" : "框选"}</button>
-        {narrow && mode === "dual" && <div className="mode-switch pane-switch" role="group" aria-label="单栏切换">
-          <button className={activeSide === "source" ? "on" : ""} onClick={() => chooseActive("source")}>原文</button>
-          <button className={activeSide === "translated" ? "on" : ""} onClick={() => chooseActive("translated")}>译文</button>
-        </div>}
-        {sourceVersions.length > 1 && <select className="select compact" aria-label="原文附件" value={source.versionId} onChange={(event) => chooseSource(event.target.value)}>
-          {sourceVersions.map((version, index) => <option key={version.id} value={version.id}>{files.find((file) => file.version_id === version.id)?.title || `PDF ${index + 1}`}{index === 0 ? "（主文档）" : ""}</option>)}
-        </select>}
-        {translatedForSource.length > 1 && <select className="select compact" aria-label="译文版本" value={translatedVersion?.id} onChange={(event) => chooseTranslatedVersion(event.target.value)}>
-          {translatedForSource.map((version, index) => <option key={version.id} value={version.id}>{`译文 ${index + 1}${index === 0 ? "（最新）" : ""} · ${new Date(version.created_at).toLocaleDateString()}`}</option>)}
-        </select>}
-        <DocumentParsing key={source.versionId} paperId={paper.id} versionId={source.versionId} pages={source.pages} page={page} pane={sourceApi} onIndexed={() => setTextRevision((value) => value + 1)} hasText={nativeText[page]} />
-        <div className="mode-switch">
-          <button className={mode === "source" ? "on" : ""} onClick={() => switchMode("source")}>原文</button>
-          <button className={mode === "translated" ? "on" : ""} disabled={!translated} title={translated ? "" : "尚未生成译文"} onClick={() => switchMode("translated")}>译文</button>
-          <button className={mode === "dual" ? "on" : ""} disabled={!translated} onClick={() => switchMode("dual")}>对照</button>
+      <header className="reader-head head-3">
+        {/* ---- left zone: navigation · title · version · status ---- */}
+        <div className="head-zone head-left">
+          {onToggleNav && <button className="icon-btn" aria-label="打开论文库导航" onClick={onToggleNav}><Menu size={17} /></button>}
+          <button className="icon-btn" aria-label="返回论文库" title="返回论文库" onClick={onBack}><ArrowLeft size={17} /></button>
+          <button className={navTab ? "icon-btn on" : "icon-btn"} aria-label="目录与页面导航" aria-pressed={!!navTab} title="目录大纲 / 页面缩略图 / 图表画廊" onClick={() => setNavTab(navTab ? null : "outline")}><ListTree size={16} /></button>
+          <div className="reader-title" title={paper.title}>{paper.title}</div>
+          {sourceVersions.length > 1 && <select className="select compact" aria-label="原文附件" value={source.versionId} onChange={(event) => chooseSource(event.target.value)}>
+            {sourceVersions.map((version, index) => <option key={version.id} value={version.id}>{files.find((file) => file.version_id === version.id)?.title || `PDF ${index + 1}`}{index === 0 ? "（主文档）" : ""}</option>)}
+          </select>}
+          {translatedForSource.length > 1 && <select className="select compact" aria-label="译文版本" value={translatedVersion?.id} onChange={(event) => chooseTranslatedVersion(event.target.value)}>
+            {translatedForSource.map((version, index) => <option key={version.id} value={version.id}>{`译文 ${index + 1}${index === 0 ? "（最新）" : ""} · ${new Date(version.created_at).toLocaleDateString()}`}</option>)}
+          </select>}
+          {/* A healthy indexed PDF keeps the header clean: the capsule only shows
+              for a scan page or when opened from ⋯ 更多工具. */}
+          {parsePillPinned && <DocumentParsing key={source.versionId} paperId={paper.id} versionId={source.versionId} pages={source.pages} page={page} pane={sourceApi} onIndexed={() => setTextRevision((value) => value + 1)} hasText={currentPageHasText} />}
         </div>
-        <div className="page-nav">
-          <button className="icon-btn" aria-label="上一页" onClick={() => navigate(Math.max(1, page - 1))}><ChevronLeft size={16} /></button>
-          <input aria-label="跳转页码" value={pageInput} onChange={(event) => setPageInput(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") navigate(Math.max(1, Math.min(source.pages, Number(pageInput) || 1))); }} />
-          <span className="muted">/ {source.pages}</span>
-          <button className="icon-btn" aria-label="下一页" onClick={() => navigate(Math.min(source.pages, page + 1))}><ChevronRight size={16} /></button>
+
+        {/* ---- centre zone: view mode · page · zoom (never squeezed) ---- */}
+        <div className="head-zone head-center">
+          {narrow && mode === "dual" && <div className="mode-switch pane-switch" role="group" aria-label="单栏切换">
+            <button className={activeSide === "source" ? "on" : ""} onClick={() => chooseActive("source")}>原文</button>
+            <button className={activeSide === "translated" ? "on" : ""} onClick={() => chooseActive("translated")}>译文</button>
+          </div>}
+          <div className="mode-switch">
+            <button className={mode === "source" ? "on" : ""} onClick={() => switchMode("source")}>原文</button>
+            <button className={mode === "dual" ? "on" : ""} disabled={!translated} onClick={() => switchMode("dual")}>对照</button>
+            <button className={mode === "translated" ? "on" : ""} disabled={!translated} title={translated ? "" : "尚未生成译文"} onClick={() => switchMode("translated")}>译文</button>
+          </div>
+          <div className="page-nav">
+            <button className="icon-btn" aria-label="上一页" onClick={() => navigate(Math.max(1, page - 1))}><ChevronLeft size={16} /></button>
+            <input aria-label="跳转页码" value={pageInput} onChange={(event) => setPageInput(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") navigate(Math.max(1, Math.min(source.pages, Number(pageInput) || 1))); }} />
+            <span className="muted">/ {source.pages}</span>
+            <button className="icon-btn" aria-label="下一页" onClick={() => navigate(Math.min(source.pages, page + 1))}><ChevronRight size={16} /></button>
+          </div>
+          <div className="zoom-group">
+            <button className="icon-btn" aria-label="缩小" onClick={() => zoomTo(scale / 1.2)}><Minus size={15} /></button>
+            <select className="select compact zoom-select" aria-label="缩放比例" value={zoomValue(scale, zoomMode)} onChange={(event) => {
+              const choice = event.target.value;
+              if (choice === "fit-width" || choice === "fit-page") { setZoomMode(choice); return; }
+              if (choice === "current") return;
+              setZoomMode("custom");
+              zoomTo(Number(choice));
+            }}>
+              <option value="current" disabled>{Math.round(scale * 100)}%</option>
+              <option value="fit-width">适应页宽{zoomMode === "fit-width" ? `（${Math.round(scale * 100)}%）` : ""}</option>
+              <option value="fit-page">适应整页{zoomMode === "fit-page" ? `（${Math.round(scale * 100)}%）` : ""}</option>
+              {[0.4, 0.5, 0.75, 1, 1.15, 1.25, 1.5, 2, 3, 4].map((value) => <option key={value} value={value}>{Math.round(value * 100)}%</option>)}
+            </select>
+            <button className="icon-btn" aria-label="放大" onClick={() => zoomTo(scale * 1.2)}><Plus size={15} /></button>
+            <span className="zoom-sep" aria-hidden="true" />
+            <button className={zoomMode === "fit-width" ? "btn tiny fit-width-btn on" : "btn tiny fit-width-btn"}
+              aria-label="一键适应页宽" aria-pressed={zoomMode === "fit-width"}
+              title="自动适配当前栏宽（W / Ctrl+0）" onClick={() => setZoomMode("fit-width")}>
+              <MoveHorizontal size={14} /><span>适配页宽</span>
+            </button>
+          </div>
         </div>
-        <div className="zoom">
-          <button className="icon-btn" aria-label="缩小" onClick={() => zoomTo(scale / 1.2)}><Minus size={15} /></button>
-          <select className="select compact zoom-select" aria-label="缩放比例" value={zoomValue(scale, zoomMode)} onChange={(event) => {
-            const choice = event.target.value;
-            if (choice === "fit-width" || choice === "fit-page") { setZoomMode(choice); return; }
-            if (choice === "current") return;
-            setZoomMode("custom");
-            zoomTo(Number(choice));
-          }}>
-            <option value="current" disabled>{Math.round(scale * 100)}%</option>
-            <option value="fit-width">适应页宽{zoomMode === "fit-width" ? `（${Math.round(scale * 100)}%）` : ""}</option>
-            <option value="fit-page">适应整页{zoomMode === "fit-page" ? `（${Math.round(scale * 100)}%）` : ""}</option>
-            {[0.4, 0.5, 0.75, 1, 1.15, 1.25, 1.5, 2, 3, 4].map((value) => <option key={value} value={value}>{Math.round(value * 100)}%</option>)}
-          </select>
-          <button className="icon-btn" aria-label="放大" onClick={() => zoomTo(scale * 1.2)}><Plus size={15} /></button>
-          <button className={zoomMode === "fit-width" ? "icon-btn on" : "icon-btn"} aria-label="一键适应页宽" title="适应页宽（Ctrl/Cmd+0）" onClick={() => setZoomMode("fit-width")}><MoveHorizontal size={15} /></button>
-        </div>
-        <div className="translate-wrap">
-          <button className="btn primary" title="翻译当前原文附件" onClick={() => (translated ? setShowTranslateMenu((value) => !value) : startTranslate(undefined))} disabled={!!job}>
-            <Languages size={15} />{job ? phaseLabel(job) : translated ? "重新翻译" : "翻译全文"}
+
+        {/* ---- right zone: efficiency + AI actions ---- */}
+        <div className="head-zone head-right">
+          <button className={autoTranslateSelection ? "pill-toggle on" : "pill-toggle"}
+            aria-label="划词即译" aria-pressed={autoTranslateSelection}
+            title="选中 2~1800 字后自动弹出快速译文（走快速通路，不写入对话记录）"
+            onClick={() => { setAutoTranslateSelection((value) => !value); autoTranslatedSelectionKeyRef.current = ""; }}>
+            <Languages size={13} /><span>划词即译</span>
           </button>
-          <button className="icon-btn" aria-label="翻译选项" title="翻译选项：当前页 / 指定页码范围 / 全文" aria-expanded={showTranslateMenu} onClick={() => { setShowTranslateMenu((value) => !value); setTranslateRangeOpen(false); setTranslateRangeError(""); }} disabled={!!job}><ChevronDown size={15} /></button>
+          <div className="translate-wrap" ref={translateWrapRef}>
+            <button ref={translateBtnRef} className="btn primary" title="翻译当前原文附件" onClick={() => (translated ? toggleTranslateMenu() : void startTranslate(undefined))} disabled={!!job}>
+              <Languages size={15} />{job ? phaseLabel(job) : translated ? "重新翻译" : "翻译全文"}
+            </button>
+            <button className="icon-btn translate-chevron" aria-label="翻译选项" title="翻译选项：当前页 / 指定页码范围 / 全文" aria-expanded={showTranslateMenu} onClick={toggleTranslateMenu} disabled={!!job}><ChevronDown size={15} /></button>
+          </div>
+          {job && <button className="btn tiny ghost" onClick={() => job && api.cancelJob(job.id)}><Square size={13} />取消</button>}
+          <button className={tool === "area" ? "btn tiny on frame-btn" : "btn tiny frame-btn"} aria-label={areaLocked ? "连续框选已锁定" : "框选模式"} aria-pressed={tool === "area"} title={areaLocked ? "连续框选已锁定：再次点击或按 Esc 退出" : "框选模式：单击开启单次框选，双击锁定连续框选（Alt+拖拽与手写笔侧键仍可用）"} onClick={toggleAreaTool}>{areaLocked ? <Lock size={13} /> : <Square size={13} />}{areaLocked ? "连续框选" : "框选"}</button>
+          <button className="icon-btn" aria-label={sideOpen ? "收起侧栏" : "展开侧栏"} title={sideOpen ? "收起侧栏" : "展开侧栏"} onClick={() => setSideOpen((value) => !value)}>{sideOpen ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}</button>
+          {onOpenSettings && <button className="icon-btn" aria-label="打开设置" title="设置：模型与 API" onClick={() => onOpenSettings("translation")}><Settings size={16} /></button>}
+          <button ref={moreBtnRef} className={moreOpen ? "btn tiny on" : "btn tiny"} aria-label="更多工具" aria-expanded={moreOpen} title="更多工具：文内查找 / 阅读回溯 / 裁白边 / 框选 / OCR / 编辑资料 / 导出译文" onClick={openMoreMenu}><MoreHorizontal size={15} /><span>更多</span></button>
         </div>
-        {job && <button className="btn tiny ghost" onClick={() => job && api.cancelJob(job.id)}><Square size={13} />取消</button>}
-        <button className="icon-btn" aria-label={sideOpen ? "收起侧栏" : "展开侧栏"} title={sideOpen ? "收起侧栏" : "展开侧栏"} onClick={() => setSideOpen((value) => !value)}>{sideOpen ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}</button>
       </header>
 
       {settingsHint && onOpenSettings && (
@@ -1472,7 +1697,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         </div>
 
         {selection && (
-          <FloatingLayer x={selection.anchor?.x ?? window.innerWidth / 2} y={selection.anchor?.y ?? window.innerHeight * 0.32} placement="above" boundsTop={56} onClose={quickResult ? undefined : () => { setSelection(null); setAnnotating(false); }} className="selection-toolbar" label="选区操作">
+          <FloatingLayer x={selectionToolbarAnchor.x} y={selectionToolbarAnchor.y} placement={selectionToolbarAnchor.placement} anchorRect={selection.anchorRect} boundsTop={56} onClose={quickResult ? undefined : () => { setSelection(null); setAnnotating(false); }} className="selection-toolbar" label="选区操作">
             <div className="selection-row">
               {HIGHLIGHT_COLORS.map((color) => {
                 const selected = annotating && draftColor === color.key;
@@ -1484,20 +1709,22 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
                   aria-label={color.name}><span className="sr-only">{color.name}</span></button>;
               })}
               <span className="toolbar-sep" />
-              <button className={annotating ? "tool on" : "tool"} onClick={() => setAnnotating((value) => !value)} title="写批注"><NotebookPen size={15} /><span className="sr-only">批注</span></button>
+              {/* Batch G3 · C05: every action now shows an icon + a short Chinese
+                  label (the old sr-only labels made the toolbar look like dots). */}
+              <button className={annotating ? "tool tool-labeled on" : "tool tool-labeled"} onClick={() => setAnnotating((value) => !value)} title="写批注" aria-label="写批注"><NotebookPen size={14} /><span className="tool-label">批注</span></button>
               {selection.area ? <>
-                <button className="tool" title="AI 解读图表" aria-label="AI 解读图表" onClick={() => areaAsk("chart")}><Sparkles size={15} /><span className="sr-only">AI 解读图表</span></button>
-                <button className="tool" title="公式转 LaTeX" aria-label="公式转 LaTeX" onClick={() => areaAsk("latex")}><span aria-hidden="true">∑</span><span className="sr-only">公式转 LaTeX</span></button>
-                <button className="tool" title="表格抽为 Markdown" aria-label="表格抽为 Markdown" onClick={() => areaAsk("table")}><span aria-hidden="true">▦</span><span className="sr-only">表格抽为 Markdown</span></button>
-                <button className="tool" title={selectionText ? "复制框选区域文字" : "框选区域内没有可复制的文字"} aria-label="复制选区文本" disabled={!selectionText} onClick={() => void copySelection()}><Copy size={15} /><span className="sr-only">复制选区文本</span></button>
+                <button className="tool tool-labeled" title="AI 解读图表" aria-label="AI 解读图表" onClick={() => areaAsk("chart")}><Sparkles size={14} /><span className="tool-label">图表</span></button>
+                <button className="tool tool-labeled" title="公式转 LaTeX" aria-label="公式转 LaTeX" onClick={() => areaAsk("latex")}><span aria-hidden="true">∑</span><span className="tool-label">公式→LaTeX</span></button>
+                <button className="tool tool-labeled" title="表格抽为 Markdown" aria-label="表格抽为 Markdown" onClick={() => areaAsk("table")}><span aria-hidden="true">▦</span><span className="tool-label">表格→MD</span></button>
+                <button className="tool tool-labeled" title={selectionText ? "复制框选区域文字" : "框选区域内没有可复制的文字"} aria-label="复制选区文本" disabled={!selectionText} onClick={() => void copySelection()}><Copy size={14} /><span className="tool-label">复制</span></button>
               </> : <>
-                <button className="tool" onClick={() => void translateSelection()} title="就地翻译选段（浮窗预览，不写入对话历史）"><Languages size={15} /><span className="sr-only">翻译</span></button>
-                <button className="tool" title="AI 就地解释选段" onClick={() => void quickAsk("explain")}><Sparkles size={15} /><span className="sr-only">解释</span></button>
-                <button className="tool" title="核查原文依据" aria-label="核查原文依据" onClick={() => void claimVerifySelection()}><span aria-hidden="true">🔍</span><span className="sr-only">核查原文依据</span></button>
-                <button className="tool" title="引用选段提问" onClick={quoteSelection}><MessageSquareQuote size={15} /><span className="sr-only">引用提问</span></button>
-                <button className="tool" title="复制选段" onClick={() => void copySelection()}><Copy size={15} /><span className="sr-only">复制</span></button>
+                <button className="tool tool-labeled" onClick={() => void translateSelection()} title="就地翻译选段（浮窗预览，不写入对话历史）" aria-label="就地翻译选段"><Languages size={14} /><span className="tool-label">翻译</span></button>
+                <button className="tool tool-labeled" title="AI 就地解释选段" aria-label="AI 就地解释选段" onClick={() => void quickAsk("explain")}><Sparkles size={14} /><span className="tool-label">解释</span></button>
+                <button className="tool tool-labeled" title="核查原文依据" aria-label="核查原文依据" onClick={() => void claimVerifySelection()}><span aria-hidden="true">🔍</span><span className="tool-label">核查</span></button>
+                <button className="tool tool-labeled" title="引用选段提问" aria-label="引用选段提问" onClick={quoteSelection}><MessageSquareQuote size={14} /><span className="tool-label">引用</span></button>
+                <button className="tool tool-labeled" title="复制选段" aria-label="复制选段" onClick={() => void copySelection()}><Copy size={14} /><span className="tool-label">复制</span></button>
               </>}
-              <button className="tool subtle" aria-label="关闭选区工具" onClick={() => setSelection(null)}><X size={14} /></button>
+              <button className="tool subtle" aria-label="关闭选区工具" title="关闭选区工具" onClick={() => setSelection(null)}><X size={14} /></button>
             </div>
             {!selection.area && !annotating && contextualChips(selection.quote).length > 0 && <div className="selection-chips">
               {contextualChips(selection.quote).map((chip) => <button key={chip.label} className="chip-action" onClick={() => void quickAsk("explain", chip.question)}>{chip.label}</button>)}
@@ -1511,7 +1738,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         )}
 
         {quickResult && (
-          <FloatingLayer x={quickResult.x} y={quickResult.y + 18} placement="auto" boundsTop={56}
+          <FloatingLayer x={quickResult.x} y={quickResult.y + 18} placement="auto" gap={8} anchorRect={quickResult.anchorRect} boundsTop={FLOATING_BOUNDS_TOP}
             onClose={closeQuick} className="quick-answer" label={quickTitle}>
             <div className="quick-answer-head">
               <Sparkles size={14} />
@@ -1531,7 +1758,9 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
               {quickResult.error
                 ? <p role="alert">{quickResult.error}</p>
                 : quickResult.answer
-                  ? <p className="quick-answer-text">{quickResult.answer}{quickResult.loading ? <span className="quick-caret">▍</span> : null}</p>
+                  // Batch G3 · C05: render the answer as Markdown so 「公式→LaTeX」
+                  // really shows KaTeX and 「表格→MD」 really shows a table.
+                  ? <MarkdownAnswer text={quickResult.answer + (quickResult.loading ? " ▍" : "")} onPageRef={(target) => jumpTo(target, 0)} />
                   : <p className="muted small">{quickPlaceholder}</p>}
             </div>
             <div className="quick-answer-actions">
@@ -1735,7 +1964,14 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       </div>
 
       {showTranslateMenu && (
-        <FloatingLayer x={window.innerWidth - 60} y={64} onClose={() => { setShowTranslateMenu(false); setTranslateRangeOpen(false); }} className="menu translate-floating" label="翻译选项">
+        <FloatingLayer x={translateMenuAnchor.x} y={translateMenuAnchor.y} placement="below" gap={6} boundsTop={FLOATING_BOUNDS_TOP}
+          onClose={() => { setShowTranslateMenu(false); setTranslateRangeOpen(false); }} className="menu translate-floating" label="翻译菜单" ignore={translateWrapRef}>
+          {/* Batch G3 · G2 contract: per-request thinking toggle, default off. */}
+          <label className="menu-toggle-row" title="开启后翻译公式/复杂长句推理更深，但耗时约增加 3~5 倍；默认关闭最快">
+            <input type="checkbox" checked={translateThinking} onChange={(event) => setTranslateThinking(event.target.checked)} />
+            <span>深度思考模式（更准但较慢）</span>
+          </label>
+          <div className="menu-sep" />
           <button onClick={() => void startTranslate(String(page))}>只翻译当前页（第 {page} 页）</button>
           {translateRangeOpen ? (
             <div className="translate-range">
@@ -1750,6 +1986,30 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
           )}
           {translateRangeError && <p className="small translate-range-error" role="alert">{translateRangeError}</p>}
           <button onClick={() => void startTranslate(undefined)}>翻译全文</button>
+          {translated?.versionId && <>
+            <div className="menu-sep" />
+            <button onClick={() => void exportTranslatedPdf()}><Download size={14} />导出译文 PDF</button>
+            <button onClick={() => void revealTranslatedPdf()}><FolderOpen size={14} />在文件夹中显示译文</button>
+          </>}
+        </FloatingLayer>
+      )}
+
+      {moreOpen && (
+        <FloatingLayer x={moreAnchor.x} y={moreAnchor.y} placement="below" gap={6} boundsTop={FLOATING_BOUNDS_TOP}
+          onClose={() => setMoreOpen(false)} className="menu more-tools" label="更多工具菜单" ignore={moreBtnRef}>
+          <button onClick={() => { setMoreOpen(false); setFindOpen(true); }}><Search size={14} />文内查找（Ctrl+F）</button>
+          <button onClick={() => { setMoreOpen(false); goBack(); }} disabled={!historyBack.current.length}><Undo2 size={14} />上次阅读位置（Alt+←）</button>
+          <button onClick={() => { setMoreOpen(false); goForward(); }} disabled={!historyForward.current.length}><Redo2 size={14} />下次阅读位置（Alt+→）</button>
+          <button className={autoCrop ? "on" : ""} aria-pressed={autoCrop} onClick={() => setAutoCrop((value) => !value)}><Crop size={14} />自动裁白边{autoCrop ? "（已开）" : ""}</button>
+          <button className={tool === "area" ? "on" : ""} aria-pressed={tool === "area"} onClick={() => { setMoreOpen(false); toggleAreaTool(); }}><Square size={14} />框选工具</button>
+          <div className="menu-sep" />
+          <button onClick={() => void ocrCurrentPage()}><ScanText size={14} />强制 OCR 当前页</button>
+          <button onClick={() => { setParsePillPinned((value) => !value); setMoreOpen(false); }} aria-pressed={parsePillPinned}><ListTree size={14} />{parsePillPinned ? "隐藏索引状态胶囊" : "显示索引状态胶囊"}</button>
+          <button onClick={() => { setMoreOpen(false); setEditing(true); }}><Pencil size={14} />编辑论文资料</button>
+          {translated?.versionId && <>
+            <div className="menu-sep" />
+            <button onClick={() => void exportTranslatedPdf()}><Download size={14} />导出译文 PDF</button>
+          </>}
         </FloatingLayer>
       )}
     </div>

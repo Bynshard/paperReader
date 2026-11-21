@@ -13,7 +13,17 @@ function createAiService({directory,call,openExternal,emit,client,codexBinary}){
   // saving or loading settings fail.
   const syncChatModel=async()=>{try{await call('set_chat_model',{model:settings.chat_model||''},5000);}catch{/* older sidecar or a timeout */}};
   const flushDelta=()=>{clearTimeout(deltaTimer);deltaTimer=null;if(lastDelta){emit({event:'ai_delta',...lastDelta});lastDelta=null;}};
-  codex.on('delta',p=>{lastDelta=p;if(!deltaTimer)deltaTimer=setTimeout(flushDelta,50);});
+  // Rust broadcasts `ai_delta` itself on the API path (answer + reasoning); the
+  // Codex path lands here.  Normalise the payload so a reasoning delta is never
+  // silently dropped, whichever spelling the backend uses.
+  const normalizeDelta=(p)=>{
+    const payload={...p};
+    if(typeof payload.reasoning!=='string'&&typeof payload.reasoning_content==='string')payload.reasoning=payload.reasoning_content;
+    delete payload.reasoning_content;
+    if(typeof payload.answer!=='string')payload.answer=typeof payload.text==='string'?payload.text:'';
+    return payload;
+  };
+  codex.on('delta',p=>{lastDelta=normalizeDelta(p);if(!deltaTimer)deltaTimer=setTimeout(flushDelta,50);});
   codex.on('status',p=>emit({event:'ai_status',...p}));
   codex.on('account',p=>{
     if(p.method==='account/login/completed'){
@@ -70,8 +80,11 @@ function createAiService({directory,call,openExternal,emit,client,codexBinary}){
       if(settings.provider!=='codex'){
         if(p.kind==='translate'){const r=await call('translate_text',{text:p.question},300000);return {answer:r.text,sources:[]};}
         // Optional chat-only model (e.g. a stronger reasoning model while
-        // translation stays on a cheap fast model).
-        const request=settings.chat_model?{...p,model:settings.chat_model}:p;
+        // translation stays on a cheap fast model).  `thinking` is an explicit
+        // per-turn switch (Batch G2/G6): it must reach the sidecar untouched so
+        // Rust can route DeepSeek's `{"thinking":{"type":"enabled"}}` per request.
+        const thinking=typeof p?.thinking==='boolean'?p.thinking:undefined;
+        const request={...p,...(settings.chat_model?{model:settings.chat_model}:{}),...(thinking===undefined?{}:{thinking})};
         // Older callers omit request_id; keep the plain buffered path for them and
         // only take over the busy lock when this turn can actually be streamed.
         if(!p||typeof p.paper_id!=='string'||typeof p.request_id!=='string'||!/^[a-zA-Z0-9-]{1,80}$/.test(p.request_id))return call('explain',request,300000);

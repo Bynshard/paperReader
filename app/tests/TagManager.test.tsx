@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import TagManager from '../src/TagManager';
 const {tagRename,tagSetColor,tagDelete}=vi.hoisted(()=>({tagRename:vi.fn(),tagSetColor:vi.fn(),tagDelete:vi.fn()}));
@@ -20,11 +20,13 @@ describe('tag management',()=>{
   });
   it('deletes a tag after confirmation without deleting papers',async()=>{
     tagDelete.mockResolvedValue({ok:true,deleted:'t1',papers_unassigned:4});
-    vi.spyOn(window,'confirm').mockReturnValue(true);
     const changed=vi.fn().mockResolvedValue(undefined);
     render(<TagManager tags={tags} onChanged={changed} onClose={vi.fn()}/>);
     fireEvent.click(screen.getByText('KV Cache'));
     fireEvent.click(screen.getByRole('button',{name:'删除标签'}));
+    // Batch G4: the in-app dialog owns the destructive confirmation.
+    const dialog=await waitFor(()=>{const card=document.querySelector('.confirm-card');expect(card).not.toBeNull();return card as HTMLElement;});
+    fireEvent.click(within(dialog).getByRole('button',{name:'删除标签'}));
     await waitFor(()=>expect(tagDelete).toHaveBeenCalledWith('t1'));
     expect(changed).toHaveBeenCalled();
   });

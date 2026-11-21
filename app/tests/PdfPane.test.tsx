@@ -67,7 +67,7 @@ describe('virtual PDF pages',()=>{
       expect(options.url).toBeUndefined();
     } finally { view.unmount(); }
   });
-  it('keeps the current scale when a hidden pane cannot be measured for fit',async()=>{
+  it('returns 0 when a hidden pane cannot be measured for fit',async()=>{
     let api:PaneApi|null=null;
     const view=render(<PdfPane bytes={new Uint8Array([1])} scale={1.15} annotations={[]} side="source" registerApi={(value)=>{api=value;}}/>);
     try {
@@ -75,7 +75,9 @@ describe('virtual PDF pages',()=>{
       const scroll=view.container.querySelector<HTMLElement>('.pane-scroll')!;
       Object.defineProperty(scroll,'clientWidth',{value:0,configurable:true});
       Object.defineProperty(scroll,'clientHeight',{value:0,configurable:true});
-      expect(api!.fit('width')).toBe(1.15);
+      // Batch G3 contract: 0 = "cannot measure yet"; the reader then keeps its
+      // current scale and `Math.min` skips this pane in dual mode.
+      expect(api!.fit('width')).toBe(0);
     } finally { view.unmount(); }
   });
   it('restores a distant initial page without emitting a user scroll',async()=>{

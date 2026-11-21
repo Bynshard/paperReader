@@ -10,9 +10,28 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
 type Rect = Annotation["rects"][number];
 export type TextBlock = { bbox: number[]; text: string; kind?:string };
 type Block = TextBlock;
+/**
+ * A pane narrower than this is hidden (inactive Multi-Tab / collapsed narrow
+ * layout) or not laid out yet: `fit()` refuses to measure it (Batch G3).
+ */
+const MIN_FIT_CLIENT_WIDTH = 120;
+/** Page breathing room around the sheet when fitting (6px per side). */
+const FIT_PAGE_PADDING = 12;
+/** Vertical scrollbar + sub-pixel rounding safety margin (~24px, avoids a 4px horizontal scroll). */
+const FIT_SCROLLBAR_MARGIN = 24;
+/** Total horizontal inset removed from the scroll container before fitting. */
+const FIT_HORIZONTAL_INSET = FIT_PAGE_PADDING + FIT_SCROLLBAR_MARGIN;
 export type Selection = {
   page: number; rects: Rect[]; quote: string; side: "source" | "translated";
-  anchor?: { x: number; y: number }; area?: boolean; areaText?: string;
+  /** Anchor point (centre-top of the selection) kept for older callers/tests. */
+  anchor?: { x: number; y: number };
+  /**
+   * Viewport rect of the selection (`Range#getBoundingClientRect()` or the
+   * marquee box). The reader feeds it to `resolveAnchorRectPopoverPosition` so
+   * the toolbar/quick-answer bubble never covers the selected text (Batch G3).
+   */
+  anchorRect?: { left: number; top: number; width: number; height: number };
+  area?: boolean; areaText?: string;
   /** Additional page fragments when text selection crosses a page boundary. */
   extraSlices?: { page: number; rects: Rect[] }[];
   /** PNG data URL cropped from the rendered page (marquee/vision). */
@@ -33,6 +52,10 @@ export type PaneApi = {
   parsePage: (page:number, options?:{forceOcr?:boolean;signal?:AbortSignal;progress?:(message:string)=>void}) => Promise<Block[]>;
   getOutline: () => Promise<OutlineItem[]>;
   find: (query: string, options?: { caseSensitive?: boolean }) => Promise<FindMatch[]>;
+  /**
+   * Returns the scale that fits the pane, or `0` when the pane cannot be
+   * measured yet (hidden tab / layout not ready) so callers keep their scale.
+   */
   fit: (mode: "width" | "page") => number;
   prepareZoom?: (focal?: { clientX: number; clientY: number }) => void;
   thumbnail: (page: number, width?: number) => Promise<string>;
@@ -913,17 +936,20 @@ export default function PdfPane(props: Props) {
   }, []);
   const fit = useCallback((mode: "width" | "page") => {
     const element = scroll.current;
-    if (!element) return state.current.scale;
-    // Hidden tabs report 0; falling back to 200px would collapse fit-width to
-    // the 0.4 minimum (BUG-04). Keep the current scale instead.
-    if (element.clientWidth <= 0 || element.clientHeight <= 0) return state.current.scale;
+    if (!element) return 0;
+    // 0 means "cannot measure yet": a hidden Multi-Tab reports clientWidth 0 and
+    // fitting it would collapse fit-width to the 0.4 minimum (BUG-04). The reader
+    // treats 0 as "keep the current scale" and `Math.min` skips it in dual mode.
+    if (element.clientWidth < MIN_FIT_CLIENT_WIDTH || element.clientHeight <= 0) return 0;
     const index = Math.max(0, position().page - 1);
     const full = sizes.current.get(index) ?? { w: state.current.natural.w, h: state.current.natural.h };
     const crop = crops.current.get(index);
     // Fit the cropped body box so auto-crop really enlarges the text.
     const size = crop ? { w: crop.w, h: crop.h } : full;
-    const width = Math.max(200, element.clientWidth - 36);
-    const height = Math.max(200, element.clientHeight - 36);
+    // The 24px scrollbar margin rides inside FIT_HORIZONTAL_INSET so a fitted
+    // page never lands exactly on the edge and spawns a 4px horizontal scrollbar.
+    const width = Math.max(200, element.clientWidth - FIT_HORIZONTAL_INSET);
+    const height = Math.max(200, element.clientHeight - FIT_HORIZONTAL_INSET);
     const scale = mode === "width" ? width / size.w : Math.min(width / size.w, height / size.h);
     return Math.max(0.4, Math.min(4, Number(scale.toFixed(2))));
   }, [position]);
@@ -1306,6 +1332,7 @@ export default function PdfPane(props: Props) {
       imageDataUrl: cropAreaImage(current.holder, box),
       rects: [{ x: (left - current.bounds.left) / current.bounds.width, y: (top - current.bounds.top) / current.bounds.height, w: width / current.bounds.width, h: height / current.bounds.height }],
       anchor: { x: left + width / 2, y: top },
+      anchorRect: { left, top, width, height },
     });
   };
   // ---- two-finger pinch preview (CSS transform only, no React state) ----
@@ -1456,7 +1483,10 @@ export default function PdfPane(props: Props) {
     if (signature === lastSelectionKey.current) return;
     lastSelectionKey.current = signature;
     const box = range.getBoundingClientRect();
-    latest.current.onSelect?.({ page, rects, quote, side, anchor: { x: box.left + box.width / 2, y: box.top }, extraSlices });
+    latest.current.onSelect?.({ page, rects, quote, side, anchor: { x: box.left + box.width / 2, y: box.top },
+      // Viewport rect of the whole range: the reader anchors the floating toolbar
+      // and the quick-answer bubble to it so neither covers the selection.
+      anchorRect: { left: box.left, top: box.top, width: box.width, height: box.height }, extraSlices });
   };
   selectHandler.current = handleSelection;
   const byPage = useMemo(() => {

@@ -322,6 +322,65 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .zoom { display: flex; align-items: center; gap: 1px; }
 .zoom-select { padding: 4px 4px !important; font-size: 11px; }
 .translate-wrap { position: relative; display: flex; align-items: center; gap: 3px; }
+
+/* ---------- Batch G3 · single-line three-zone reader header ---------- */
+.reader-head.head-3 {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center; gap: 10px; flex-wrap: nowrap;
+}
+.head-zone { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.head-left { overflow: hidden; }
+.head-center { justify-self: center; white-space: nowrap; }
+.head-right { justify-content: flex-end; }
+.head-zone .reader-title { flex: 1 1 auto; min-width: 0; }
+.head-left .select.compact { max-width: 132px; }
+/* Zoom pill group: - | % | + | 适配页宽 */
+.zoom-group { display: inline-flex; align-items: center; gap: 1px; padding: 2px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); }
+.zoom-group .icon-btn { width: 26px; height: 26px; border-radius: 50%; }
+.zoom-group .zoom-select { border: 0; background: transparent; padding: 3px 2px !important; }
+.zoom-group .zoom-select:focus { box-shadow: none; }
+.zoom-sep { width: 1px; height: 18px; background: var(--line); margin: 0 3px; }
+.fit-width-btn { border-radius: 999px; border-color: transparent; background: transparent; padding: 4px 9px; gap: 5px; }
+.fit-width-btn:hover { background: var(--accent-soft); border-color: var(--accent-line); }
+.fit-width-btn.on { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent); font-weight: 650; }
+.fit-width-btn.on:hover { background: var(--accent-line); color: var(--accent-strong); }
+/* 「划词即译」 quick-toggle capsule */
+.pill-toggle {
+  display: inline-flex; align-items: center; gap: 5px; padding: 5px 10px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--panel); color: var(--muted); font-size: 11.5px; white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.pill-toggle:hover { border-color: var(--accent-line); color: var(--accent); }
+.pill-toggle.on { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent); font-weight: 650; }
+.frame-btn { white-space: nowrap; }
+.translate-chevron { width: 28px; height: 30px; border-radius: 8px; }
+.menu-toggle-row {
+  display: flex; align-items: center; gap: 8px; padding: 7px 9px; border-radius: 7px;
+  font-size: 12.5px; color: var(--ink); cursor: pointer; line-height: 1.4;
+}
+.menu-toggle-row:hover { background: #f2f4f1; }
+.menu-toggle-row input { flex-shrink: 0; }
+.more-tools { min-width: 220px; }
+.more-tools button.on { background: var(--accent-soft); color: var(--accent); }
+/* Selection toolbar: icon + short label instead of sr-only glyphs. */
+.selection-toolbar { max-width: min(620px, calc(100vw - 20px)); }
+.selection-row { flex-wrap: nowrap; }
+.tool.tool-labeled { width: auto; display: inline-flex; align-items: center; gap: 4px; padding: 0 7px; height: 27px; font-size: 11.5px; color: #3d4247; white-space: nowrap; }
+.tool.tool-labeled:hover { background: #eef1ee; }
+.tool-label { line-height: 1; }
+/* The quick bubble renders Markdown (KaTeX / tables), so it needs answer typography. */
+.quick-answer .markdown-answer { font-size: 13px; line-height: 1.7; }
+.quick-answer .markdown-answer > *:first-child { margin-top: 0; }
+.quick-answer .markdown-answer > *:last-child { margin-bottom: 0; }
+
+/* Squeezed desktop (1051–1280px): keep the single line, drop only the wording
+   of the two toggle capsules — their aria-label/title stay intact. */
+@media (min-width: 1051px) and (max-width: 1280px) {
+  .head-right { gap: 4px; }
+  .pill-toggle span, .head-right .btn.tiny span { display: none; }
+  .pill-toggle { padding: 5px 8px; }
+  .head-right .btn.tiny { padding: 4px 6px; }
+}
 .jobbar { display: flex; align-items: center; gap: 12px; padding: 6px 16px; background: var(--accent-soft); border-bottom: 1px solid var(--accent-line); font-size: 12px; color: var(--accent-strong); }
 .jobbar-text { white-space: nowrap; }
 .progress { flex: 1; height: 4px; border-radius: 4px; background: var(--accent-line); overflow: hidden; }
@@ -832,6 +891,13 @@ button.note-comment.empty { color: var(--muted); border: 1px dashed var(--line);
 
   /* Top bar wraps instead of overflowing on a 917dp-wide screen. */
   .reader-head { padding: 6px 8px; gap: 4px; }
+  /* The three-zone grid falls back to wrapping rows on tablet portrait. */
+  .reader-head.head-3 { display: flex; flex-wrap: wrap; }
+  .head-zone { flex: 1 1 100%; flex-wrap: wrap; }
+  .head-left { overflow: visible; }
+  .head-center, .head-right { justify-content: flex-start; }
+  .head-right { gap: 4px; }
+  .head-center { gap: 6px; }
   .reader-title { flex-basis: 100%; order: -1; }
   .find-bar { left: 8px; right: 8px; }
   .find-bar input { width: 100%; }
@@ -896,3 +962,57 @@ button.note-comment.empty { color: var(--muted); border: 1px dashed var(--line);
 
 .mcp-card { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; background: #fbfaf7; }
 .mcp-json { margin: 0; padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11.5px; line-height: 1.55; max-height: 180px; overflow: auto; }
+
+/* ---- Batch G4: in-app confirmation dialog (replaces native confirm) ---- */
+.confirm-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(18, 20, 24, 0.42);
+  backdrop-filter: blur(2px);
+  animation: confirm-overlay-in 0.14s ease-out;
+}
+.confirm-card {
+  width: min(440px, 100%);
+  padding: 18px 18px 16px;
+  border: 1px solid var(--line, #dedbd0);
+  border-radius: 14px;
+  background: var(--panel, #fbfaf6);
+  color: var(--ink);
+  box-shadow: 0 24px 60px -20px rgba(20, 24, 28, 0.38);
+  animation: confirm-card-in 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.confirm-head { display: flex; align-items: flex-start; gap: 12px; }
+.confirm-icon {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: var(--accent-soft, #eef3f0);
+  color: var(--accent, #2f6f5e);
+}
+.confirm-icon.danger { background: var(--danger-soft, #fbeceb); color: var(--danger, #b23b32); }
+.confirm-body { flex: 1; min-width: 0; }
+.confirm-title-row { display: flex; align-items: flex-start; gap: 8px; }
+.confirm-title { margin: 0; font-size: 15.5px; line-height: 1.4; font-weight: 650; }
+.confirm-close { margin-left: auto; padding: 2px; border-color: transparent; background: transparent; color: var(--muted); }
+.confirm-close:hover { background: rgba(24, 26, 31, 0.06); }
+.confirm-description { margin: 8px 0 0; font-size: 12.8px; line-height: 1.65; color: var(--muted, #666); white-space: pre-wrap; }
+.confirm-hint { margin: 8px 0 0; font-size: 11.8px; line-height: 1.55; color: var(--muted, #666); }
+.confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.confirm-actions .btn { min-width: 84px; justify-content: center; }
+.confirm-actions .btn.danger { border-color: var(--danger, #b23b32); background: var(--danger, #b23b32); color: #fff; }
+.confirm-actions .btn.danger:hover { border-color: #9c3129; background: #9c3129; }
+.confirm-actions .btn:focus-visible { outline: 2px solid var(--accent-line, #9dc8bb); outline-offset: 2px; }
+@keyframes confirm-overlay-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes confirm-card-in { from { opacity: 0; transform: translateY(6px) scale(0.985); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .confirm-overlay, .confirm-card { animation: none; }
+}

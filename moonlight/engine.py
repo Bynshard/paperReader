@@ -27,8 +27,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-DEFAULT_MODEL = "qwen3.8-flash"
-DEFAULT_UPSTREAM = "https://opencode.ai/zen/go/v1"
+# DeepSeek official defaults (2026): one key, one model, thinking controlled
+# per request by the local gateway.
+DEFAULT_MODEL = "deepseek-flash"
+DEFAULT_UPSTREAM = "https://api.deepseek.com/v1"
 
 ProgressCb = Callable[[dict[str, Any]], None]
 

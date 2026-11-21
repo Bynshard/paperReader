@@ -1,4 +1,4 @@
-import {render,screen,fireEvent,waitFor} from '@testing-library/react';
+import {render,screen,fireEvent,waitFor,within} from '@testing-library/react';
 import {describe,it,expect,vi} from 'vitest';
 import FolderManager from '../src/FolderManager';
 import OrganizePapers from '../src/OrganizePapers';
@@ -29,9 +29,11 @@ describe('library organization',()=>{
  });
  it('deletes a directory through the backend and keeps the papers',async()=>{
   folderDelete.mockResolvedValue({ok:true,deleted:'child',parent_id:'parent',reparented:0,papers_unassigned:3});
-  vi.spyOn(window,'confirm').mockReturnValue(true);
   const changed=vi.fn().mockResolvedValue(undefined);render(<FolderManager items={folders} onChanged={changed} onClose={vi.fn()}/>);
   fireEvent.change(screen.getByLabelText('编辑目录'),{target:{value:'child'}});fireEvent.click(screen.getByRole('button',{name:'删除目录'}));
+  // Batch G4: the in-app dialog owns the destructive confirmation.
+  const dialog=await waitFor(()=>{const card=document.querySelector('.confirm-card');expect(card).not.toBeNull();return card as HTMLElement;});
+  fireEvent.click(within(dialog).getByRole('button',{name:'删除目录'}));
   await waitFor(()=>expect(folderDelete).toHaveBeenCalledWith('child'));expect(changed).toHaveBeenCalled();await screen.findByText(/目录已删除/);
  });
 });

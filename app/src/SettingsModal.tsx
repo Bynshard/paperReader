@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Cloud, Copy, CopyCheck, DatabaseBackup, Languages, LibraryBig, Sparkles, Tablet, X } from "lucide-react";
 import AiSettings from "./AiSettings";
 import BackupSettings from "./BackupSettings";
@@ -6,7 +6,8 @@ import CloudSync from "./CloudSync";
 import DuplicateFinder from "./DuplicateFinder";
 import LanPairing from "./LanPairing";
 import TranslationSettings from "./TranslationSettings";
-import type { AppInfo, Paper } from "./types";
+import { api } from "./api";
+import type { AppInfo, Paper, ProviderPreset } from "./types";
 
 export type TabKey = "general" | "translation" | "ai" | "cloud" | "backup" | "tablet";
 
@@ -43,17 +44,39 @@ async function copyText(text: string) {
 
 const TABS: { key: TabKey; label: string; icon: ReactNode }[] = [
   { key: "general", label: "通用与论文库", icon: <LibraryBig size={16} /> },
-  { key: "translation", label: "翻译引擎", icon: <Languages size={16} /> },
+  // 第二个页签升级为「模型与 API（DeepSeek）」：1-Key 快速接入 + 预设 + 思考策略。
+  // 内部 key 仍为 "translation"，兼容 App 的 openSettings("translation") 调用。
+  { key: "translation", label: "模型与 API（DeepSeek）", icon: <Languages size={16} /> },
   { key: "ai", label: "AI 阅读助手", icon: <Sparkles size={16} /> },
   { key: "cloud", label: "云同步", icon: <Cloud size={16} /> },
   { key: "backup", label: "备份与恢复", icon: <DatabaseBackup size={16} /> },
   { key: "tablet", label: "平板伴读", icon: <Tablet size={16} /> },
 ];
 
+const PRESET_LABELS: Record<ProviderPreset, string> = {
+  deepseek: "DeepSeek 官方（推荐）",
+  openai: "OpenAI 兼容接口",
+  custom: "自定义中转 / 本地模型",
+};
+
+function presetLabel(preset?: string): string {
+  if (preset === "deepseek" || preset === "openai" || preset === "custom") return PRESET_LABELS[preset];
+  return "—";
+}
+
 export default function SettingsModal({ info, onClose, onChanged, onOpenPaper, initialTab }: { info: AppInfo | null; onClose: () => void; onChanged: () => void; onOpenPaper?: (paper: Paper) => void; /** FEAT-UX-01: open directly on a specific settings pane (defaults to general). */ initialTab?: TabKey }) {
   const [tab, setTab] = useState<TabKey>(initialTab ?? "general");
   const [duplicates, setDuplicates] = useState(false);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  // 「通用与论文库」要显示刚保存的模型/凭据：保存后立刻重新拉一次 app_info，
+  // 而不是等下一次打开弹窗（C03 实时摘要）。
+  const [liveInfo, setLiveInfo] = useState<AppInfo | null>(info);
+  useEffect(() => { setLiveInfo(info); }, [info]);
+  const refreshInfo = () => {
+    onChanged();
+    api.appInfo().then(setLiveInfo).catch(() => undefined);
+  };
+  const shown = liveInfo ?? info;
   const mcpJson = mcpConfigText(info?.library);
   const copyMcp = async () => {
     try { await copyText(mcpJson); setCopyState("copied"); }
@@ -79,12 +102,14 @@ export default function SettingsModal({ info, onClose, onChanged, onOpenPaper, i
               <section className="settings-section">
                 <h3>通用与论文库</h3>
                 <dl>
-                  <dt>版本</dt><dd>{info?.version || "—"}</dd>
-                  <dt>论文库目录</dt><dd className="mono small">{info?.library || "—"}</dd>
-                  <dt>PDF 翻译模型</dt><dd>{info?.model || "—"}</dd>
-                  <dt>凭据</dt><dd>{info?.credentialConfigured ? "已配置（仅主进程 / 服务进程可见）" : "未配置 API：可在翻译引擎中填写，或登录 Codex 使用论文问答"}</dd>
+                  <dt>版本</dt><dd>{shown?.version || "—"}</dd>
+                  <dt>论文库目录</dt><dd className="mono small">{shown?.library || "—"}</dd>
+                  <dt>服务商预设</dt><dd>{presetLabel(shown?.providerPreset)}</dd>
+                  <dt>PDF 翻译模型</dt><dd>{shown?.model || "—"}</dd>
+                  <dt>论文问答深度思考</dt><dd>{shown?.chatThinking === false ? "已关闭（响应更快）" : "已开启（默认，逻辑与公式推导更准）"}</dd>
+                  <dt>凭据</dt><dd>{shown?.credentialConfigured ? "已配置（仅主进程 / 服务进程可见）" : "未配置 API：可在「模型与 API（DeepSeek）」中填写 Key，或登录 Codex 使用论文问答"}</dd>
                   <dt>离线能力</dt><dd>导入、分类、检索、原文阅读、批注与导出不依赖网络</dd>
-                  <dt>升级快照</dt><dd className="mono small">{info?.library ? `${info.library}/backups` : "—"}（结构升级前自动生成，保留最近 5 份）</dd>
+                  <dt>升级快照</dt><dd className="mono small">{shown?.library ? `${shown.library}/backups` : "—"}（结构升级前自动生成，保留最近 5 份）</dd>
                 </dl>
                 <section className="settings-section">
                   <h3>论文库维护</h3>
@@ -104,7 +129,7 @@ export default function SettingsModal({ info, onClose, onChanged, onOpenPaper, i
                 </section>
               </section>
             )}
-            {tab === "translation" && <TranslationSettings />}
+            {tab === "translation" && <TranslationSettings onChanged={refreshInfo} />}
             {tab === "ai" && <AiSettings />}
             {tab === "cloud" && <CloudSync onChanged={onChanged} />}
             {tab === "backup" && <BackupSettings />}

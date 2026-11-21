@@ -9,7 +9,7 @@
 //! surfaced to the reader as a citation.
 
 use crate::ai;
-use crate::engine::chat;
+use crate::engine::{chat, ThinkingMode};
 use crate::library::Library;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
@@ -121,7 +121,9 @@ pub fn matrix(lib: &Arc<Library>, params: &Value) -> Result<Value> {
         }),
         json!({"role": "user", "content": prompt}),
     ];
-    let reply = chat(&gateway, messages, 0.1)
+    // § C02: the comparison matrix is deep reasoning work, so it follows the
+    // saved Q&A thinking policy.
+    let reply = chat(&gateway, messages, 0.1, ThinkingMode::from_bool(lib.chat_thinking()))
         .map_err(|err| anyhow!("模型调用失败：{err}。请检查网络与「设置 → AI 阅读助手」配置后重试。"))?;
     parse_matrix_reply(&reply, &dimensions, &contexts)
 }

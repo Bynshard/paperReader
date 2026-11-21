@@ -14,6 +14,7 @@ import Inspector from "./Inspector";
 import SettingsModal, { type TabKey } from "./SettingsModal";
 import SynthesisModal from "./SynthesisModal";
 import LibraryAgentModal from "./LibraryAgentModal";
+import { useConfirm } from "./ConfirmDialog";
 import { api } from "./api";
 import type { CitationFormat } from "./PaperMenu";
 import type { AppInfo, Paper, PaperPageOptions, PaperSort, PaperSummary } from "./types";
@@ -39,6 +40,7 @@ type WorkspaceTab = { paper: Paper; jump?: ReaderJump; lastActive: number };
 
 export default function App() {
   const client = useQueryClient();
+  const askConfirm = useConfirm();
   const [filter, setFilter] = useState<Filter>({ kind: "all" });
   const [query, setQuery] = useState("");
   const [search, setSearch] = useState("");
@@ -318,17 +320,34 @@ export default function App() {
     catch (e) { setToast(`批量恢复失败：${(e as Error).message}`); }
   };
   const purgeMany = async (ids: string[]) => {
-    if (!confirm(`永久删除所选的 ${ids.length} 篇论文？只删除本应用管理的文件。`)) return;
+    const ok = await askConfirm({
+      title: `永久删除所选的 ${ids.length} 篇论文？`,
+      description: "只删除本应用管理的文件，原始 PDF 若在库外不受影响。此操作不可撤销。",
+      confirmLabel: "永久删除",
+      danger: true,
+    });
+    if (!ok) return;
     try { const result = await api.bulkPurge(ids); await reload(); setToast(`已永久删除 ${result.purged} 篇${result.failed.length ? `，失败 ${result.failed.length} 篇` : ""}`); }
     catch (e) { setToast(`批量删除失败：${(e as Error).message}`); }
   };
   const emptyTrash = async () => {
-    if (!confirm("清空回收站并永久删除其中的全部论文？只删除本应用管理的文件。")) return;
+    const ok = await askConfirm({
+      title: "清空回收站？",
+      description: "回收站中的全部论文将被永久删除，只删除本应用管理的文件。此操作不可撤销。",
+      confirmLabel: "清空回收站",
+      danger: true,
+    });
+    if (!ok) return;
     try { const result = await api.emptyTrash(); await reload(); setToast(`回收站已清空：删除 ${result.purged} 篇${result.failed.length ? `，失败 ${result.failed.length} 篇` : ""}`); }
     catch (e) { setToast(`清空回收站失败：${(e as Error).message}`); }
   };
   const translateMany = async (ids: string[]) => {
-    if (!confirm(`为所选 ${ids.length} 篇论文启动整篇翻译？任务会在后台依次排队。`)) return;
+    const ok = await askConfirm({
+      title: `为所选 ${ids.length} 篇论文启动整篇翻译？`,
+      description: "翻译任务会在后台依次排队，可随时在任务中心查看进度或取消。",
+      confirmLabel: "开始翻译",
+    });
+    if (!ok) return;
     let started = 0;
     try {
       for (const id of ids) { await api.startTranslate(id); started++; }
@@ -351,7 +370,16 @@ export default function App() {
   };
   const trash = async (paper: PaperSummary) => { await api.trash(paper.id); setToast(`已移到回收站：${paper.title.slice(0, 40)}`); await reload(); };
   const restore = async (paper: PaperSummary) => { await api.restore(paper.id); await reload(); };
-  const purge = async (paper: PaperSummary) => { if (!confirm(`永久删除《${paper.title}》？只删除本应用管理的文件。`)) return; await api.purge(paper.id); await reload(); };
+  const purge = async (paper: PaperSummary) => {
+    const ok = await askConfirm({
+      title: `永久删除《${paper.title}》？`,
+      description: "只删除本应用管理的文件，此操作不可撤销。",
+      confirmLabel: "永久删除",
+      danger: true,
+    });
+    if (!ok) return;
+    await api.purge(paper.id); await reload();
+  };
 
   const exportPaper = async (paper: PaperSummary, format: "bibtex" | "ris") => {
     const { text } = await api.exportPapers([paper.id], format);
@@ -427,11 +455,11 @@ export default function App() {
         </nav>
         <div className="nav-section">
           <div className="nav-title folder-heading"><span>目录</span><button className="btn tiny ghost" onClick={() => setShowFolders(true)}>新建 / 管理</button></div>
-          <FolderTreeView items={taxonomy.categories} selected={filter.kind === "category" ? filter.id : undefined} onSelect={(id, name) => changeFilter({ kind: "category", id, name })} onDropPapers={assignToCategory} onChanged={reload} />
+          <FolderTreeView items={taxonomy.categories} selected={filter.kind === "category" ? filter.id : undefined} onSelect={(id, name) => changeFilter({ kind: "category", id, name })} onDropPapers={assignToCategory} onChanged={reload} onError={setToast} />
         </div>
         <div className="nav-section">
           <div className="nav-title folder-heading"><span>标签</span><button className="btn tiny ghost" onClick={() => setShowTags(true)}>管理</button></div>
-          {taxonomy.tags.length > 0 && <TaxonomyList items={taxonomy.tags} label="论文标签" selected={filter.kind === "tag" ? taxonomy.tags.find((tag) => tag.name === filter.name)?.id : undefined} onSelect={(_id, name) => changeFilter({ kind: "tag", name })} onDropPapers={assignToTag} onChanged={reload} />}
+          {taxonomy.tags.length > 0 && <TaxonomyList items={taxonomy.tags} label="论文标签" selected={filter.kind === "tag" ? taxonomy.tags.find((tag) => tag.name === filter.name)?.id : undefined} onSelect={(_id, name) => changeFilter({ kind: "tag", name })} onDropPapers={assignToTag} onChanged={reload} onError={setToast} />}
         </div>
         <div className="sidebar-foot">
           <button className="nav-item small" onClick={() => setShowTasks(true)}>

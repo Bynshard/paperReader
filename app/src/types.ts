@@ -62,13 +62,18 @@ export type Block = {
 
 export type PaperSummary = Omit<Paper, "versions" | "abstract" | "notes"> & {
   has_translation: boolean;
+  /** 0-based page of the last reading position (Schema v3 `papers.last_read_page`). */
+  last_read_page?: number | null;
+  /** Page count of the primary source PDF, for the “在读 p.x/y” progress cell. */
+  total_pages?: number | null;
   /** First body match for the active full-text query (0-based page). */
   match_snippet?: { page: number; text: string; version_id?: string | null } | null;
 };
 export type PaperSort = "recent" | "title" | "year" | "citations";
 export type PaperPageOptions = {
   query?: string; category?: string; tag?: string; trashed?: boolean;
-  status?: string; favorite?: boolean; sort?: PaperSort; offset?: number; limit?: number;
+  status?: string; favorite?: boolean; has_translation?: boolean;
+  sort?: PaperSort; offset?: number; limit?: number;
 };
 export type PaperPage = { items: PaperSummary[]; total: number; offset: number; limit: number };
 
@@ -84,6 +89,8 @@ export type Annotation = {
   quote: string;
   color: string;
   comment: string;
+  /** Batch G8: visual style of the annotation (Schema v9, defaults to highlight). */
+  style?: "highlight" | "underline" | "strikeout";
   created_at: number;
 };
 
@@ -115,7 +122,38 @@ export type AppInfo = {
   headless: boolean;
   model: string;
   credentialConfigured: boolean;
+  /** 服务商预设（Batch G2）：「DeepSeek 官方 / OpenAI 兼容 / 自定义」。 */
+  providerPreset?: ProviderPreset | string;
+  /** 论文问答默认是否开启深度思考（Batch G2，默认 true）。 */
+  chatThinking?: boolean;
 };
+
+/** 服务商预设：DeepSeek 官方 / OpenAI 兼容 / 自定义中转或本地模型。 */
+export type ProviderPreset = "deepseek" | "openai" | "custom";
+
+/**
+ * 导出/定位版本 PDF 的入参。桌面端走 `pdf:export` / `pdf:reveal` IPC，
+ * 平板/浏览器模式降级为同源 `<a download>` 下载（或温和的桌面端提示）。
+ */
+export type VersionTarget = {
+  paperId?: string;
+  kind?: "source" | "translated";
+  versionId?: string;
+  defaultName?: string;
+};
+export type PdfExportResult = {
+  saved: boolean;
+  /** 用户在「另存为」对话框里取消（Reader 读这个拼写）。 */
+  canceled?: boolean;
+  /** 兼容别名，等同于 `canceled`。 */
+  cancelled?: boolean;
+  path?: string;
+  versionId?: string;
+  kind?: string;
+  /** 浏览器降级：已触发下载而非写入用户选择的路径。 */
+  download?: boolean;
+};
+export type RevealVersionResult = { ok: boolean; path?: string; versionId?: string; error?: string };
 
 /**
  * How the renderer gets a PDF.  The desktop returns `bytes` (or, since the

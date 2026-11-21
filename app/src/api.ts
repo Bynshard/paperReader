@@ -1,10 +1,16 @@
-import type { Annotation, AppInfo, Block, ImportedAttachment, JobEvent, Paper, PaperPage, PaperPageOptions, PdfBytes, Source } from "./types";
+import type { Annotation, AppInfo, Block, ImportedAttachment, JobEvent, Paper, PaperPage, PaperPageOptions, PdfBytes, PdfExportResult, ProviderPreset, RevealVersionResult, Source, VersionTarget } from "./types";
 import type {SyncProfile,SyncSettings,SyncStatus,SyncConflict} from './types';
 
 type MoonlightBridge = {
   call: (method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<unknown>;
   pickPdfs: () => Promise<unknown[]>;
   readPdf: (paperId: string, kind: string, versionId?:string) => Promise<PdfBytes>;
+  /** 导出译文/原文 PDF（桌面：另存为对话框 + copyFile；浏览器：同源下载）。 */
+  exportPdf?: (input: VersionTarget) => Promise<PdfExportResult>;
+  /** 在系统文件管理器中定位版本文件（浏览器模式返回禁用提示）。 */
+  revealVersion?: (input: VersionTarget) => Promise<RevealVersionResult>;
+  /** Batch G8: write annotations into a standard PDF and save a new copy. */
+  exportAnnotatedPdf?: (input: VersionTarget & { paperId?: string }) => Promise<PdfExportResult & { count?: number }>;
   pickDirectory: () => Promise<string|null>;
   revealAttachment: (paperId:string,fileId:string) => Promise<void>;
   syncSettings: () => Promise<SyncSettings>;
@@ -155,6 +161,44 @@ export function createHttpBridge(): MoonlightBridge {
     return { saved: true };
   };
   const desktopOnly = (message: string) => () => Promise.reject(new Error(message));
+  /**
+   * Resolve the version to export: an explicit id wins, otherwise the paper's
+   * primary version of that kind (same rule the desktop IPC uses).
+   */
+  const resolveVersionId = async (target: VersionTarget): Promise<string> => {
+    const explicit = typeof target?.versionId === "string" ? target.versionId.trim() : "";
+    if (explicit) return explicit;
+    const kind = target?.kind === "source" ? "source" : "translated";
+    if (!target?.paperId) throw new Error("缺少论文标识，无法导出 PDF");
+    const info = await call<{ version_id?: string }>("paper_pdf", { paper_id: target.paperId, kind });
+    const versionId = info && info.version_id;
+    if (!versionId) throw new Error(kind === "source" ? "这篇论文没有可导出的原文 PDF" : "这篇论文还没有译文 PDF，请先完成整篇翻译");
+    return versionId;
+  };
+  // 浏览器/PWA 无法写任意路径：用同源 `/api/pdf/<version_id>?token=…` 触发下载，
+  // 等价于桌面端的「另存为」，且绝不动库内文件。
+  const exportPdf = async (input: VersionTarget): Promise<PdfExportResult> => {
+    const kind = input?.kind === "source" ? "source" : "translated";
+    const versionId = await resolveVersionId(input || {});
+    const suggested = typeof input?.defaultName === "string" && input.defaultName.trim() ? input.defaultName.trim() : `moonlight-${kind === "source" ? "原文" : "译文"}`;
+    const anchor = document.createElement("a");
+    anchor.href = `/api/pdf/${encodeURIComponent(versionId)}?token=${encodeURIComponent(requireToken())}`;
+    anchor.download = /\.pdf$/i.test(suggested) ? suggested : `${suggested}.pdf`;
+    anchor.rel = "noreferrer";
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    return { saved: true, download: true, versionId, kind };
+  };
+  // 桌面独有的系统能力：返回中文禁用提示而不是 undefined，调用方无需额外判空。
+  const revealVersion = async (_input: VersionTarget): Promise<RevealVersionResult> => ({
+    ok: false,
+    error: "平板/浏览器模式无法打开系统文件管理器，请在桌面端点击「在文件夹中显示」",
+  });
+  // 带批注 PDF 由桌面端的原生 lopdf 写出，浏览器没有等价能力：明确提示而不是崩溃。
+  const exportAnnotatedPdf = async (_input: VersionTarget & { paperId?: string }) => {
+    throw new Error("带批注 PDF 导出需要在桌面客户端完成（平板/浏览器模式请先在桌面端导出）");
+  };
   // The LAN build answers with the same custom API the desktop uses, so the
   // reader's streaming (`request_id` → `ai_delta` SSE) and 停止 button keep
   // working; only provider switching stays desktop-only.
@@ -176,6 +220,9 @@ export function createHttpBridge(): MoonlightBridge {
   return {
     call: call as MoonlightBridge["call"],
     readPdf,
+    exportPdf,
+    revealVersion,
+    exportAnnotatedPdf,
     onEvent,
     aiAction: aiAction as NonNullable<MoonlightBridge["aiAction"]>,
     appInfo: () => call<AppInfo>("app_info"),
@@ -199,9 +246,9 @@ const bridge = (): MoonlightBridge => {
   return httpBridge;
 };
 
-export type ChatMessage={id:string;kind:string;question:string;answer:string;sources:Source[];warnings?:string[];model?:string};
+export type ChatMessage={id:string;kind:string;question:string;answer:string;sources:Source[];warnings?:string[];model?:string;/** 深度思考过程（Schema v8 `chats.reasoning`），用于折叠思考块 */reasoning?:string};
 export type AiStatus={provider:'api'|'codex';model:string;chat_model?:string;account:{type:string;email:string;plan:string}|null;models:{id:string;name:string;isDefault?:boolean}[];limits?:{primary?:{usedPercent:number;windowDurationMins:number;resetsAt:number};secondary?:{usedPercent:number;windowDurationMins:number;resetsAt:number}};error?:string;loginPending:boolean};
-export type TranslationSettings={base_url:string;model:string;babeldoc:string;qps:number;key_configured:boolean;pending_restart:boolean;error?:string};
+export type TranslationSettings={base_url:string;model:string;babeldoc:string;qps:number;key_configured:boolean;pending_restart:boolean;error?:string;/** 服务商预设（Batch G2）；旧配置缺省时由主进程按 Base URL 推断 */provider_preset?:ProviderPreset;/** 论文问答默认开启深度思考（默认 true） */chat_thinking?:boolean};
 export type GlossaryTerm={source:string;target:string;domain?:string;enabled?:boolean};
 export const api = {
   translationAction: (action:string,input?:unknown) => bridge().translationAction?bridge().translationAction!(action,input):Promise.reject(new Error('请升级桌面客户端以配置翻译 API')),
@@ -240,9 +287,9 @@ export const api = {
   aiHistory: (paper_id:string) => bridge().call('ai_history',{paper_id}) as Promise<ChatMessage[]>,
   aiDelete: (chat_id:string) => bridge().call('ai_delete',{chat_id}) as Promise<{deleted:number}>,
   aiClear: (paper_id:string) => bridge().call('ai_clear',{paper_id}) as Promise<{deleted:number}>,
-  aiRun: (input:{paper_id:string;question:string;kind:string;version_id?:string;page?:number;scope?:string;include_history?:boolean;request_id:string}) =>
-    bridge().aiAction ? bridge().aiAction!('run',input) as Promise<{answer:string;sources:Source[];warnings?:string[]}> :
-    (input.kind==='translate'?bridge().call('translate_text',{text:input.question},300000).then(v=>({answer:(v as {text:string}).text,sources:[]})):bridge().call('explain',input,300000) as Promise<{answer:string;sources:Source[];warnings?:string[]}>),
+  aiRun: (input:{paper_id:string;question:string;kind:string;version_id?:string;page?:number;scope?:string;include_history?:boolean;request_id:string;image_data_url?:string;/** 本轮是否开启深度思考（缺省沿用设置里的 chat_thinking） */thinking?:boolean}) =>
+    bridge().aiAction ? bridge().aiAction!('run',input) as Promise<{answer:string;sources:Source[];warnings?:string[];reasoning?:string}> :
+    (input.kind==='translate'?bridge().call('translate_text',{text:input.question},300000).then(v=>({answer:(v as {text:string}).text,sources:[]})):bridge().call('explain',input,300000) as Promise<{answer:string;sources:Source[];warnings?:string[];reasoning?:string}>),
   syncSettings: () => bridge().syncSettings(),
   configureSync: (profile:SyncProfile,auto_minutes:number) => bridge().configureSync({profile,auto_minutes}),
   syncStatus: () => bridge().call('sync_status') as Promise<SyncStatus>,
@@ -269,7 +316,7 @@ export const api = {
   setCategories: (id: string, ids: string[]) => bridge().call("set_categories", { paper_id: id, category_ids: ids }),
   setTags: (id: string, tags: string[]) => bridge().call("set_tags", { paper_id: id, tags }),
   annotations: (id: string) => bridge().call("list_annotations", { paper_id: id }) as Promise<Annotation[]>,
-  addAnnotation: (input: { paper_id: string; page: number; rects: Annotation["rects"]; quote: string; color?: string; comment?: string; version_kind?: Annotation["version_kind"]; version_id?: string }) =>
+  addAnnotation: (input: { paper_id: string; page: number; rects: Annotation["rects"]; quote: string; color?: string; comment?: string; style?: Annotation["style"]; version_kind?: Annotation["version_kind"]; version_id?: string }) =>
     bridge().call("add_annotation", input),
   updateAnnotation: (id: string, fields: Record<string, unknown>) => bridge().call("update_annotation", { annotation_id: id, fields }),
   deleteAnnotation: (id: string) => bridge().call("delete_annotation", { annotation_id: id }),
@@ -292,9 +339,15 @@ export const api = {
   /** Batch F: AI organize plan (preview only; applying uses existing bulk APIs). */
   organizePlan: (paper_ids: string[], goal: string) =>
     bridge().call("organize_plan", { paper_ids, goal }, 300000) as Promise<{ plan: { paper_id: string; title: string; before: unknown; after: unknown; reason: string }[] }>,
-  startTranslate: (id: string, pages?: string, versionId?: string) => bridge().call("start_translate", { paper_id: id, pages, version_id: versionId }) as Promise<{ job_id: string }>,
+  startTranslate: (id: string, pages?: string, versionId?: string, thinking?: boolean) => bridge().call("start_translate", { paper_id: id, pages, version_id: versionId, ...(typeof thinking === "boolean" ? { thinking } : {}) }) as Promise<{ job_id: string }>,
   cancelJob: (jobId: string) => bridge().call("cancel_job", { job_id: jobId }),
   pdf: (id: string, kind: "source" | "translated", versionId?:string) => bridge().readPdf(id, kind, versionId),
+  /** Batch G2：导出译文/原文 PDF（桌面另存为，浏览器降级为下载）。 */
+  exportPdf: (input: VersionTarget) => { const desktop = bridge(); return desktop.exportPdf ? desktop.exportPdf(input) : Promise.reject(new Error('请升级桌面客户端以导出 PDF')); },
+  /** Batch G2：在文件管理器中定位版本文件（浏览器返回中文禁用提示）。 */
+  revealVersion: (input: VersionTarget) => { const desktop = bridge(); return desktop.revealVersion ? desktop.revealVersion(input) : Promise.resolve({ ok: false, error: '当前环境无法打开系统文件管理器，请在桌面端操作' } as RevealVersionResult); },
+  /** Batch G8：把高亮/下划线/删除线写入标准 PDF 的 /Annots 并另存为新文件。 */
+  exportAnnotatedPdf: (input: VersionTarget) => { const desktop = bridge(); return desktop.exportAnnotatedPdf ? desktop.exportAnnotatedPdf(input) : Promise.reject(new Error('请升级桌面客户端以导出带批注 PDF')); },
   textStatus: (paper_id:string,version_id:string) => bridge().call("document_text_status",{paper_id,version_id}) as Promise<{indexed_pages:number;pages:number}>,
   searchBlocks: (paper_id:string,query:string,limit=20) => bridge().call("search_blocks",{paper_id,query,limit}) as Promise<Block[]>,
   setBlocks: (paperId: string, versionId: string, page: number, blocks: { bbox: number[]; text: string;kind?:string }[]) =>
@@ -303,12 +356,12 @@ export const api = {
   explain: (input: { paper_id: string; question: string; block_ids?: string[]; page?: number; kind?: string; version_id?:string }) =>
     bridge().call("explain", input, 300000) as Promise<{ answer: string; sources: Source[]; warnings?:string[] }>,
   /** In-reader look-up: answers without appending to the persistent chat log. */
-  quickExplain: (input: { paper_id: string; question: string; page?: number; version_id?: string; request_id?: string; scope?: string; kind?: string; include_history?: boolean; image_data_url?: string }) => {
+  quickExplain: (input: { paper_id: string; question: string; page?: number; version_id?: string; request_id?: string; scope?: string; kind?: string; include_history?: boolean; image_data_url?: string; /** 划词速查默认关思考（极速首字），可按次开启 */ thinking?: boolean }) => {
     const desktop = bridge();
     // Prefer aiAction so Codex users get the quick bubble too and the desktop
     // AI service applies its provider-specific checks (e.g. vision requires API).
-    if (desktop.aiAction) return desktop.aiAction("run", { ...input, kind: input.kind ?? "explain", ephemeral: true }) as Promise<{ answer: string; sources: Source[]; warnings?: string[] }>;
-    return desktop.call("explain", { ...input, ephemeral: true }, 300000) as Promise<{ answer: string; sources: Source[]; warnings?: string[] }>;
+    if (desktop.aiAction) return desktop.aiAction("run", { ...input, kind: input.kind ?? "explain", ephemeral: true }) as Promise<{ answer: string; sources: Source[]; warnings?: string[]; reasoning?: string }>;
+    return desktop.call("explain", { ...input, ephemeral: true }, 300000) as Promise<{ answer: string; sources: Source[]; warnings?: string[]; reasoning?: string }>;
   },
   /** Generate (or read the cached) one-page structured digest. */
   aiDigest: (paper_id: string, version_id?: string, force = false) =>

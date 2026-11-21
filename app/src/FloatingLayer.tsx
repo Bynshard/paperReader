@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
+import { resolveAnchorRectPopoverPosition, type AnchorRect, type PopoverPlacement } from "./popoverPosition";
 
 type Placement = "below" | "above" | "auto";
 
@@ -11,6 +12,15 @@ type Props = {
   gap?: number;
   /** Keep the layer below this viewport Y (e.g. under a fixed header). */
   boundsTop?: number;
+  /**
+   * Rect of the text/trigger this layer belongs to.  When supplied, placement is
+   * resolved once by `resolveAnchorRectPopoverPosition` against the layer's real
+   * measured size (right → left → below → above, zero overlap first).  This is
+   * what keeps selection toolbars and quick-answer bubbles from covering the
+   * selected line — and avoids a second "flip" pass on top of a pre-computed
+   * position (Batch G3/G4 regression).
+   */
+  anchorRect?: AnchorRect;
   className?: string;
   label?: string;
   /** Element that toggles the layer; pointerdowns inside it are not treated as "outside". */
@@ -20,11 +30,16 @@ type Props = {
 };
 
 /** Viewport-clamped floating surface (menus, popovers, selection toolbars). */
-export default function FloatingLayer({ x, y, placement = "auto", gap = 8, boundsTop = 10, className = "", label, ignore, onClose, children }: Props) {
+export default function FloatingLayer({ x, y, placement = "auto", gap = 8, boundsTop = 10, anchorRect, className = "", label, ignore, onClose, children }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const [ready, setReady] = useState(false);
   const [position, setPosition] = useState({ left: x, top: y });
-  const [side, setSide] = useState<Exclude<Placement, "auto">>(placement === "above" ? "above" : "below");
+  const [side, setSide] = useState<PopoverPlacement>(placement === "above" ? "above" : "below");
+
+  // A rect is compared by value: callers may pass a fresh object every render.
+  const anchorKey = anchorRect
+    ? `${anchorRect.left}:${anchorRect.top}:${anchorRect.width}:${anchorRect.height}`
+    : "";
 
   useLayoutEffect(() => {
     const element = ref.current;
@@ -34,6 +49,31 @@ export default function FloatingLayer({ x, y, placement = "auto", gap = 8, bound
     const topBound = Math.max(pad, boundsTop);
     const vw = window.innerWidth || 1024;
     const vh = window.innerHeight || 768;
+
+    if (anchorRect) {
+      // One authoritative placement pass using the panel's real size.  The
+      // returned coordinates are final: no second "flip when close to the
+      // bottom" heuristic can push the card back over the selection.  jsdom /
+      // pre-layout renders report 0×0, so keep a conservative estimate rather
+      // than letting an empty panel pick the "right" slot by accident.
+      const panelWidth = rect.width || 220;
+      const panelHeight = rect.height || 120;
+      const resolved = resolveAnchorRectPopoverPosition({
+        anchorRect,
+        panelWidth,
+        panelHeight,
+        viewportWidth: vw,
+        viewportHeight: vh,
+        boundsTop: topBound,
+        margin: pad,
+        gap,
+      });
+      setSide(resolved.placement);
+      setPosition({ left: resolved.left, top: resolved.top });
+      setReady(true);
+      return;
+    }
+
     let place: Exclude<Placement, "auto"> = placement === "auto" ? (y > vh * 0.62 ? "above" : "below") : placement;
     let top = place === "below" ? y + gap : y - rect.height - gap;
     if (place === "below" && top + rect.height > vh - pad && y - rect.height - gap > topBound) { place = "above"; top = y - rect.height - gap; }
@@ -43,7 +83,7 @@ export default function FloatingLayer({ x, y, placement = "auto", gap = 8, bound
     setSide(place);
     setPosition({ left, top });
     setReady(true);
-  }, [x, y, placement, gap, boundsTop, children]);
+  }, [x, y, placement, gap, boundsTop, anchorKey, children]);
 
   useEffect(() => {
     if (!onClose) return;

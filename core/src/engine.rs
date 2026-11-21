@@ -17,6 +17,172 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Response, Server};
 
+/// Which upstream wire dialect the loopback gateway must speak.
+///
+/// The conversion is a pure function of the *configuration* (preset + upstream
+/// host), never of a global flag: the gateway serves BabelDOC and the reader at
+/// the same time, so a per-request decision is the only correct one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApiDialect {
+    /// DeepSeek official API: thinking is switched with a nested
+    /// `thinking` object and rejects sampling knobs while thinking is on.
+    DeepSeek,
+    /// Plain OpenAI / OpenAI-compatible relays (keeps the historic
+    /// `reasoning_effort` flattening for `opencode.ai`).
+    OpenAi,
+}
+
+/// Per-request thinking switch (§ C01/C02).
+///
+/// * `Disabled` — translation: fastest first token, `thinking.type=disabled`.
+/// * `Enabled`  — Q&A: `thinking.type=enabled` without sampling parameters.
+/// * `Auto`     — leave the upstream default untouched.
+///
+/// Never stored in a global atomic: a background whole-PDF translation
+/// (`Disabled`) and a foreground question (`Enabled`) can be in flight at the
+/// same instant through the one loopback listener.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThinkingMode {
+    Disabled,
+    Enabled,
+    Auto,
+}
+
+impl ThinkingMode {
+    /// Wire value of the `x-moonlight-thinking` request header.
+    pub fn as_header(self) -> &'static str {
+        match self {
+            ThinkingMode::Disabled => "disabled",
+            ThinkingMode::Enabled => "enabled",
+            ThinkingMode::Auto => "auto",
+        }
+    }
+
+    /// Map the renderer's boolean "深度思考" switch onto a mode.
+    pub fn from_bool(enabled: bool) -> Self {
+        if enabled { ThinkingMode::Enabled } else { ThinkingMode::Disabled }
+    }
+
+    /// Parse `X-Moonlight-Thinking`; `None` means "header absent, look at the
+    /// body instead" (BabelDOC and any other plain OpenAI client).
+    pub fn from_header(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "disabled" | "disable" | "none" | "off" | "false" => Some(ThinkingMode::Disabled),
+            "enabled" | "enable" | "on" | "true" | "low" | "medium" | "high" => Some(ThinkingMode::Enabled),
+            "auto" | "" => Some(ThinkingMode::Auto),
+            _ => None,
+        }
+    }
+
+    /// Fallback for clients that cannot send a header: BabelDOC puts its
+    /// `--openai-reasoning` value into `reasoning.effort`, other callers use the
+    /// flat `reasoning_effort`.  Missing/unknown values stay `Auto`.
+    pub fn from_payload(payload: &Value) -> Self {
+        let reasoning = payload.get("reasoning");
+        let effort = reasoning
+            .and_then(|value| value.get("effort"))
+            .and_then(Value::as_str)
+            .or_else(|| reasoning.and_then(Value::as_str))
+            .or_else(|| payload.get("reasoning_effort").and_then(Value::as_str))
+            .map(|value| value.trim().to_ascii_lowercase());
+        match effort.as_deref() {
+            Some("none") | Some("minimal") | Some("disabled") | Some("off") | Some("false") => ThinkingMode::Disabled,
+            Some("low") | Some("medium") | Some("high") | Some("enabled") | Some("true") => ThinkingMode::Enabled,
+            _ => ThinkingMode::Auto,
+        }
+    }
+}
+
+/// Resolve the upstream dialect from the saved preset and the URL host.
+///
+/// `deepseek` (or any `*.deepseek.com` host) speaks the DeepSeek dialect; every
+/// other preset/relay — including the `http://127.0.0.1:<port>/v1` loopback used
+/// by the tests — keeps the generic OpenAI behaviour.
+pub fn resolve_dialect(preset: Option<&str>, upstream: &str) -> ApiDialect {
+    if preset.map(str::trim).map(|value| value.eq_ignore_ascii_case("deepseek")).unwrap_or(false) {
+        return ApiDialect::DeepSeek;
+    }
+    let host = reqwest::Url::parse(upstream.trim())
+        .ok()
+        .and_then(|url| url.host_str().map(|host| host.trim_end_matches('.').to_ascii_lowercase()));
+    match host.as_deref() {
+        Some(host) if host == "deepseek.com" || host == "api.deepseek.com" || host.ends_with(".deepseek.com") => {
+            ApiDialect::DeepSeek
+        }
+        _ => ApiDialect::OpenAi,
+    }
+}
+
+/// Inverse of [`resolve_dialect`] for saved configuration that predates the
+/// explicit `provider_preset` field: only `*.deepseek.com` is DeepSeek, every
+/// relay/OpenAI/Ollama endpoint is a `custom` (plain OpenAI-compatible) preset.
+pub fn infer_preset(upstream: &str) -> &'static str {
+    match resolve_dialect(None, upstream) {
+        ApiDialect::DeepSeek => "deepseek",
+        _ => "custom",
+    }
+}
+
+/// Convert one client payload into the upstream dialect.  Pure and request
+/// scoped: the same data always produces the same body, which is what makes
+/// concurrent translate/ask traffic through one listener safe.
+///
+/// * DeepSeek — drop the OpenAI-only `reasoning*` fields, then inject
+///   `thinking.type` for `Disabled`/`Enabled`; an enabled turn also loses
+///   `temperature`/`presence_penalty`/`frequency_penalty` (strict DeepSeek
+///   reasoning requests reject them with 400).  `Auto` inserts nothing.
+/// * OpenAI — keep the historic behaviour: flatten `reasoning.effort` into
+///   `reasoning_effort`, keep it for `opencode.ai`, and drop a `"none"` value
+///   for generic relays that reject it.
+pub(crate) fn prepare_payload(
+    mut payload: Value,
+    dialect: ApiDialect,
+    thinking: ThinkingMode,
+    model: &str,
+    routed: bool,
+) -> Value {
+    let Value::Object(ref mut map) = payload else { return payload };
+    map.insert("model".into(), Value::String(model.to_string()));
+    match dialect {
+        ApiDialect::DeepSeek => {
+            // OpenAI-style reasoning switches are unknown fields on DeepSeek and
+            // make strict compatibility proxies answer 400.
+            map.remove("reasoning");
+            map.remove("reasoning_effort");
+            match thinking {
+                ThinkingMode::Disabled => {
+                    map.insert("thinking".into(), json!({"type": "disabled"}));
+                }
+                ThinkingMode::Enabled => {
+                    map.insert("thinking".into(), json!({"type": "enabled"}));
+                    map.remove("temperature");
+                    map.remove("presence_penalty");
+                    map.remove("frequency_penalty");
+                }
+                ThinkingMode::Auto => {}
+            }
+        }
+        ApiDialect::OpenAi => {
+            if let Some(reasoning) = map.remove("reasoning") {
+                let effort = reasoning
+                    .get("effort")
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_string())
+                    .or_else(|| reasoning.as_str().map(|s| s.to_string()));
+                if let Some(effort) = effort {
+                    map.entry("reasoning_effort").or_insert(Value::String(effort));
+                }
+            }
+            // BabelDOC uses "none" as a local switch; generic providers may
+            // reject it as an unknown/unsupported reasoning parameter.
+            if !routed && map.get("reasoning_effort").and_then(Value::as_str) == Some("none") {
+                map.remove("reasoning_effort");
+            }
+        }
+    }
+    payload
+}
+
 /// Mutable half of a running gateway.  BUG-06 hot reload swaps only these
 /// while the TCP listener, its loopback address and its token stay the same,
 /// so BabelDOC and in-flight SSE answers never lose their connection.
@@ -25,6 +191,10 @@ struct GatewayInner {
     upstream: String,
     model: String,
     api_key: String,
+    /// Provider preset that produced this configuration (`"deepseek"`,
+    /// `"openai"`, `"custom"`).  Snapshotted per request so an in-flight answer
+    /// keeps the dialect it started with.
+    preset: String,
 }
 
 #[derive(Clone)]
@@ -35,6 +205,8 @@ pub struct Gateway {
     /// public (and mutable) because callers build a per-request clone and swap
     /// only the model; the loopback server always lets that header win.
     pub model: String,
+    /// Provider preset of the live configuration (mirrors `GatewayInner`).
+    pub preset: String,
     inner: Arc<RwLock<GatewayInner>>,
     server: Arc<Server>,
     /// FEAT-UX-03 glossary state.  Terms live here (not in `GatewayInner`) so a
@@ -47,15 +219,16 @@ pub struct Gateway {
 }
 
 impl Gateway {
-    /// Swap upstream/model/key in place.  Callers that already started a
+    /// Swap upstream/model/key/preset in place.  Callers that already started a
     /// request keep the snapshot they read when it began.
-    pub fn update(&mut self, upstream: String, model: String, key: String) {
+    pub fn update(&mut self, upstream: String, model: String, key: String, preset: String) {
         let upstream = upstream.trim_end_matches('/').to_string();
         {
             let mut inner = self.inner.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-            *inner = GatewayInner { upstream, model: model.clone(), api_key: key };
+            *inner = GatewayInner { upstream, model: model.clone(), api_key: key, preset: preset.clone() };
         }
         self.model = model;
+        self.preset = preset;
     }
 
     /// Replace the enabled glossary snapshot (called on `save_glossary`,
@@ -84,7 +257,7 @@ fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
 }
 
-pub fn start_gateway(upstream: String, model: String, key: String, usage_log: PathBuf) -> Result<Gateway> {
+pub fn start_gateway(upstream: String, model: String, key: String, preset: String, usage_log: PathBuf) -> Result<Gateway> {
     let server = Arc::new(Server::http("127.0.0.1:0").map_err(|e| anyhow!("gateway bind: {e}"))?);
     let port = match server.server_addr() {
         tiny_http::ListenAddr::IP(addr) => addr.port(),
@@ -95,11 +268,13 @@ pub fn start_gateway(upstream: String, model: String, key: String, usage_log: Pa
         upstream: upstream.trim_end_matches('/').to_string(),
         model: model.clone(),
         api_key: key,
+        preset: preset.clone(),
     }));
     let gateway = Gateway {
         base_url: format!("http://127.0.0.1:{port}/v1"),
         token: token.clone(),
         model: model.clone(),
+        preset: preset.clone(),
         inner: Arc::clone(&inner),
         server: Arc::clone(&server),
         glossary: Arc::new(RwLock::new(Vec::new())),
@@ -138,7 +313,7 @@ pub fn start_gateway(upstream: String, model: String, key: String, usage_log: Pa
                     } else {
                         Vec::new()
                     };
-                    let _ = handle(request, &client, &snapshot.upstream, &snapshot.api_key, &token, &snapshot.model, &session, &log_path, &terms);
+                    let _ = handle(request, &client, &snapshot.upstream, &snapshot.api_key, &snapshot.preset, &token, &snapshot.model, &session, &log_path, &terms);
                 });
             }
         })?;
@@ -150,6 +325,7 @@ fn handle(
     client: &reqwest::blocking::Client,
     upstream: &str,
     upstream_key: &str,
+    preset: &str,
     token: &str,
     model: &str,
     session: &str,
@@ -197,23 +373,27 @@ fn handle(
         .map(|h| h.value.as_str().trim().to_string())
         .filter(|m| !m.is_empty() && m.len() <= 200);
     let mut payload: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({"error": "invalid json"}));
-    let routed=reqwest::Url::parse(upstream).ok().and_then(|url|url.host_str().map(str::to_string)).as_deref()==Some("opencode.ai");
-    if let Value::Object(ref mut map) = payload {
-        map.insert("model".into(), Value::String(requested_model.unwrap_or_else(|| model.to_string())));
-        if let Some(reasoning) = map.remove("reasoning") {
-            let effort = reasoning
-                .get("effort")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .or_else(|| reasoning.as_str().map(|s| s.to_string()));
-            if let Some(effort) = effort {
-                map.entry("reasoning_effort").or_insert(Value::String(effort));
-            }
-        }
-        // BabelDOC uses "none" as a local switch; generic providers may reject
-        // it as an unknown/unsupported reasoning parameter.
-        if !routed && map.get("reasoning_effort").and_then(Value::as_str)==Some("none") {map.remove("reasoning_effort");}
-    }
+    let routed = reqwest::Url::parse(upstream).ok().and_then(|url| url.host_str().map(str::to_string)).as_deref() == Some("opencode.ai");
+    let dialect = resolve_dialect(Some(preset), upstream);
+    // Per-request thinking: the explicit header wins (Rust `chat`/`chat_stream`/
+    // `probe_url` always send it), otherwise fall back to the body shape a
+    // plain OpenAI client such as BabelDOC produces.  Never a global switch.
+    let thinking = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("X-Moonlight-Thinking"))
+        .and_then(|h| ThinkingMode::from_header(h.value.as_str()))
+        .unwrap_or_else(|| ThinkingMode::from_payload(&payload));
+    // `X-Moonlight-Role` names the caller (`translate` | `chat`) for usage logs;
+    // it never changes the conversion, which is already fully per request.
+    let role = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("X-Moonlight-Role"))
+        .map(|h| h.value.as_str().trim().to_string())
+        .filter(|value| !value.is_empty() && value.len() <= 32);
+    let selected_model = requested_model.unwrap_or_else(|| model.to_string());
+    payload = prepare_payload(payload, dialect, thinking, &selected_model, routed);
     // FEAT-UX-03 fallback: BabelDOC builds that reject a glossary CSV receive
     // the same constraints through their system prompt instead.  Requests that
     // already carry the marker (ai::translate_text / explain_with) are skipped.
@@ -255,6 +435,9 @@ fn handle(
             "stream": false,
             "elapsed_ms": started.elapsed().as_millis() as u64,
             "reasoning_effort": payload.get("reasoning_effort"),
+            "thinking": thinking.as_header(),
+            "dialect": match dialect { ApiDialect::DeepSeek => "deepseek", ApiDialect::OpenAi => "openai" },
+            "role": role,
             "usage": usage,
         });
         let _ = writeln!(fh, "{record}");
@@ -441,7 +624,10 @@ fn log_chat(log_path: &Path, status: u16, started: Instant, usage: Value, stream
 }
 
 /// Chat completion through the gateway (used by the AI panel).
-pub fn chat(gateway: &Gateway, messages: Vec<Value>, temperature: f64) -> Result<String> {
+///
+/// `thinking` is carried in `x-moonlight-thinking` so the loopback gateway can
+/// pick the dialect/thinking per request; it is never stored globally.
+pub fn chat(gateway: &Gateway, messages: Vec<Value>, temperature: f64, thinking: ThinkingMode) -> Result<String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(300))
         .build()?;
@@ -451,6 +637,8 @@ pub fn chat(gateway: &Gateway, messages: Vec<Value>, temperature: f64) -> Result
         // Per-request model override (AI panel can use a stronger chat model
         // than the translation model). The loopback gateway honours it.
         .header("x-moonlight-model", &gateway.model)
+        .header("x-moonlight-thinking", thinking.as_header())
+        .header("x-moonlight-role", "chat")
         .json(&json!({
             "model": gateway.model,
             "messages": messages,
@@ -468,18 +656,27 @@ pub fn chat(gateway: &Gateway, messages: Vec<Value>, temperature: f64) -> Result
         .to_string())
 }
 
+/// One streamed answer: the visible text plus the (optional) chain of thought.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StreamOutput {
+    pub answer: String,
+    pub reasoning: String,
+}
+
 /// Streaming chat completion through the gateway.
 ///
-/// `on_delta` receives the cumulative answer after every chunk so the renderer
-/// can replace its live bubble; `cancel` is polled between chunks and aborts the
-/// HTTP body read instead of waiting for the full generation.
+/// `on_delta` receives the cumulative `(answer, reasoning)` after every chunk so
+/// the renderer can replace its live bubble *and* show the thinking block while
+/// the model is still reasoning; `cancel` is polled between chunks and aborts
+/// the HTTP body read instead of waiting for the full generation.
 pub fn chat_stream(
     gateway: &Gateway,
     messages: Vec<Value>,
     temperature: f64,
+    thinking: ThinkingMode,
     cancel: &AtomicBool,
-    mut on_delta: impl FnMut(&str),
-) -> Result<String> {
+    mut on_delta: impl FnMut(&str, &str),
+) -> Result<StreamOutput> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(600))
         .build()?;
@@ -489,6 +686,8 @@ pub fn chat_stream(
         // Per-request model override (AI panel can use a stronger chat model
         // than the translation model). The loopback gateway honours it.
         .header("x-moonlight-model", &gateway.model)
+        .header("x-moonlight-thinking", thinking.as_header())
+        .header("x-moonlight-role", "chat")
         .json(&json!({
             "model": gateway.model,
             "messages": messages,
@@ -501,7 +700,7 @@ pub fn chat_stream(
         let text = resp.text().unwrap_or_default();
         return Err(anyhow!("model error {}: {}", status, text));
     }
-    let mut answer = String::new();
+    let mut output = StreamOutput::default();
     for line in BufReader::new(resp).lines() {
         if cancel.load(Ordering::SeqCst) {
             return Err(anyhow!("已停止生成"));
@@ -516,14 +715,28 @@ pub fn chat_stream(
             break;
         }
         let Ok(chunk) = serde_json::from_str::<Value>(data) else { continue };
-        let Some(delta) = chunk["choices"][0]["delta"]["content"].as_str() else { continue };
-        if delta.is_empty() {
-            continue;
+        let delta = &chunk["choices"][0]["delta"];
+        // DeepSeek streams its chain of thought in `reasoning_content` before
+        // the first `content` byte arrives; dropping it made the UI look frozen
+        // for the whole thinking phase.  Either non-empty part wakes the UI.
+        let mut changed = false;
+        if let Some(reasoning) = delta["reasoning_content"].as_str() {
+            if !reasoning.is_empty() {
+                output.reasoning.push_str(reasoning);
+                changed = true;
+            }
         }
-        answer.push_str(delta);
-        on_delta(&answer);
+        if let Some(content) = delta["content"].as_str() {
+            if !content.is_empty() {
+                output.answer.push_str(content);
+                changed = true;
+            }
+        }
+        if changed {
+            on_delta(&output.answer, &output.reasoning);
+        }
     }
-    Ok(answer)
+    Ok(output)
 }
 
 // ---- connection diagnostics ------------------------------------------------
@@ -567,18 +780,28 @@ pub fn normalize_upstream(raw: &str) -> Result<String> {
 /// settings dialog can show the concrete reason instead of a stack of anyhow
 /// context.
 pub fn probe_gateway(gateway: &Gateway, timeout: Duration) -> Value {
-    probe_url(&gateway.base_url, &gateway.token, &gateway.model, timeout)
+    probe_url(&gateway.base_url, &gateway.token, &gateway.model, Some(&gateway.preset), timeout)
 }
 
-pub fn probe_url(base_url: &str, bearer: &str, model: &str, timeout: Duration) -> Value {
+/// Probe an OpenAI-compatible `chat/completions` endpoint *directly* (the
+/// settings dialog tests an unsaved address without touching the live gateway).
+///
+/// A DeepSeek host/preset must be told `thinking: {"type":"disabled"}`: the
+/// upstream default is *on*, which would burn tokens and often exceed a short
+/// probe timeout, faking a connection failure.  `max_tokens` is 16 so a
+/// non-thinking answer cannot be truncated either.
+pub fn probe_url(base_url: &str, bearer: &str, model: &str, preset: Option<&str>, timeout: Duration) -> Value {
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let payload = json!({
+    let mut payload = json!({
         "model": model,
         "messages": [{"role": "user", "content": "ping"}],
-        "max_tokens": 8,
+        "max_tokens": 16,
         "temperature": 0.0,
         "stream": false,
     });
+    if resolve_dialect(preset, base_url) == ApiDialect::DeepSeek {
+        payload["thinking"] = json!({"type": "disabled"});
+    }
     let client = match reqwest::blocking::Client::builder().timeout(timeout).build() {
         Ok(client) => client,
         Err(err) => return probe_failure(format!("网络错误：无法创建 HTTP 客户端（{err}）")),
@@ -624,6 +847,61 @@ pub fn probe_url(base_url: &str, bearer: &str, model: &str, timeout: Duration) -
 
 fn probe_failure(error: String) -> Value {
     json!({"ok": false, "error": error})
+}
+
+/// List the model ids exposed by one OpenAI-compatible endpoint
+/// (`GET {base_url}/models`).
+///
+/// The settings dialog offers this instead of forcing the user to type a model
+/// id by hand.  The bearer token travels only in the request header: it is
+/// never logged and never echoed in an error message, so a failed lookup
+/// cannot leak the credential.
+pub fn fetch_models(base_url: &str, bearer: &str, timeout: Duration) -> Result<Vec<String>> {
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let client = reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|err| anyhow!("网络错误：无法创建 HTTP 客户端（{err}）"))?;
+    let response = client
+        .get(&url)
+        .bearer_auth(bearer)
+        .header("Accept", "application/json")
+        .send()
+        .map_err(|err| anyhow!("{}", describe_request_error(&err, timeout)))?;
+    let status = response.status();
+    let text = response.text().unwrap_or_default();
+    if !status.is_success() {
+        let detail = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|value| value.get("error").map(error_text))
+            .filter(|detail| !detail.is_empty())
+            .unwrap_or_else(|| snippet(&text));
+        let suffix = if detail.is_empty() { String::new() } else { format!("（{detail}）") };
+        return Err(match status.as_u16() {
+            401 => anyhow!("401 Key 无效或已过期{suffix}"),
+            403 => anyhow!("403 无权限：Key 无效或无权列出模型{suffix}"),
+            404 => anyhow!("404 该地址没有 /models 接口，请确认 Base URL 以 /v1 结尾{suffix}"),
+            429 => anyhow!("429 请求过于频繁或额度不足{suffix}"),
+            other => anyhow!("上游返回 {other}{suffix}"),
+        });
+    }
+    let parsed: Value = serde_json::from_str(&text)
+        .map_err(|_| anyhow!("返回内容不是 JSON，该地址可能不是 OpenAI 兼容接口"))?;
+    let data = parsed
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("响应缺少 data 数组，该地址可能不是 OpenAI 兼容接口"))?;
+    let mut models: Vec<String> = data
+        .iter()
+        .filter_map(|item| item.get("id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && id.chars().count() <= 200)
+        .map(str::to_string)
+        .collect();
+    models.sort();
+    models.dedup();
+    anyhow::ensure!(!models.is_empty(), "该地址没有返回任何模型，请核对 Base URL 或手动填写模型名");
+    Ok(models)
 }
 
 fn describe_request_error(err: &reqwest::Error, timeout: Duration) -> String {
@@ -1145,7 +1423,15 @@ fn cleanup_run_dir(run_dir: &Path) {
 }
 
 /// Run one translation job.  Called on a background thread.
-pub fn run_translation(library: Arc<Library>, job_id: String, paper_id: String, source_path: PathBuf, pages: Option<String>, source_version_id: Option<String>) {
+///
+/// `thinking == false` (the default for selection/full-document translation)
+/// turns DeepSeek reasoning off through BabelDOC's own switch so the first
+/// translated paragraph arrives fast; `thinking == true` opts the job into
+/// medium reasoning and stops BabelDOC from sending `temperature: 0`, which
+/// strict reasoning requests reject.  Term extraction always stays `none`:
+/// extracting terms never needs slow reasoning.
+#[allow(clippy::too_many_arguments)]
+pub fn run_translation(library: Arc<Library>, job_id: String, paper_id: String, source_path: PathBuf, pages: Option<String>, source_version_id: Option<String>, thinking: bool) {
     let cancel = library.cancel_flag(&job_id);
     let run_dir = library.root().join("tmp").join(format!("job-{job_id}"));
     let result = (|| -> Result<PathBuf> {
@@ -1171,8 +1457,12 @@ pub fn run_translation(library: Arc<Library>, job_id: String, paper_id: String, 
             .arg(&gateway.base_url)
             .arg("--openai-api-key")
             .arg(&gateway.token)
+            // § C01/C02: per-job thinking switch.  BabelDOC turns this into
+            // `extra_body["reasoning"]["effort"]`, and also invalidates its own
+            // local translation cache when the value changes, so a job can never
+            // reuse paragraphs translated with the opposite mode.
             .arg("--openai-reasoning")
-            .arg("none")
+            .arg(if thinking { "medium" } else { "none" })
             .arg("--openai-term-extraction-reasoning")
             .arg("none")
             .arg("--no-dual")
@@ -1184,6 +1474,10 @@ pub fn run_translation(library: Arc<Library>, job_id: String, paper_id: String, 
             .arg("5")
             .arg("--output")
             .arg(&run_dir);
+        if thinking {
+            // DeepSeek reasoning requests reject sampling parameters.
+            cmd.arg("--no-send-temperature");
+        }
         // FEAT-UX-03: BabelDOC 0.6.2 takes `--glossary-files <csv>`; write the
         // saved table into this job's private run directory (removed together
         // with the job).  A build without a glossary switch keeps the job
@@ -1464,17 +1758,17 @@ mod diagnostic_tests {
         let log = std::env::temp_dir().join(format!("moonlight-usage-{}.jsonl", uuid::Uuid::new_v4()));
         let (upstream_a, seen_a) = mock_capturing_upstream("{\"choices\":[{\"message\":{\"content\":\"A\"}}]}");
         let (upstream_b, seen_b) = mock_capturing_upstream("{\"choices\":[{\"message\":{\"content\":\"B\"}}]}");
-        let mut gateway = start_gateway(upstream_a, "model-a".into(), "key-a".into(), log.clone()).unwrap();
+        let mut gateway = start_gateway(upstream_a, "model-a".into(), "key-a".into(), "openai".into(), log.clone()).unwrap();
         let base_url = gateway.base_url.clone();
         let token = gateway.token.clone();
-        assert_eq!(chat(&gateway, vec![json!({"role":"user","content":"hi"})], 0.0).unwrap(), "A");
+        assert_eq!(chat(&gateway, vec![json!({"role":"user","content":"hi"})], 0.0, ThinkingMode::Disabled).unwrap(), "A");
         assert!(seen_a.lock().unwrap().contains("\"model\":\"model-a\""), "the first upstream receives the configured model");
 
-        gateway.update(upstream_b, "model-b".into(), "key-b".into());
+        gateway.update(upstream_b, "model-b".into(), "key-b".into(), "openai".into());
         assert_eq!(gateway.base_url, base_url, "the listener address must not change");
         assert_eq!(gateway.token, token, "the token must not rotate");
         assert_eq!(gateway.model, "model-b");
-        assert_eq!(chat(&gateway, vec![json!({"role":"user","content":"hi"})], 0.0).unwrap(), "B");
+        assert_eq!(chat(&gateway, vec![json!({"role":"user","content":"hi"})], 0.0, ThinkingMode::Disabled).unwrap(), "B");
         assert!(seen_b.lock().unwrap().contains("\"model\":\"model-b\""), "the new model must reach the new upstream");
         gateway.shutdown();
         let _ = std::fs::remove_file(&log);
@@ -1521,7 +1815,7 @@ mod diagnostic_tests {
         let job_id = "job-cleanup".to_string();
         lib.conn().execute("INSERT INTO jobs(id,paper_id,status,pages,created_at,updated_at) VALUES(?,'p','queued',NULL,0,0)", params![job_id]).unwrap();
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../samples/generated/narrow-column.pdf");
-        run_translation(lib.clone(), job_id.clone(), "p".into(), source, None, None);
+        run_translation(lib.clone(), job_id.clone(), "p".into(), source, None, None, false);
         let job = lib.get_job(&job_id).unwrap();
         assert_eq!(job["status"], json!("failed"), "{job}");
         let error = job["error"].as_str().unwrap_or_default();
@@ -1563,11 +1857,11 @@ mod diagnostic_tests {
     fn gateway_honours_a_per_request_chat_model_override() {
         let (upstream, captured) = mock_capturing_upstream("data: [DONE]\n\n");
         let log = std::env::temp_dir().join(format!("moonlight-usage-{}.jsonl", uuid::Uuid::new_v4()));
-        let mut gateway = start_gateway(upstream, "translation-model".into(), "sk-test".into(), log.clone()).unwrap();
+        let mut gateway = start_gateway(upstream, "translation-model".into(), "sk-test".into(), "openai".into(), log.clone()).unwrap();
         // The AI panel clones the gateway and swaps only the chat model.
         gateway.model = "chat-model".into();
         let cancel = AtomicBool::new(false);
-        chat_stream(&gateway, vec![json!({"role":"user","content":"hi"})], 0.1, &cancel, |_| {}).unwrap();
+        chat_stream(&gateway, vec![json!({"role":"user","content":"hi"})], 0.1, ThinkingMode::Enabled, &cancel, |_, _| {}).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         let body = loop {
             let text = captured.lock().unwrap().clone();
@@ -1588,18 +1882,20 @@ mod diagnostic_tests {
              data: [DONE]\n\n",
         );
         let log = std::env::temp_dir().join(format!("moonlight-usage-{}.jsonl", uuid::Uuid::new_v4()));
-        let gateway = start_gateway(upstream, "test-model".into(), "sk-test".into(), log.clone()).unwrap();
+        let gateway = start_gateway(upstream, "test-model".into(), "sk-test".into(), "openai".into(), log.clone()).unwrap();
         let cancel = AtomicBool::new(false);
         let mut seen = Vec::new();
-        let answer = chat_stream(
+        let output = chat_stream(
             &gateway,
             vec![json!({"role":"user","content":"hi"})],
             0.1,
+            ThinkingMode::Disabled,
             &cancel,
-            |text| seen.push(text.to_string()),
+            |answer, _reasoning| seen.push(answer.to_string()),
         )
         .unwrap();
-        assert_eq!(answer, "你好");
+        assert_eq!(output.answer, "你好");
+        assert_eq!(output.reasoning, "");
         assert_eq!(seen, vec!["你".to_string(), "你好".to_string()]);
         // The usage log is appended right after the relay finishes, which can be
         // a scheduling tick after the caller returns: poll briefly instead of
@@ -1622,9 +1918,9 @@ mod diagnostic_tests {
             "data: {\"choices\":[{\"delta\":{\"content\":\"部分\"}}]}\n\ndata: [DONE]\n\n",
         );
         let log = std::env::temp_dir().join(format!("moonlight-usage-{}.jsonl", uuid::Uuid::new_v4()));
-        let gateway = start_gateway(upstream, "test-model".into(), "sk-test".into(), log.clone()).unwrap();
+        let gateway = start_gateway(upstream, "test-model".into(), "sk-test".into(), "openai".into(), log.clone()).unwrap();
         let cancel = AtomicBool::new(true);
-        let error = chat_stream(&gateway, vec![json!({"role":"user","content":"hi"})], 0.1, &cancel, |_| {})
+        let error = chat_stream(&gateway, vec![json!({"role":"user","content":"hi"})], 0.1, ThinkingMode::Disabled, &cancel, |_, _| {})
             .unwrap_err()
             .to_string();
         assert!(error.contains("已停止生成"), "{error}");
@@ -1680,7 +1976,7 @@ mod diagnostic_tests {
     fn gateway_injects_glossary_only_for_the_fallback_window_and_is_idempotent() {
         let (upstream, captured) = mock_capturing_upstream("{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}");
         let log = std::env::temp_dir().join(format!("moonlight-usage-{}.jsonl", uuid::Uuid::new_v4()));
-        let gateway = start_gateway(upstream, "test-model".into(), "sk-test".into(), log.clone()).unwrap();
+        let gateway = start_gateway(upstream, "test-model".into(), "sk-test".into(), "openai".into(), log.clone()).unwrap();
         gateway.set_glossary(vec![("Rollout".into(), "轨迹采样".into())]);
         let wait_body = |predicate: &dyn Fn(&str) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -1694,12 +1990,12 @@ mod diagnostic_tests {
             }
         };
 
-        chat(&gateway, vec![json!({"role":"system","content":"base prompt"})], 0.0).unwrap();
+        chat(&gateway, vec![json!({"role":"system","content":"base prompt"})], 0.0, ThinkingMode::Disabled).unwrap();
         let plain = wait_body(&|body| body.contains("base prompt"));
         assert!(!plain.contains(crate::library::GLOSSARY_MARKER), "no injection outside the fallback window: {plain}");
 
         gateway.set_glossary_fallback(true);
-        chat(&gateway, vec![json!({"role":"system","content":"babeldoc-style prompt"})], 0.0).unwrap();
+        chat(&gateway, vec![json!({"role":"system","content":"babeldoc-style prompt"})], 0.0, ThinkingMode::Disabled).unwrap();
         let injected = wait_body(&|body| body.contains("babeldoc-style prompt"));
         assert!(injected.contains(crate::library::GLOSSARY_MARKER), "{injected}");
         assert!(injected.contains("Rollout -> 轨迹采样"), "{injected}");
@@ -1710,18 +2006,18 @@ mod diagnostic_tests {
         );
 
         // An AI prompt that already carries the table is untouched.
-        chat(&gateway, vec![json!({"role":"system","content":format!("{} ai prompt", crate::library::GLOSSARY_MARKER)})], 0.0).unwrap();
+        chat(&gateway, vec![json!({"role":"system","content":format!("{} ai prompt", crate::library::GLOSSARY_MARKER)})], 0.0, ThinkingMode::Disabled).unwrap();
         let untouched = wait_body(&|body| body.contains("ai prompt"));
         assert_eq!(untouched.matches(crate::library::GLOSSARY_MARKER).count(), 1, "{untouched}");
 
         // A request without a system message gets one prepended.
-        chat(&gateway, vec![json!({"role":"user","content":"hi"})], 0.0).unwrap();
+        chat(&gateway, vec![json!({"role":"user","content":"hi"})], 0.0, ThinkingMode::Disabled).unwrap();
         let prepended = wait_body(&|body| body.contains("\"content\":\"hi\""));
         assert!(prepended.contains("\"role\":\"system\""), "{prepended}");
         assert!(prepended.contains(crate::library::GLOSSARY_MARKER), "{prepended}");
 
         gateway.set_glossary_fallback(false);
-        chat(&gateway, vec![json!({"role":"system","content":"after window"})], 0.0).unwrap();
+        chat(&gateway, vec![json!({"role":"system","content":"after window"})], 0.0, ThinkingMode::Disabled).unwrap();
         let after = wait_body(&|body| body.contains("after window"));
         assert!(!after.contains(crate::library::GLOSSARY_MARKER), "{after}");
         gateway.shutdown();
@@ -1748,7 +2044,7 @@ mod diagnostic_tests {
         let job_id = "job-glossary".to_string();
         lib.conn().execute("INSERT INTO jobs(id,paper_id,status,pages,created_at,updated_at) VALUES(?,'p','queued',NULL,0,0)", params![job_id]).unwrap();
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../samples/generated/narrow-column.pdf");
-        run_translation(lib.clone(), job_id.clone(), "p".into(), source, None, None);
+        run_translation(lib.clone(), job_id.clone(), "p".into(), source, None, None, false);
         let args = std::fs::read_to_string(&args_file).unwrap();
         assert!(args.contains("--glossary-files"), "glossary switch must be forwarded: {args}");
         assert!(args.contains("glossary.csv"), "the temp CSV path must be forwarded: {args}");
@@ -1762,10 +2058,305 @@ mod diagnostic_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn resolve_dialect_treats_deepseek_hosts_and_presets_as_deepseek() {
+        assert_eq!(resolve_dialect(None, "https://api.deepseek.com/v1"), ApiDialect::DeepSeek);
+        assert_eq!(resolve_dialect(None, "https://xxx.deepseek.com/v1"), ApiDialect::DeepSeek);
+        assert_eq!(resolve_dialect(Some("deepseek"), "http://127.0.0.1:1/v1"), ApiDialect::DeepSeek);
+        assert_eq!(resolve_dialect(Some(" DeepSeek "), "http://127.0.0.1:1/v1"), ApiDialect::DeepSeek);
+        assert_eq!(resolve_dialect(None, "http://127.0.0.1:4567/v1"), ApiDialect::OpenAi);
+        assert_eq!(resolve_dialect(Some("openai"), "https://api.openai.com/v1"), ApiDialect::OpenAi);
+        assert_eq!(resolve_dialect(Some("custom"), "https://relay.example/v1"), ApiDialect::OpenAi);
+        assert_eq!(resolve_dialect(None, "not a url"), ApiDialect::OpenAi);
+    }
+
+    #[test]
+    fn infer_preset_only_treats_deepseek_hosts_as_deepseek() {
+        assert_eq!(infer_preset("https://api.deepseek.com/v1"), "deepseek");
+        assert_eq!(infer_preset("https://relay.deepseek.com/v1"), "deepseek");
+        assert_eq!(infer_preset("https://api.openai.com/v1"), "custom");
+        assert_eq!(infer_preset("http://127.0.0.1:11434/v1"), "custom");
+        assert_eq!(infer_preset("https://api.deepseek.com.evil.example/v1"), "custom");
+    }
+
+    #[test]
+    fn deepseek_payload_disables_and_enables_thinking_per_request() {
+        let disabled = prepare_payload(
+            json!({
+                "model": "ignored",
+                "messages": [],
+                "temperature": 0.0,
+                "presence_penalty": 0.0,
+                "frequency_penalty": 0.0,
+                "reasoning": {"effort": "none"}
+            }),
+            ApiDialect::DeepSeek,
+            ThinkingMode::Disabled,
+            "deepseek-flash",
+            false,
+        );
+        assert_eq!(disabled["model"], json!("deepseek-flash"), "the configured model always wins");
+        assert_eq!(disabled["thinking"], json!({"type": "disabled"}), "{disabled}");
+        assert!(disabled.get("reasoning").is_none(), "OpenAI reasoning must be dropped: {disabled}");
+        assert!(disabled.get("reasoning_effort").is_none(), "{disabled}");
+        assert_eq!(disabled["temperature"], json!(0.0), "disabled thinking keeps sampling knobs");
+
+        let enabled = prepare_payload(
+            json!({
+                "model": "ignored",
+                "messages": [],
+                "temperature": 0.1,
+                "presence_penalty": 0.2,
+                "frequency_penalty": 0.3,
+                "reasoning_effort": "high"
+            }),
+            ApiDialect::DeepSeek,
+            ThinkingMode::Enabled,
+            "deepseek-v4-pro",
+            false,
+        );
+        assert_eq!(enabled["thinking"], json!({"type": "enabled"}), "{enabled}");
+        assert_eq!(enabled["model"], json!("deepseek-v4-pro"));
+        for field in ["temperature", "presence_penalty", "frequency_penalty", "reasoning_effort"] {
+            assert!(
+                enabled.get(field).is_none(),
+                "{field} must be stripped while thinking is enabled: {enabled}"
+            );
+        }
+
+        let auto = prepare_payload(json!({"model": "m"}), ApiDialect::DeepSeek, ThinkingMode::Auto, "deepseek-flash", false);
+        assert!(auto.get("thinking").is_none(), "auto must not force a thinking field: {auto}");
+        assert_eq!(auto["model"], json!("deepseek-flash"));
+    }
+
+    #[test]
+    fn openai_dialect_never_injects_thinking_and_keeps_reasoning_flattening() {
+        let flattened = prepare_payload(
+            json!({"model": "m", "reasoning": {"effort": "high"}}),
+            ApiDialect::OpenAi,
+            ThinkingMode::Enabled,
+            "relay-model",
+            false,
+        );
+        assert_eq!(flattened["reasoning_effort"], json!("high"), "{flattened}");
+        assert!(flattened.get("reasoning").is_none(), "reasoning must be flattened: {flattened}");
+        assert!(flattened.get("thinking").is_none(), "thinking is DeepSeek-only: {flattened}");
+        assert_eq!(flattened["model"], json!("relay-model"));
+
+        // `none` is BabelDOC's local switch and must not reach a generic relay.
+        let switch_off = prepare_payload(
+            json!({"model": "m", "reasoning": {"effort": "none"}}),
+            ApiDialect::OpenAi,
+            ThinkingMode::Disabled,
+            "relay-model",
+            false,
+        );
+        assert!(switch_off.get("reasoning_effort").is_none(), "{switch_off}");
+        assert!(switch_off.get("thinking").is_none(), "{switch_off}");
+
+        // An opencode.ai route keeps the flat field even for "none".
+        let routed = prepare_payload(
+            json!({"model": "m", "reasoning": {"effort": "none"}}),
+            ApiDialect::OpenAi,
+            ThinkingMode::Disabled,
+            "relay-model",
+            true,
+        );
+        assert_eq!(routed["reasoning_effort"], json!("none"), "{routed}");
+    }
+
+    #[test]
+    fn thinking_header_wins_over_the_body_reasoning_fields() {
+        assert_eq!(ThinkingMode::from_header("disabled"), Some(ThinkingMode::Disabled));
+        assert_eq!(ThinkingMode::from_header(" ENABLED "), Some(ThinkingMode::Enabled));
+        assert_eq!(ThinkingMode::from_header("auto"), Some(ThinkingMode::Auto));
+        assert_eq!(ThinkingMode::from_header("turbo"), None, "an unknown header falls back to the body");
+        assert_eq!(ThinkingMode::Disabled.as_header(), "disabled");
+        assert_eq!(ThinkingMode::Enabled.as_header(), "enabled");
+        assert_eq!(ThinkingMode::Auto.as_header(), "auto");
+        // Body fallback: BabelDOC's `reasoning.effort`, then the flat field.
+        assert_eq!(ThinkingMode::from_payload(&json!({"reasoning": {"effort": "none"}})), ThinkingMode::Disabled);
+        assert_eq!(ThinkingMode::from_payload(&json!({"reasoning_effort": "minimal"})), ThinkingMode::Disabled);
+        assert_eq!(ThinkingMode::from_payload(&json!({"reasoning": {"effort": "medium"}})), ThinkingMode::Enabled);
+        assert_eq!(ThinkingMode::from_payload(&json!({"reasoning_effort": "high"})), ThinkingMode::Enabled);
+        assert_eq!(ThinkingMode::from_payload(&json!({"messages": []})), ThinkingMode::Auto);
+        // The header is authoritative: a body saying "none" cannot disable an
+        // explicitly enabled header (this is what keeps concurrent translate +
+        // ask traffic apart on the single loopback port).
+        let resolved = ThinkingMode::from_header("enabled")
+            .unwrap_or_else(|| ThinkingMode::from_payload(&json!({"reasoning_effort": "none"})));
+        assert_eq!(resolved, ThinkingMode::Enabled);
+    }
+
+    /// C01/C02 end-to-end through the real loopback listener: a translation
+    /// turn (Disabled) reaches a DeepSeek upstream with `thinking.type=disabled`
+    /// while a question (Enabled) carries `thinking.type=enabled` and no
+    /// sampling parameters.
+    #[test]
+    fn deepseek_gateway_routes_translate_and_ask_thinking_per_request() {
+        let (upstream, captured) = mock_capturing_upstream("{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}");
+        let log = std::env::temp_dir().join(format!("moonlight-usage-{}.jsonl", uuid::Uuid::new_v4()));
+        let gateway = start_gateway(upstream, "deepseek-flash".into(), "sk-test".into(), "deepseek".into(), log.clone()).unwrap();
+        let wait_body = |predicate: &dyn Fn(&str) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let body = captured.lock().unwrap().clone();
+                if predicate(&body) {
+                    return body;
+                }
+                assert!(Instant::now() < deadline, "upstream never received the expected body: {body}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        chat(&gateway, vec![json!({"role": "user", "content": "translate this paragraph"})], 0.1, ThinkingMode::Disabled).unwrap();
+        let translate = wait_body(&|body| body.contains("translate this paragraph"));
+        assert!(translate.contains("\"thinking\":{\"type\":\"disabled\"}"), "translate must disable thinking: {translate}");
+        assert!(translate.contains("\"temperature\":0.1"), "disabled thinking may keep temperature: {translate}");
+        assert!(!translate.contains("\"reasoning\""), "{translate}");
+
+        chat(&gateway, vec![json!({"role": "user", "content": "explain this method"})], 0.1, ThinkingMode::Enabled).unwrap();
+        let ask = wait_body(&|body| body.contains("explain this method"));
+        assert!(ask.contains("\"thinking\":{\"type\":\"enabled\"}"), "ask must enable thinking: {ask}");
+        assert!(!ask.contains("temperature"), "enabled thinking must strip sampling knobs: {ask}");
+
+        gateway.shutdown();
+        let _ = std::fs::remove_file(&log);
+    }
+
+    #[test]
+    fn stream_relays_reasoning_content_before_the_answer() {
+        let upstream = mock_sse_upstream(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"先想\"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"一下\"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"content\":\"答案\"}}]}\n\n\
+             data: [DONE]\n\n",
+        );
+        let log = std::env::temp_dir().join(format!("moonlight-usage-{}.jsonl", uuid::Uuid::new_v4()));
+        let gateway = start_gateway(upstream, "test-model".into(), "sk-test".into(), "deepseek".into(), log.clone()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut seen: Vec<(String, String)> = Vec::new();
+        let output = chat_stream(
+            &gateway,
+            vec![json!({"role": "user", "content": "hi"})],
+            0.1,
+            ThinkingMode::Enabled,
+            &cancel,
+            |answer, reasoning| seen.push((answer.to_string(), reasoning.to_string())),
+        )
+        .unwrap();
+        assert_eq!(output.answer, "答案");
+        assert_eq!(output.reasoning, "先想一下");
+        assert_eq!(
+            seen,
+            vec![
+                (String::new(), "先想".to_string()),
+                (String::new(), "先想一下".to_string()),
+                ("答案".to_string(), "先想一下".to_string()),
+            ],
+            "reasoning deltas must reach the UI before the first answer byte"
+        );
+        gateway.shutdown();
+        let _ = std::fs::remove_file(&log);
+    }
+
+    /// `GET {base}/models` is sorted/deduplicated, and a failure never echoes the
+    /// credential (only the status + upstream detail).
+    #[test]
+    fn fetch_models_sorts_deduplicates_and_never_leaks_the_key() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let port = match server.server_addr() {
+            tiny_http::ListenAddr::IP(addr) => addr.port(),
+            _ => panic!("mock /models must listen on an IP address"),
+        };
+        let auth = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen_auth = Arc::clone(&auth);
+        std::thread::spawn(move || {
+            for request in server.incoming_requests() {
+                let url = request.url().to_string();
+                let bearer = request
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("Authorization"))
+                    .map(|h| h.value.as_str().to_string())
+                    .unwrap_or_default();
+                *seen_auth.lock().unwrap() = bearer.clone();
+                let payload = if url == "/v1/models" {
+                    json!({"object": "list", "data": [
+                        {"id": "deepseek-v4-pro"}, {"id": "deepseek-flash"}, {"id": "deepseek-flash"}, {"id": " "}
+                    ]})
+                    .to_string()
+                } else {
+                    json!({"error": {"message": "model list is not available"}}).to_string()
+                };
+                let status = if url == "/v1/models" { 200 } else { 404 };
+                let mut response = Response::from_string(payload).with_status_code(status);
+                response.add_header(header("Content-Type", "application/json"));
+                let _ = request.respond(response);
+            }
+        });
+        let base = format!("http://127.0.0.1:{port}/v1");
+        let models = fetch_models(&base, "sk-secret-value", Duration::from_secs(2)).unwrap();
+        assert_eq!(models, vec!["deepseek-flash".to_string(), "deepseek-v4-pro".to_string()], "sorted and deduplicated");
+        assert_eq!(*auth.lock().unwrap(), "Bearer sk-secret-value", "the key travels as a bearer header");
+
+        let error = fetch_models(&format!("http://127.0.0.1:{port}/missing"), "sk-secret-value", Duration::from_secs(2))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("404"), "{error}");
+        assert!(error.contains("model list is not available"), "{error}");
+        assert!(!error.contains("sk-secret-value"), "the credential must never appear in an error: {error}");
+    }
+
     #[cfg(unix)]
     #[test]
-    fn run_translation_uses_the_gateway_fallback_when_no_glossary_switch_exists() {
-        use rusqlite::params;
+    fn run_translation_switches_babeldoc_reasoning_with_the_job_flag() {
+        let off = babeldoc_args_for_thinking(false);
+        assert!(off.contains("--openai-reasoning\nnone\n"), "thinking=false must disable BabelDOC reasoning: {off}");
+        assert!(!off.contains("--no-send-temperature"), "no thinking means temperature stays: {off}");
+        assert!(off.contains("--openai-term-extraction-reasoning\nnone\n"), "term extraction stays fast: {off}");
+
+        let on = babeldoc_args_for_thinking(true);
+        assert!(on.contains("--openai-reasoning\nmedium\n"), "thinking=true must enable medium reasoning: {on}");
+        assert!(on.contains("--no-send-temperature\n"), "thinking=true must not send temperature: {on}");
+        assert!(on.contains("--openai-term-extraction-reasoning\nnone\n"), "term extraction stays fast: {on}");
+    }
+
+    /// Run one failing job through `start_translation` against a fake BabelDOC
+    /// that records its argv, and return that argv.
+    #[cfg(unix)]
+    fn babeldoc_args_for_thinking(thinking: bool) -> String {
+        let root = std::env::temp_dir().join(format!("moonlight-thinking-job-{}", uuid::Uuid::new_v4()));
+        let lib = Library::new(&root).unwrap();
+        lib.conn().execute("INSERT INTO papers(id,title,authors,imported_at,updated_at) VALUES('p','Paper','',0,0)", []).unwrap();
+        lib.conn().execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,created_at) VALUES('v','p','source','h','files/s.pdf',1,1,0)", []).unwrap();
+        let args_file = root.join("args.txt");
+        let fake = script_with(&format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then\n  echo 'usage: babeldoc [--glossary-files GLOSSARY_FILES]'\n  exit 0\nfi\nprintf '%s\\n' \"$@\" > '{}'\necho 'FATAL fake engine' >&2\nexit 3\n",
+            args_file.display()
+        ));
+        lib.reload_gateway(&json!({
+            "base_url":"http://127.0.0.1:1/v1","model":"deepseek-flash","api_key":"k","preset":"deepseek","babeldoc":fake.to_string_lossy()
+        })).unwrap();
+        let started = lib.start_translation("p", None, None, thinking).unwrap();
+        assert_eq!(started["thinking"], json!(thinking), "{started}");
+        let job_id = started["job_id"].as_str().unwrap().to_string();
+        assert_eq!(lib.get_job(&job_id).unwrap()["thinking"], json!(thinking), "the job row remembers the mode");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !args_file.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let args = std::fs::read_to_string(&args_file).unwrap();
+        if let Some(gateway) = lib.gateway() { gateway.shutdown(); }
+        let _ = std::fs::remove_file(fake);
+        drop(lib);
+        std::fs::remove_dir_all(root).unwrap();
+        args
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_translation_uses_the_gateway_fallback_when_no_glossary_switch_exists() {        use rusqlite::params;
         let root = std::env::temp_dir().join(format!("moonlight-glossary-fallback-{}", uuid::Uuid::new_v4()));
         let lib = Library::new(&root).unwrap();
         lib.conn().execute("INSERT INTO papers(id,title,authors,imported_at,updated_at) VALUES('p','Paper','',0,0)", []).unwrap();
@@ -1782,7 +2373,7 @@ mod diagnostic_tests {
         let job_id = "job-glossary-fallback".to_string();
         lib.conn().execute("INSERT INTO jobs(id,paper_id,status,pages,created_at,updated_at) VALUES(?,'p','queued',NULL,0,0)", params![job_id]).unwrap();
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../samples/generated/narrow-column.pdf");
-        run_translation(lib.clone(), job_id.clone(), "p".into(), source, None, None);
+        run_translation(lib.clone(), job_id.clone(), "p".into(), source, None, None, false);
         let args = std::fs::read_to_string(&args_file).unwrap();
         assert!(!args.contains("--glossary"), "unsupported builds must not receive a glossary flag: {args}");
         let gateway = lib.gateway().unwrap();

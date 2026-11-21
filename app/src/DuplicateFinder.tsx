@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { CopyCheck, Loader2, Trash2, X } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "./api";
+import { useConfirm } from "./ConfirmDialog";
 import type { Paper } from "./types";
 
 type Group = { kind: string; key: string; paper_ids: string[]; count: number };
@@ -16,6 +17,7 @@ const groupKey = (group: Group) => `${group.kind}:${group.key}`;
 
 export default function DuplicateFinder({ onClose, onOpen, onChanged }: Props) {
   const client = useQueryClient();
+  const askConfirm = useConfirm();
   const [groups, setGroups] = useState<Group[] | null>(null);
   const [papers, setPapers] = useState<Record<string, Paper>>({});
   const [primary, setPrimary] = useState<Record<string, string>>({});
@@ -82,8 +84,13 @@ export default function DuplicateFinder({ onClose, onOpen, onChanged }: Props) {
     const { primaryId, others, versions, notes } = impactOf(group);
     if (!primaryId || others.length === 0) return;
     const title = papers[primaryId]?.title || primaryId;
-    const question = `将 ${others.length} 条重复记录合并到「${title}」？\n\n将合入 ${versions} 个 PDF 版本${notes ? `、${notes} 条笔记` : ""}，批注、标签与目录一并迁移，次条目随后删除。`;
-    if (typeof confirm === "function" && !confirm(question)) return;
+    const ok = await askConfirm({
+      title: `将 ${others.length} 条重复记录合并到「${title}」？`,
+      description: `将合入 ${versions} 个 PDF 版本${notes ? `、${notes} 条笔记` : ""}，批注、标签与目录一并迁移，次条目随后删除。`,
+      confirmLabel: "合并重复记录",
+      danger: true,
+    });
+    if (!ok) return;
     setBusy(key); setError(""); setStatus("");
     try {
       const result = await api.mergePapers(primaryId, others);

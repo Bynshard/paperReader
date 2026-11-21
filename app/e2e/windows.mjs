@@ -25,6 +25,10 @@ try{
  page=await app.firstWindow();page.setDefaultTimeout(30000);page.on('pageerror',error=>report.page_errors.push(error.message));
  await page.getByRole('heading',{name:'论文库',exact:true}).waitFor();
  assert.equal(await app.evaluate(({app})=>app.isPackaged),true);report.steps.push('Actual extracted Windows EXE starts');
+ // The native menu bar is installed by electron/app-menu.cjs; Electron's default
+ // menu is English, so a packaged build that loses it silently regresses here.
+ const menuLabels=await app.evaluate(({Menu})=>Menu.getApplicationMenu()?.items.map(item=>item.label));
+ assert.deepEqual(menuLabels,['文件(&F)','编辑(&E)','视图(&V)','窗口(&W)','帮助(&H)']);report.steps.push('Native menu bar is Chinese');
  const bundledBabeldoc=await page.evaluate(()=>window.moonlight.call('check_babeldoc',{}));
  assert.equal(bundledBabeldoc.ok,true,bundledBabeldoc.error);
  assert.match(bundledBabeldoc.path||'',/babeldoc[\\/]/i);

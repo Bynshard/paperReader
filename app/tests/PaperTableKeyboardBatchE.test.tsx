@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import Library from '../src/Library';
 import type { PaperSummary } from '../src/types';
@@ -22,8 +22,6 @@ async function mountTable(p: ReturnType<typeof baseProps>) {
 }
 
 describe('Batch E desktop keyboard flow (FEAT-UX-05)', () => {
-  beforeEach(() => { vi.spyOn(window, 'confirm').mockReturnValue(true); });
-
   it('Space opens the Inspector for a highlighted row and closes it when already open', async () => {
     const p = baseProps([paper(1), paper(2)]);
     const { rerender } = render(<Library {...p} />);
@@ -52,8 +50,13 @@ describe('Batch E desktop keyboard flow (FEAT-UX-05)', () => {
     fireEvent.keyDown(table, { key: 'a', ctrlKey: true });
     await screen.findByRole('toolbar', { name: '批量操作' });
     fireEvent.keyDown(table, { key: 'Delete' });
-    expect(window.confirm).toHaveBeenCalledWith('将所选的 3 篇论文移入回收站？');
-    expect(p.onTrashMany).toHaveBeenCalledWith(['1', '2', '3']);
+    // Batch G4: an in-app dialog replaces the native confirm.
+    expect(await screen.findByText('将所选的 3 篇论文移入回收站？')).toBeTruthy();
+    expect(p.onTrashMany).not.toHaveBeenCalled();
+    // The batch toolbar has a same-labelled button, so scope to the dialog.
+    const dialog = document.querySelector('.confirm-card') as HTMLElement;
+    fireEvent.click(within(dialog).getByRole('button', { name: '移到回收站' }));
+    await waitFor(() => expect(p.onTrashMany).toHaveBeenCalledWith(['1', '2', '3']));
     expect(p.onTrash).not.toHaveBeenCalled();
   });
 
@@ -61,7 +64,13 @@ describe('Batch E desktop keyboard flow (FEAT-UX-05)', () => {
     const p = { ...baseProps([paper(1), paper(2)]), inspectedId: '2' };
     const table = await mountTable(p);
     fireEvent.keyDown(table, { key: 'Backspace' });
-    expect(p.onTrash).toHaveBeenCalledWith(expect.objectContaining({ id: '2' }));
+    const backspaceDialog = await waitFor(() => {
+      const card = document.querySelector('.confirm-card');
+      expect(card).not.toBeNull();
+      return card as HTMLElement;
+    });
+    fireEvent.click(within(backspaceDialog).getByRole('button', { name: '移到回收站' }));
+    await waitFor(() => expect(p.onTrash).toHaveBeenCalledWith(expect.objectContaining({ id: '2' })));
     expect(p.onTrashMany).not.toHaveBeenCalled();
   });
 
@@ -71,7 +80,13 @@ describe('Batch E desktop keyboard flow (FEAT-UX-05)', () => {
     fireEvent.click(screen.getByLabelText('选择论文 Paper 1'));
     await screen.findByRole('toolbar', { name: '批量操作' });
     fireEvent.keyDown(table, { key: 'Delete' });
-    expect(p.onTrash).toHaveBeenCalledWith(expect.objectContaining({ id: '1' }));
+    const singleDialog = await waitFor(() => {
+      const card = document.querySelector('.confirm-card');
+      expect(card).not.toBeNull();
+      return card as HTMLElement;
+    });
+    fireEvent.click(within(singleDialog).getByRole('button', { name: '移到回收站' }));
+    await waitFor(() => expect(p.onTrash).toHaveBeenCalledWith(expect.objectContaining({ id: '1' })));
     expect(p.onTrashMany).not.toHaveBeenCalled();
   });
 

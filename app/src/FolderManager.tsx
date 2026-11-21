@@ -1,10 +1,12 @@
 import { useMemo, useState } from "react";
 import { Merge, Trash2 } from "lucide-react";
 import { api } from "./api";
+import { useConfirm } from "./ConfirmDialog";
 import type { Category } from "./types";
 import { folderRows, canParent } from "./folders";
 
 export default function FolderManager({ items, onChanged, onClose }: { items: Category[]; onChanged: () => Promise<void>; onClose: () => void }) {
+  const askConfirm = useConfirm();
   const [id, setId] = useState("");
   const [name, setName] = useState("");
   const [parent, setParent] = useState("");
@@ -40,21 +42,34 @@ export default function FolderManager({ items, onChanged, onClose }: { items: Ca
   const remove = () => {
     if (!id) return;
     const item = items.find((category) => category.id === id);
-    if (!confirm(`删除目录「${item?.name || name}」？论文不会被删除，子目录会提升到上一级。`)) return;
-    void run(async () => {
-      const result = await api.folderDelete(id);
-      setId(""); setName(""); setParent("");
-      return `目录已删除，${result.reparented} 个子目录已提升，${result.papers_unassigned} 篇论文解除关联`;
-    }, "目录已删除");
+    void askConfirm({
+      title: `删除目录「${item?.name || name}」？`,
+      description: "论文不会被删除，子目录会提升到上一级。",
+      confirmLabel: "删除目录",
+      danger: true,
+    }).then((ok) => {
+      if (!ok) return;
+      void run(async () => {
+        const result = await api.folderDelete(id);
+        setId(""); setName(""); setParent("");
+        return `目录已删除，${result.reparented} 个子目录已提升，${result.papers_unassigned} 篇论文解除关联`;
+      }, "目录已删除");
+    });
   };
   const merge = () => {
     if (!id || !mergeTarget) return;
-    if (!confirm("把当前目录的论文与子目录合并到目标目录后删除当前目录？")) return;
-    void run(async () => {
-      const result = await api.folderMerge(id, mergeTarget);
-      setId(""); setName(""); setParent(""); setMergeTarget("");
-      return `已合并：移动 ${result.papers_moved} 篇论文，提升 ${result.reparented} 个子目录`;
-    }, "目录已合并");
+    void askConfirm({
+      title: "合并当前目录？",
+      description: "把当前目录的论文与子目录合并到目标目录后，删除当前目录。",
+      confirmLabel: "合并目录",
+    }).then((ok) => {
+      if (!ok) return;
+      void run(async () => {
+        const result = await api.folderMerge(id, mergeTarget);
+        setId(""); setName(""); setParent(""); setMergeTarget("");
+        return `已合并：移动 ${result.papers_moved} 篇论文，提升 ${result.reparented} 个子目录`;
+      }, "目录已合并");
+    });
   };
 
   return <div className="modal-backdrop" onClick={onClose}>

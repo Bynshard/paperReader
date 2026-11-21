@@ -1,5 +1,10 @@
 import {useEffect,useState} from 'react';
 import {api,type AiStatus,type TranslationSettings} from './api';
+import type {ProviderPreset} from './types';
+
+const PRESET_LABELS:Record<ProviderPreset,string>={deepseek:'DeepSeek 官方（推荐）',openai:'OpenAI 兼容接口',custom:'自定义中转 / 本地模型'};
+const presetLabel=(preset?:string)=>preset==='deepseek'||preset==='openai'||preset==='custom'?PRESET_LABELS[preset]:'未配置';
+
 export default function AiSettings(){
   const [state,setState]=useState<AiStatus|null>(null),[error,setError]=useState(''),[busy,setBusy]=useState(false);
   const [translation,setTranslation]=useState<TranslationSettings|null>(null);
@@ -22,9 +27,12 @@ export default function AiSettings(){
       <option value="api">现有 API 服务</option><option value="codex">Codex 账号额度</option></select></label>
     {provider==='api' ? <>
       <p className="small">当前复用翻译引擎的 API：<span className="mono">{translation?.base_url||'未配置'}</span>{translation?.model?` · 翻译模型 ${translation.model}`:''}</p>
-      {!translation?.base_url&&<p className="small muted">请先在「翻译引擎」中填写 API Base URL、Key 与模型；问答会复用这套连接与凭据。</p>}
+      <p className="small muted">当前服务商预设：<span className="chip">{presetLabel(translation?.provider_preset)}</span>
+        {translation?.provider_preset==='deepseek'?' · 推荐问答模型 deepseek-v4-pro（留空则复用主模型 deepseek-flash）':' · 可直接填写服务商提供的高阶问答模型'}
+      </p>
+      {!translation?.base_url&&<p className="small muted">请先在「模型与 API（DeepSeek）」中填写 API Base URL、Key 与模型；问答会复用这套连接与凭据。</p>}
       <label>问答专用模型（留空则复用翻译模型）
-        <input aria-label="问答专用模型" value={chatModel} placeholder={translation?.model||'例如 qwen3-max / gpt-4.1'} disabled={busy||!state} onChange={e=>setChatModel(e.target.value)} />
+        <input aria-label="问答专用模型" value={chatModel} placeholder={translation?.provider_preset==='deepseek'?'deepseek-v4-pro':(translation?.model||'例如 deepseek-v4-pro / gpt-4.1-mini')} disabled={busy||!state} onChange={e=>setChatModel(e.target.value)} />
       </label>
       <div className="actions"><button className="btn" disabled={busy||!state} onClick={()=>void saveChatModel()}>保存问答模型</button>
         <button className="btn" disabled={busy} onClick={()=>void refresh()}>刷新状态</button></div>

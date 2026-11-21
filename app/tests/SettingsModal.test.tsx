@@ -23,7 +23,7 @@ describe('SettingsModal initial tab (FEAT-UX-01)', () => {
 
   it('still switches tabs by clicking the settings nav', () => {
     renderModal();
-    fireEvent.click(screen.getByRole('button', { name: '翻译引擎' }));
+    fireEvent.click(screen.getByRole('button', { name: '模型与 API（DeepSeek）' }));
     expect(screen.getByTestId('pane-translation')).toBeTruthy();
     expect(screen.queryByRole('heading', { name: '通用与论文库' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: '平板伴读' }));
@@ -32,7 +32,7 @@ describe('SettingsModal initial tab (FEAT-UX-01)', () => {
   });
 
   it.each([
-    ['translation', 'pane-translation', '翻译引擎'],
+    ['translation', 'pane-translation', '模型与 API（DeepSeek）'],
     ['ai', 'pane-ai', 'AI 阅读助手'],
     ['cloud', 'pane-cloud', '云同步'],
     ['backup', 'pane-backup', '备份与恢复'],

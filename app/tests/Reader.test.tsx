@@ -2,8 +2,9 @@ import { useEffect } from 'react';
 import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import Reader, {claimVerdictLabel, pickReferenceBlock} from '../src/Reader';
+import { getRectOverlapArea } from '../src/popoverPosition';
 import type { Paper } from '../src/types';
-const {mocks, panes}=vi.hoisted(()=>({mocks:{pdf:vi.fn(),annotations:vi.fn(),zoteroFiles:vi.fn(),addAnnotation:vi.fn(),setBlocks:vi.fn(),textStatus:vi.fn(),blocks:vi.fn(),aiRun:vi.fn(),aiHistory:vi.fn(),listJobs:vi.fn(),aiPreferences:vi.fn(),aiAction:vi.fn(),startTranslate:vi.fn(),onEvent:vi.fn(),setReadingPosition:vi.fn(),translateText:vi.fn(),quickExplain:vi.fn(),updatePaper:vi.fn(),updateAnnotation:vi.fn(),saveText:vi.fn(),deleteAnnotation:vi.fn(),aiDigest:vi.fn(),searchBlocks:vi.fn(),claimVerify:vi.fn()},panes:{current:{} as Record<string,any>}}));
+const {mocks, panes}=vi.hoisted(()=>({mocks:{pdf:vi.fn(),annotations:vi.fn(),zoteroFiles:vi.fn(),addAnnotation:vi.fn(),setBlocks:vi.fn(),textStatus:vi.fn(),blocks:vi.fn(),aiRun:vi.fn(),aiHistory:vi.fn(),listJobs:vi.fn(),aiPreferences:vi.fn(),aiAction:vi.fn(),startTranslate:vi.fn(),onEvent:vi.fn(),setReadingPosition:vi.fn(),translateText:vi.fn(),quickExplain:vi.fn(),updatePaper:vi.fn(),updateAnnotation:vi.fn(),saveText:vi.fn(),deleteAnnotation:vi.fn(),aiDigest:vi.fn(),searchBlocks:vi.fn(),claimVerify:vi.fn(),exportPdf:vi.fn(),revealVersion:vi.fn()},panes:{current:{} as Record<string,any>}}));
 vi.mock('../src/api',()=>({api:mocks}));
 vi.mock('../src/PdfPane',()=>({default:(props:any)=>{
   panes.current[props.side]=props;
@@ -24,6 +25,7 @@ beforeEach(()=>{
   mocks.updateAnnotation.mockResolvedValue({});mocks.saveText.mockResolvedValue({saved:true});mocks.deleteAnnotation.mockResolvedValue({});
   mocks.aiDigest.mockResolvedValue({markdown:'## 一句话总结\n用缓存层解决显存瓶颈 [p.2]',generated_at:1,model:'test'});
   mocks.searchBlocks.mockResolvedValue([]);mocks.claimVerify.mockResolvedValue({verdict:'supported',answer:'原文支持该说法 [1]。',sources:[]});
+  mocks.exportPdf.mockResolvedValue({saved:true,path:'/tmp/Example-译文.pdf'});mocks.revealVersion.mockResolvedValue({ok:true});
 });
 const mount=()=>render(<Reader paper={paper} onBack={vi.fn()} onChanged={vi.fn()} onToast={vi.fn()}/>);
 describe('reader regression',()=>{
@@ -148,7 +150,7 @@ describe('reader regression',()=>{
     fireEvent.change(screen.getByLabelText('原文附件'),{target:{value:'supplement'}});
     await waitFor(()=>expect((screen.getByLabelText('原文附件') as HTMLSelectElement).value).toBe('supplement'));
     fireEvent.click(await screen.findByText(/翻译全文|重新翻译/));
-    await waitFor(()=>expect(mocks.startTranslate).toHaveBeenCalledWith('paper',undefined,'supplement'));
+    await waitFor(()=>expect(mocks.startTranslate).toHaveBeenCalledWith('paper',undefined,'supplement',false));
   });
   it('synchronizes dual-pane scrolling by the nearest paragraph instead of raw fractions',async()=>{
     mocks.blocks.mockImplementation(async(_paper:string,version:string)=>version==='src'
@@ -164,9 +166,39 @@ describe('reader regression',()=>{
   });
   it('applies fit-width to the active pane and keeps the zoom mode responsive',async()=>{
     mount();await screen.findByText('select source');
-    fireEvent.click(screen.getByRole('button',{name:'一键适应页宽'}));
+    // Batch G3: the reader already opens in fit-width, so the capsule is pressed.
+    const fitButton=screen.getByRole('button',{name:'一键适应页宽'});
+    expect(fitButton.getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByText('适配页宽')).toBeTruthy();
+    fireEvent.click(fitButton);
     await waitFor(()=>expect(panes.current.sourceApi.fit).toHaveBeenCalledWith('width'));
     await waitFor(()=>expect(panes.current.source.scale).toBe(1.2));
+  });
+  it('fits dual panes to the narrower column and keeps the index capsule out of the header',async()=>{
+    mount();await screen.findByText('select translated');
+    // A healthy, already-indexed PDF must not park “已索引 x/y” in the top bar.
+    expect(document.querySelector('.parse-status')).toBeNull();
+    panes.current.sourceApi.fit.mockReturnValue(1.35);
+    panes.current.translatedApi.fit.mockReturnValue(0.85);
+    // Leave fit-width, then ask for it again: the dual measurement must pick min().
+    fireEvent.change(screen.getByLabelText('缩放比例'),{target:{value:'2'}});
+    await waitFor(()=>expect(panes.current.source.scale).toBe(2));
+    fireEvent.click(screen.getByRole('button',{name:'一键适应页宽'}));
+    await waitFor(()=>expect(panes.current.source.scale).toBe(0.85));
+  });
+  it('fits the translated pane in translated-only mode even though the source pane is unmounted',async()=>{
+    mount();await screen.findByText('select source');
+    fireEvent.click(screen.getByRole('button',{name:'译文'}));
+    await waitFor(()=>expect(screen.queryByText('select source')).toBeNull());
+    panes.current.translatedApi.fit.mockReturnValue(0.92);
+    fireEvent.change(screen.getByLabelText('缩放比例'),{target:{value:'2'}});
+    await waitFor(()=>expect(panes.current.translated.scale).toBe(2));
+    panes.current.translatedApi.fit.mockClear();
+    fireEvent.click(screen.getByRole('button',{name:'一键适应页宽'}));
+    // Regression: translatedFit used to be measured only in "dual" mode, so the
+    // 适配页宽 button was a no-op in pure 译文 mode.
+    await waitFor(()=>expect(panes.current.translatedApi.fit).toHaveBeenCalledWith('width'));
+    await waitFor(()=>expect(panes.current.translated.scale).toBe(0.92));
   });
   it('aligns a source paragraph with its translated counterpart in dual mode',async()=>{
     mocks.blocks.mockImplementation(async(_paper:string,version:string)=>version==='src'
@@ -189,7 +221,7 @@ describe('reader regression',()=>{
     fireEvent.click(screen.getByText('翻译指定页码范围…'));
     fireEvent.change(screen.getByLabelText('翻译页码范围'),{target:{value:'1-3, 5'}});
     fireEvent.click(screen.getByText('开始'));
-    await waitFor(()=>expect(mocks.startTranslate).toHaveBeenCalledWith('paper','1-3, 5','src'));
+    await waitFor(()=>expect(mocks.startTranslate).toHaveBeenCalledWith('paper','1-3, 5','src',false));
   });
   it('rejects an invalid custom translation range without starting a job',async()=>{
     mount();await screen.findByText('select source');
@@ -361,7 +393,12 @@ describe('reader regression',()=>{
     fireEvent.click(screen.getByText('笔记'));
     fireEvent.change(screen.getByLabelText('整篇阅读笔记'),{target:{value:'see [p.3] for details'}});
     fireEvent.click(screen.getByText('预览'));
-    fireEvent.click(await screen.findByText('p.3'));
+    const ref=await screen.findByText('p.3');
+    // Batch G3 opens in fit-width, so the reader commits an automatic scale
+    // update right after mount; wait for it to settle before clicking the freshly
+    // rendered reference (react-markdown recreates its nodes on that re-render).
+    await new Promise((resolve)=>setTimeout(resolve,150));
+    fireEvent.click(screen.queryByText('p.3') ?? ref);
     await waitFor(()=>expect(panes.current.sourceApi.goTo).toHaveBeenLastCalledWith(3,0,undefined));
   });
   it('renders internal-link previews from the pane that was clicked',async()=>{
@@ -502,5 +539,90 @@ describe('reader regression',()=>{
     expect(within(bubble).getByText('部分支持')).toBeTruthy();
     expect(within(bubble).getByText(/部分支持该说法/)).toBeTruthy();
     for(const label of ['复制','存入高亮批注','转入深聊']) expect(within(bubble).getByText(label)).toBeTruthy();
+  });
+  it('anchors the translate menu to its button and forwards the per-request thinking flag',async()=>{
+    mount();await screen.findByText('select source');
+    fireEvent.click(screen.getByLabelText('翻译选项'));
+    // The menu is now anchored to translateBtnRef instead of the screen corner.
+    const menu=await waitFor(()=>{
+      const element=document.querySelector('.translate-floating');
+      expect(element).not.toBeNull();
+      return element as HTMLElement;
+    });
+    expect(parseFloat(menu.style.left)).toBeLessThan(1024);
+    expect(parseFloat(menu.style.top)).toBeGreaterThanOrEqual(56);
+    const thinking=within(menu).getByLabelText('深度思考模式（更准但较慢）') as HTMLInputElement;
+    expect(thinking.checked).toBe(false);
+    fireEvent.click(thinking);
+    expect(thinking.checked).toBe(true);
+    fireEvent.click(within(menu).getByText('翻译全文'));
+    await waitFor(()=>expect(mocks.startTranslate).toHaveBeenCalledWith('paper',undefined,'src',true));
+  });
+  it('offers translated-PDF export and reveal once a translation exists',async()=>{
+    mount();await screen.findByText('select translated');
+    fireEvent.click(screen.getByLabelText('翻译选项'));
+    const menu=await waitFor(()=>{
+      const element=document.querySelector('.translate-floating');
+      expect(element).not.toBeNull();
+      return element as HTMLElement;
+    });
+    fireEvent.click(within(menu).getByText('导出译文 PDF'));
+    await waitFor(()=>expect(mocks.exportPdf).toHaveBeenCalledWith(expect.objectContaining({paperId:'paper',kind:'translated',versionId:'trans'})));
+    fireEvent.click(screen.getByLabelText('翻译选项'));
+    const reopened=await waitFor(()=>{
+      const element=document.querySelector('.translate-floating');
+      expect(element).not.toBeNull();
+      return element as HTMLElement;
+    });
+    fireEvent.click(within(reopened).getByText('在文件夹中显示译文'));
+    await waitFor(()=>expect(mocks.revealVersion).toHaveBeenCalledWith(expect.objectContaining({paperId:'paper',kind:'translated'})));
+  });
+  it('labels every selection-toolbar action with an icon plus short Chinese text',async()=>{
+    mount();await screen.findByText('select source');
+    fireEvent.click(screen.getByText('select source'));
+    const bar=await waitFor(()=>{
+      const element=document.querySelector('.selection-toolbar');
+      expect(element).not.toBeNull();
+      return element as HTMLElement;
+    });
+    for(const label of ['批注','翻译','解释','核查','引用','复制']) expect(within(bar).getByText(label)).toBeTruthy();
+    // Titles/aria-labels the existing contract tests rely on are preserved.
+    expect(within(bar).getByTitle(/就地翻译选段/)).toBeTruthy();
+    expect(within(bar).getByTitle('AI 就地解释选段')).toBeTruthy();
+  });
+  it('auto-translates a selection once when 划词即译 is on and remembers the switch',async()=>{
+    mount();await screen.findByText('select source');
+    fireEvent.click(screen.getByRole('button',{name:'划词即译'}));
+    expect(localStorage.getItem('moonlight-auto-translate-selection')).toBe('1');
+    fireEvent.click(screen.getByText('select source'));
+    await waitFor(()=>expect(mocks.translateText).toHaveBeenCalledWith('selected words'));
+    expect(await screen.findByText('就地译文')).toBeTruthy();
+    // The same selection must never re-fire (autoTranslatedSelectionKeyRef dedupe).
+    fireEvent.click(screen.getByText('select source'));
+    await new Promise((resolve)=>setTimeout(resolve,30));
+    expect(mocks.translateText).toHaveBeenCalledTimes(1);
+  });
+  it('places the quick bubble clear of the selection and renders answers as Markdown',async()=>{
+    mount();await screen.findByText('select source');
+    const anchorRect={left:100,top:60,width:800,height:20};
+    act(()=>{panes.current.source.onSelect({page:3,rects:[{x:.1,y:.1,w:.1,h:.1}],quote:'selected words',side:'source',anchor:{x:500,y:70},anchorRect});});
+    fireEvent.click(screen.getByTitle('AI 就地解释选段'));
+    const bubble=await waitFor(()=>{
+      const element=document.querySelector('.quick-answer');
+      expect(element).not.toBeNull();
+      return element as HTMLElement;
+    });
+    await waitFor(()=>expect(within(bubble).getByText('释义内容')).toBeTruthy());
+    expect(bubble.querySelector('.markdown-answer')).not.toBeNull();
+    // Zero overlap with the selected line: the bubble starts below the rect.
+    const left=parseFloat(bubble.style.left);
+    const top=parseFloat(bubble.style.top);
+    expect(top).toBeGreaterThanOrEqual(anchorRect.top+anchorRect.height);
+    expect(getRectOverlapArea(left,top,420,120,anchorRect)).toBe(0);
+    expect(left).toBeGreaterThanOrEqual(16);
+    expect(left+420).toBeLessThanOrEqual(1024-16);
+    // The selection toolbar flips below a top-edge selection instead of covering it.
+    const toolbar=document.querySelector('.selection-toolbar') as HTMLElement;
+    expect(parseFloat(toolbar.style.top)).toBeGreaterThanOrEqual(anchorRect.top+anchorRect.height);
   });
 });

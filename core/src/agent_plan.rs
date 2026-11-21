@@ -12,7 +12,7 @@
 //! 这样“AI 静默改乱标题和分类”在结构上就不可能发生。
 
 use crate::ai;
-use crate::engine::chat;
+use crate::engine::{chat, ThinkingMode};
 use crate::library::Library;
 use anyhow::{anyhow, ensure, Result};
 use serde_json::{json, Value};
@@ -303,7 +303,8 @@ pub fn organize_plan(lib: &Library, params: &Value) -> Result<Value> {
         json!({"role": "system", "content": ORGANIZE_PLAN_SYSTEM}),
         json!({"role": "user", "content": prompt}),
     ];
-    let answer = chat(&gateway, messages, 0.1)?;
+    // § C02: plan synthesis follows the saved Q&A thinking policy.
+    let answer = chat(&gateway, messages, 0.1, ThinkingMode::from_bool(lib.chat_thinking()))?;
     let parsed = ai::extract_json_object(&answer).ok_or_else(|| anyhow!("模型没有返回可解析的 JSON 整理计划，请重试"))?;
     let plan = validate_plan(&parsed, goal, &papers, &taxonomy)?;
     Ok(json!({"plan": plan}))

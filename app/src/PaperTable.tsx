@@ -3,6 +3,7 @@ import { flexRender, getCoreRowModel, useReactTable, type ColumnDef, type Visibi
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { BookOpen, MoreHorizontal, Star } from "lucide-react";
 import FloatingLayer from "./FloatingLayer";
+import { useConfirm } from "./ConfirmDialog";
 import { PaperMenuItems, type CitationFormat, type PaperMenuActions } from "./PaperMenu";
 import { matchVenueTier } from "./venueTier";
 import { setPaperDragData } from "./drag";
@@ -54,6 +55,7 @@ export function tagColor(tag: Tag) {
 }
 
 export default function PaperTable(props: Props) {
+  const askConfirm = useConfirm();
   const [menu, setMenu] = useState<{ paper: PaperSummary; x: number; y: number } | null>(null);
   const menuTrigger = useRef<HTMLElement | null>(null);
   const scroll = useRef<HTMLDivElement>(null);
@@ -180,9 +182,12 @@ export default function PaperTable(props: Props) {
       const question = ids.length > 1
         ? `将所选的 ${ids.length} 篇论文移入回收站？`
         : `将《${target?.title || ids[0]}》移入回收站？`;
-      if (typeof confirm === "function" && !confirm(question)) return;
-      if (ids.length > 1) latest.current.onTrashMany?.(ids);
-      else if (target) latest.current.onTrash(target);
+      // Batch G4: in-app confirmation instead of a blocking native `confirm`.
+      void askConfirm({ title: question, description: "可以在回收站中恢复。", confirmLabel: "移到回收站" }).then((ok) => {
+        if (!ok) return;
+        if (ids.length > 1) latest.current.onTrashMany?.(ids);
+        else if (target) latest.current.onTrash(target);
+      });
       return;
     }
     // FEAT-UX-05: Escape clears the multi-selection first, then the Inspector.
