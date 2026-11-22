@@ -251,22 +251,32 @@ impl ContextData<'_> {
                 let sha=sha256_file(path)?;
                 let is_pdf=a.mime.contains("pdf") || path.extension().is_some_and(|s|s.eq_ignore_ascii_case("pdf"));
                 file.sha=Some(sha.clone());file.is_pdf=is_pdf;
-                if is_pdf {pdf_count+=1;if first_pdf {first_pdf_sha=Some(sha.clone());first_pdf=false;}}
                 // ZOT-02: validate/decode the PDF BEFORE copying it into the
                 // managed directory, otherwise a corrupt file leaves an orphan.
-                // WIDE-07: use the same import gate as the local importer, so an
-                // encrypted/password-protected or zero-page attachment fails this
-                // item with a readable error instead of becoming a version.
+                // WIDE-07: a single bad attachment is skipped with a warning;
+                // the item and its other valid attachments still migrate.
                 if is_pdf {
-                    file.pages=Some(crate::pdfmeta::validate_for_import(path).with_context(||format!("无法导入 Zotero 附件 {}",path.display()))?);
-                    file.bytes=Some(fs::metadata(path)?.len() as i64);
-                    if self.annotations {file.annotations=self.prepare_annotations(a,path,&mut warnings)?;}
+                    match crate::pdfmeta::validate_for_import(path) {
+                        Ok(pages) => {
+                            pdf_count+=1;
+                            if first_pdf {first_pdf_sha=Some(sha.clone());first_pdf=false;}
+                            file.pages=Some(pages);
+                            file.bytes=Some(fs::metadata(path)?.len() as i64);
+                            if self.annotations {file.annotations=self.prepare_annotations(a,path,&mut warnings)?;}
+                            let stored=if self.copy {self.store_pdf(path,&sha,&mut file.created)?}
+                                else {path.canonicalize()?.to_string_lossy().to_string()};
+                            file.status=if self.copy {"copied"} else {"linked"};file.stored=Some(stored);
+                        }
+                        Err(error) => {
+                            file.status="failed";
+                            warnings.push(json!({"item":key,"attachment":a.key,"reason":error.to_string()}));
+                        }
+                    }
+                } else {
+                    let stored=if self.copy {self.store_attachment(library,a,path,&sha,&mut file.created)?}
+                        else {path.canonicalize()?.to_string_lossy().to_string()};
+                    file.status=if self.copy {"copied"} else {"linked"};file.stored=Some(stored);
                 }
-                let stored=if self.copy {
-                    if is_pdf {self.store_pdf(path,&sha,&mut file.created)?}
-                    else {self.store_attachment(library,a,path,&sha,&mut file.created)?}
-                } else {path.canonicalize()?.to_string_lossy().to_string()};
-                file.status=if self.copy {"copied"} else {"linked"};file.stored=Some(stored);
             } else {
                 missing.push(json!({"item":key,"attachment":a.key,"path":a.raw,"reason":if a.raw.as_deref().is_some_and(|s|s.starts_with("attachments:")) && self.base.is_none(){"linked_base_directory_required"}else{"not_available_locally"}}));
             }
@@ -392,6 +402,12 @@ impl ContextData<'_> {
         let mut missing=item.missing.clone();
         for f in &item.files {
             let file_id=self.file_id(item.library,&f.key);
+            if f.status == "failed" {
+                // WIDE-07: encrypted/empty attachment — record the rejection but
+                // never create a version or block the rest of the item.
+                tx.execute("INSERT INTO zotero_files(id,paper_id,attachment_key,title,content_type,original_path,rel_path,version_id,status) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status='failed',version_id=NULL,rel_path=NULL",params![file_id,paper,f.key,f.title,f.mime,f.raw,Option::<String>::None,Option::<String>::None,"failed"])?;
+                continue;
+            }
             if f.sha.is_none() {
                 // The prepare phase must stay lock-free, so the decision is made
                 // here, inside the write transaction: an earlier migration may
@@ -435,7 +451,7 @@ impl ContextData<'_> {
         // PDF paper, even when this run could not see the original attachment.
         let source_versions:i64=tx.query_row("SELECT COUNT(*) FROM versions WHERE paper_id=? AND kind='source'",[&paper],|r|r.get(0))?;
         tx.commit()?;
-        Ok(json!({"paper_id":paper,"status":if is_new {"imported"} else if mapped.is_some(){"updated"}else{"duplicate"},"without_pdf":item.without_pdf && source_versions==0,"attachments":item.files.iter().filter(|f|f.sha.is_some()).count(),"annotations":ann_count,"missing_attachments":missing,"warnings":&item.warnings}))
+        Ok(json!({"paper_id":paper,"status":if is_new {"imported"} else if mapped.is_some(){"updated"}else{"duplicate"},"without_pdf":item.without_pdf && source_versions==0,"attachments":item.files.iter().filter(|f|f.sha.is_some() && f.status != "failed").count(),"annotations":ann_count,"missing_attachments":missing,"warnings":&item.warnings}))
     }
 
     fn commit_annotations(&self,tx:&Connection,paper:&str,version:&str,annotations:&[PreparedAnnotation])->Result<usize> {
@@ -902,20 +918,26 @@ INSERT INTO itemAnnotations VALUES(3,2,1,'quoted text','a comment','#5fb236','{"
             if label=="encrypted" {fs::copy(&encrypted,&stored).unwrap();} else {write_empty_pdf(&stored);}
             let lib=Library::new(&root).unwrap();
             let report=import(&lib,&options(&dir)).unwrap();
-            assert_eq!(report["imported"],json!(0),"{label}: {report}");
-            assert_eq!(report["items"],json!(0),"a rejected attachment must fail its item: {label}: {report}");
-            let errors=report["errors"].as_array().unwrap();
-            assert_eq!(errors.len(),1,"{label}: {report}");
-            let message=errors[0]["error"].as_str().unwrap();
+            // WIDE-07: the item migrates as metadata-only; only the bad
+            // attachment is rejected (warning), never the whole record.
+            assert_eq!(report["imported"],json!(1),"{label}: {report}");
+            assert_eq!(report["items"],json!(1),"{label}: {report}");
+            assert_eq!(report["without_pdf"],json!(1),"{label}: {report}");
+            assert_eq!(report["errors"].as_array().unwrap().len(),0,"{label}: {report}");
+            let warnings=report["warnings"].as_array().unwrap();
+            assert_eq!(warnings.len(),1,"{label}: {report}");
+            let message=warnings[0]["reason"].as_str().unwrap();
             let expected=if label=="encrypted" {["加密","密码"]} else {["页面","Page"]};
             assert!(expected.iter().any(|needle|message.contains(needle)),"{label}: {message}");
             assert_eq!(report["attachments"],json!(0),"{label}: {report}");
             {
                 let conn=lib.conn();
-                for table in ["papers","versions","zotero_files"] {
-                    let count:i64=conn.query_row(&format!("SELECT COUNT(*) FROM {table}"),[],|r|r.get(0)).unwrap();
-                    assert_eq!(count,0,"{label}: rejected attachment must not create a {table} row");
-                }
+                let papers:i64=conn.query_row("SELECT COUNT(*) FROM papers",[],|r|r.get(0)).unwrap();
+                assert_eq!(papers,1,"{label}: the metadata record survives");
+                let versions:i64=conn.query_row("SELECT COUNT(*) FROM versions",[],|r|r.get(0)).unwrap();
+                assert_eq!(versions,0,"{label}: the bad PDF must not become a version");
+                let failed:i64=conn.query_row("SELECT COUNT(*) FROM zotero_files WHERE status='failed'",[],|r|r.get(0)).unwrap();
+                assert_eq!(failed,1,"{label}: the rejection is recorded on the attachment row");
             }
             let copied=fs::read_dir(root.join("files")).map(|entries|entries.flatten().count()).unwrap_or(0);
             assert_eq!(copied,0,"{label}: the bad PDF must never be copied into the library");

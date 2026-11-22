@@ -1,0 +1,738 @@
+{
+  "commit": "6d6b83e93216a2aca20d5139f5c8d61ca792231e",
+  "baseline": "2009565",
+  "totals": {
+    "WIDE": {
+      "通过": 11,
+      "部分": 6,
+      "平台待验": 1
+    },
+    "DS": {
+      "通过": 3,
+      "仍可复现": 14,
+      "部分": 1
+    }
+  },
+  "test_suites": {
+    "rust": {
+      "passed": 210,
+      "ignored": 4
+    },
+    "vitest": {
+      "passed": 323
+    },
+    "node": {
+      "passed": 113
+    },
+    "zotero_and_loopback_sync": {
+      "passed": 15
+    },
+    "release_reliability": {
+      "passed": 8
+    },
+    "python_cli": {
+      "passed": 6
+    }
+  },
+  "builds": [
+    "Rust release",
+    "TypeScript",
+    "Vite production"
+  ],
+  "scope": {
+    "desktop": "Linux Electron and local Chromium",
+    "sync": "Real rclone to loopback WebDAV with independent libraries. Existing integration suite also uses local object storage.",
+    "agent": "Controlled plan and sync-complete notification, real Electron and SQLite writes.",
+    "not_verified": [
+      "Android file persistence on device",
+      "Windows deploy and upgrade",
+      "external provider accounts"
+    ]
+  },
+  "checks": {
+    "WIDE-01": {
+      "status": "通过",
+      "observation": "永久删除后，曾下载 PDF 的 B 和从头同步的 C 均无论文或托管 PDF 残留。"
+    },
+    "WIDE-02": {
+      "status": "部分",
+      "observation": "单份快照的配图能同步。两份 HTML 字节相同的快照共用资源路径，会串图并带上传同目录无关文件。"
+    },
+    "WIDE-03": {
+      "status": "部分",
+      "observation": "接收库哈希、大小和页数匹配换版后的 PDF。旧批注仍指向新内容。"
+    },
+    "WIDE-04": {
+      "status": "通过",
+      "observation": "密钥链加密失败后，核心配置、设置摘要和磁盘配置均保留原端点。"
+    },
+    "WIDE-05": {
+      "status": "通过",
+      "observation": "A 修改 DOI 并得到引用量 123，B 接收新 DOI 和 123。再同步后 A 仍为 123。"
+    },
+    "WIDE-06": {
+      "status": "部分",
+      "observation": "带 Markdown 标题的两节保留了两处相同句子。去掉标题但保留段落边界，合并后第二处仍被删掉。"
+    },
+    "WIDE-07": {
+      "status": "部分",
+      "observation": "加密和零页 PDF 都被拒收。有其它正常附件的论文也整条迁移失败，两次实际导入均找不到该题录。"
+    },
+    "WIDE-08": {
+      "status": "通过",
+      "observation": "删除 Zotero 原件后重导，同一托管文件仍可打开，状态保留 `copied`，缺失列表也没有该附件。"
+    },
+    "WIDE-09": {
+      "status": "通过",
+      "observation": "含字面右花括号的题名经产品 BibTeX 导出后回导，题名完整。"
+    },
+    "WIDE-10": {
+      "status": "通过",
+      "observation": "RIS 导出带 `AB`，导入独立库后读回完整摘要。"
+    },
+    "WIDE-11": {
+      "status": "部分",
+      "observation": "无效编号 `[999]` 已移除，结构化判定降为 `conditional`。无可打开来源时，展示文本仍保留「原文明确支持」并在后面追加警告。"
+    },
+    "WIDE-12": {
+      "status": "通过",
+      "observation": "纯题录行返回缺少证据的占位，受控模型给的 97% 和页码 999 均未出现在结果行。"
+    },
+    "WIDE-13": {
+      "status": "部分",
+      "observation": "列表里能取得论文时可拦截外部修订。预览后刷新导致论文离开当前页，写入走无锁分支，覆盖未预览的速记。"
+    },
+    "WIDE-14": {
+      "status": "通过",
+      "observation": "组件测试确认重试遵循当前勾选，取消的失败条目没有再提交。"
+    },
+    "WIDE-15": {
+      "status": "通过",
+      "observation": "第一项翻译阻塞时，取消其余 32 项，立即可提交新的翻译。"
+    },
+    "WIDE-16": {
+      "status": "通过",
+      "observation": "先关闭第一段浮窗，再发第二段请求。第一段延迟失败后，第二段浮窗正常显示自己的成功结果。"
+    },
+    "WIDE-17": {
+      "status": "平台待验",
+      "observation": "WebView 用户代理下网页导出实测使用 `blob:`，原生代码也提供 `blob:` 和 `data:` 的接收分支。实际 Android 文件落盘待真机验证。"
+    },
+    "WIDE-18": {
+      "status": "通过",
+      "observation": "CLI 测试 6 项全过，包括 `--provider fake --port` 透传和两种帮助参数。"
+    },
+    "DS-01": {
+      "status": "通过",
+      "observation": "旧发行版核心产生的真实 v9 库升级到 v10，保留笔记和缓存导读，生成一份备份，新 v10 库可向升级库同步论文。新单测明确写入版本 9 标记。"
+    },
+    "DS-02": {
+      "status": "仍可复现",
+      "observation": "真实桌面中切换星标后，编辑框和数据库均保留旧稿，新草稿消失。"
+    },
+    "DS-03": {
+      "status": "仍可复现",
+      "observation": "双标签退出时，干净标签先确认，应用提前退出，活动标签的草稿未写入。"
+    },
+    "DS-04": {
+      "status": "仍可复现",
+      "observation": "DOI `10.1234/fixture` 绑定了正文 DOI `10.9876/wrong` 的 PDF，产品报告导入成功。"
+    },
+    "DS-05": {
+      "status": "通过",
+      "observation": "本地导入 `2501.12345` 与 `2501.1234`，得到两个独立条目。"
+    },
+    "DS-06": {
+      "status": "仍可复现",
+      "observation": "备份恢复后两个 HTML 快照都显示第二份同名资源。"
+    },
+    "DS-07": {
+      "status": "仍可复现",
+      "observation": "已有相同 PDF 的 DOI 导入返回了 DOI，真实题录字段仍为空。"
+    },
+    "DS-08": {
+      "status": "仍可复现",
+      "observation": "同一 DOI 的两份 PDF 成为两个条目。同一 arXiv 的不同版本也成为两个条目。"
+    },
+    "DS-09": {
+      "status": "通过",
+      "observation": "重导回收站中的 PDF 恢复原条目，原笔记保留。"
+    },
+    "DS-10": {
+      "status": "部分",
+      "observation": "原 `/EncryptExample` 用例已通过。结构可读、trailer 无 `Encrypt` 的 PDF，在字符串中含 `/Encrypt` 或页面字典含同名自定义键时仍被拒收。"
+    },
+    "DS-11": {
+      "status": "仍可复现",
+      "observation": "搜索命中补充附件，点「直达」打开主附件，文内查找显示无匹配。"
+    },
+    "DS-12": {
+      "status": "仍可复现",
+      "observation": "局部译文显示原文第 5 页，切回原文后落到第 4 页。"
+    },
+    "DS-13": {
+      "status": "仍可复现",
+      "observation": "干净库备份恢复后，首次 WebDAV 同步凭空产生冲突，可选云端内容是旧笔记。"
+    },
+    "DS-14": {
+      "status": "仍可复现",
+      "observation": "等模型响应头时点击取消，请求超过 1.2 秒仍在等待，放行响应头后才结束。历史未写入。"
+    },
+    "DS-15": {
+      "status": "仍可复现",
+      "observation": "手动移动拒绝大小写不同的同名目录，删除父目录仍会提升出两条同名目录。"
+    },
+    "DS-16": {
+      "status": "仍可复现",
+      "observation": "生成补充附件导读后，主附件的初始详情仍返回补充附件导读。显式生成主文档导读可获得正确版本。"
+    },
+    "DS-17": {
+      "status": "仍可复现",
+      "observation": "用另一份有效 PDF 替换托管文件，重导原件报告重复。备份恢复继续保留错误字节。"
+    },
+    "DS-18": {
+      "status": "仍可复现",
+      "observation": "局部译文导航仍出现未翻译页，实际有译文的原文第 4 页仍显示空缩略图。"
+    }
+  },
+  "observations": {
+    "old_v9_upgrade_and_arxiv": {
+      "actual_old_schema": 9,
+      "actual_upgraded_schema": 10,
+      "upgraded_notes": "Known prior notes",
+      "upgraded_cached_digest": "Cached v9 guide",
+      "migration_backup_count": 1,
+      "fresh_publish": "completed",
+      "upgraded_receive": "completed",
+      "fresh_paper_read_on_upgraded": "Fresh v10 paper",
+      "arxiv_prefix_distinct_papers": true,
+      "built_library_source_sha256": "18eee7dd54999696c15053cb43a37947e05d08895b0b9130ce536f46ec89f8fb"
+    },
+    "sync": {
+      "purge_remote_copies": {
+        "removed_on_sender": true,
+        "seen_peer_trashed_count": 0,
+        "seen_peer_active_count": 0,
+        "seen_peer_pdf_exists": false,
+        "new_peer_active_count": 0,
+        "new_peer_pdf_files": 0,
+        "receiver_sync_status": "completed",
+        "new_peer_sync_status": "completed",
+        "new_peer_commits_pulled": 3
+      },
+      "synced_linked_html": {
+        "source_resource_exists": true,
+        "local_after_normalization_exists": true,
+        "recipient_html_exists": true,
+        "recipient_resource_exists": true,
+        "sender_status": "completed",
+        "receiver_status": "completed"
+      },
+      "synced_updated_linked_pdf": {
+        "original_hash_recorded": "11f42b84aa2c83dc1d1f7e1936412f8149e35136c412a306e53a34ebdd5c9430",
+        "peer_hash_recorded": "baa4e2007df4d93976218f50fd6429cd73f95f52365165868f415d488342ef87",
+        "peer_pdf_hash": "baa4e2007df4d93976218f50fd6429cd73f95f52365165868f415d488342ef87",
+        "stored_pages": 2,
+        "actual_pages": 2,
+        "peer_version_bytes": 1238,
+        "actual_bytes": 1238
+      }
+    },
+    "sync_citation": {
+      "source_count_before": 123,
+      "receiver_doi": "10.1234/after",
+      "receiver_count": 123,
+      "receiver_pushed": 0,
+      "source_count_after_round_trip": 123,
+      "source_conflicts": 0,
+      "source_sync_status": "completed"
+    },
+    "sync_settings_keychain_failure": {
+      "loaded": "https://old.invalid",
+      "save": {
+        "resolved": false,
+        "error": "fixture keychain write failure"
+      },
+      "active": "https://old.invalid",
+      "displayed": "https://old.invalid",
+      "persisted": "https://old.invalid",
+      "autoMinutes": 0
+    },
+    "wide_core": {
+      "merge_repeated_paragraphs": {
+        "input": "# Cohort A\n\nNo complications.\n\n# Cohort B\n\nNo complications.",
+        "after": "# Literature notes\n\nDetailed independent note.\n\n# Cohort A\n\nNo complications.\n\n# Cohort B\n\nNo complications.",
+        "expected_occurrences": 2,
+        "actual_occurrences": 2
+      },
+      "matrix_row_without_evidence": {
+        "number_of_versions": 0,
+        "evidence_absent_in_prompt": true,
+        "returned_cell": {
+          "missing_evidence": true,
+          "text": "原文未提供可核对证据（无可用附件/正文索引/导读），不采信模型生成的结论"
+        }
+      },
+      "validated_claim_fake_cite": {
+        "reply": {
+          "answer": "原文明确支持\n\n（模型引用了原文中不存在的编号 999，已移除；没有任何可打开的原文依据，判定已下调，请人工核对）",
+          "sources": [],
+          "verdict": "conditional",
+          "warnings": [
+            "模型引用了原文中不存在的编号 999，已移除",
+            "没有任何可打开的原文依据，判定已下调，请人工核对"
+          ]
+        },
+        "fake_citation": 999,
+        "real_sources": 1
+      },
+      "bibliography_ascii_literal_brace": {
+        "export": "@article{doe2024,\n  title = {A Study of Curly \\} Braces},\n  author = {Jane Doe},\n  year = {2024}\n}",
+        "expected_title": "A Study of Curly } Braces",
+        "roundtrip": {
+          "duplicates": 0,
+          "errors": [],
+          "failed": 0,
+          "imported": 1
+        },
+        "roundtrip_titles": [
+          "A Study of Curly } Braces"
+        ]
+      },
+      "ris_export_abstract": {
+        "saved_abstract": "Full published abstract.",
+        "export": "TY  - JOUR\nTI  - A Study of Curly } Braces\nAU  - Jane Doe\nPY  - 2024\nAB  - Full published abstract.\nER  - "
+      }
+    },
+    "ris_roundtrip": {
+      "imported": {
+        "duplicates": 0,
+        "errors": [],
+        "failed": 0,
+        "imported": 1
+      },
+      "abstract": "This abstract survives the RIS round trip.",
+      "matches": true
+    },
+    "zotero": {
+      "reimport_copy_missing_in_zotero": {
+        "before_status": "copied",
+        "after_status": "copied",
+        "version_still_openable": true,
+        "attachment_error_listed": false
+      },
+      "encrypted": {
+        "paper_migrated": false,
+        "errors": [
+          {
+            "error": "无法导入 Zotero 附件 /tmp/moonlight-zotero-test-noygkjtv/Zotero/storage/ATTACH01/primary.pdf: PDF 已加密或需要密码，请先解密并另存为普通 PDF 再导入",
+            "item": "PAPER001",
+            "library": 1
+          }
+        ]
+      },
+      "zero_page": {
+        "paper_migrated": false,
+        "errors": [
+          {
+            "error": "无法导入 Zotero 附件 /tmp/moonlight-zotero-test-f8qw3w4x/Zotero/storage/ATTACH01/primary.pdf: PDF 没有任何可读取的页面",
+            "item": "PAPER001",
+            "library": 1
+          }
+        ]
+      }
+    },
+    "agent_electron": {
+      "selected_on_first_page": true,
+      "off_page_when_applying": true,
+      "preview": "Visible original fixture\n当前：Reviewed earlier note\n→\n计划：AI replacement\n理由：Controlled plan",
+      "before_apply": "Unseen independently saved note",
+      "after_apply": "AI replacement",
+      "writes": [
+        {
+          "method": "set_short_note",
+          "params": {
+            "paper_id": "fixture-paper",
+            "text": "Unseen independently saved note"
+          }
+        },
+        {
+          "method": "update_paper",
+          "params": {
+            "paper_id": "fixture-paper",
+            "fields": {
+              "short_note": "AI replacement"
+            }
+          }
+        }
+      ]
+    },
+    "queue": {
+      "cancelled_in_ui": 32,
+      "queued_in_ui": 0,
+      "active_in_ui": 1,
+      "new_job_error": null,
+      "new_job_status_while_previous_running": "queued",
+      "new_job_status_after_previous_cancelled": "parsing"
+    },
+    "quick_answer_out_of_order": {
+      "old_error_rendered": false,
+      "new_result_rendered": true
+    },
+    "android_export": {
+      "webview_user_agent_scheme": "blob:",
+      "android_device_persistence_verified": false
+    },
+    "identifier_import": {
+      "same_doi_distinct_pdfs": {
+        "first": "imported",
+        "second": "imported",
+        "distinct": true,
+        "count": 2,
+        "stored_dois": [
+          "10.1234/fixture",
+          "10.1234/fixture"
+        ]
+      },
+      "duplicate_metadata": {
+        "status": "duplicate",
+        "doiAfter": null,
+        "responseDoi": "10.1234/fixture",
+        "fieldsFilled": false
+      },
+      "link_fallback": {
+        "success": true,
+        "urls": [
+          "https://api.crossref.org/works/10.1234%2Ffixture",
+          "https://publisher.invalid/first.pdf",
+          "https://publisher.invalid/second.pdf"
+        ]
+      },
+      "pdf_doi_wrong": {
+        "embedded_doi": "10.9876/wrong",
+        "saved_doi": "10.1234/fixture",
+        "bound_wrong_bytes": true,
+        "reported_status": "imported"
+      },
+      "same_arxiv_two_versions": {
+        "distinct": true,
+        "stored": [
+          "2501.12345",
+          "2501.12345"
+        ]
+      },
+      "different_title": {
+        "result": {
+          "status": "imported",
+          "paper_id": "88fa3e52-d878-4a8c-96e9-51ba7ccde7f4",
+          "title": "Identical Article Title",
+          "source": "doi",
+          "metadata_filled": true,
+          "metadata_only": true,
+          "warning": "没有可安全绑定的开放 PDF（下载到的文件与题录不一致），仅导入了题录；可在浏览器下载 PDF 后拖入导入"
+        },
+        "active": 1,
+        "trash": 1
+      }
+    },
+    "prior_core": {
+      "upgrade": {
+        "paper_still_opens": "Different Snapshot A",
+        "schema": 10,
+        "has_digest_column": true,
+        "digest": {
+          "ok": false,
+          "error": "生成结构化导读需要模型凭据（model credential is not configured）。请在「设置 → AI 阅读助手」配置 API 服务后重试；已缓存的导读无需模型即可查看。"
+        }
+      },
+      "reimport_trash": {
+        "status": "imported",
+        "still_deleted": false,
+        "notes": "Note survives reimport",
+        "active": 1
+      },
+      "arxiv_prefix": {
+        "long": {
+          "pages": 1,
+          "paper_id": "21e49fc4-89b4-478d-9d1d-516c37af8530",
+          "sha256": "6bdc7b56d3e797f05c0d8263088e968c12089677d1c14d5ec13467123c92e7d9",
+          "status": "imported",
+          "title": "Long arXiv Fixture",
+          "version_id": "80a92da7-fd2e-486e-94b1-2c985a530b58"
+        },
+        "short": {
+          "pages": 1,
+          "paper_id": "1628fb68-04ab-4abf-b6e5-de9a8ea9a66e",
+          "sha256": "752ef64cba94440d82499b048bcd20cab793d74ba30bbca69a386dcb9d334252",
+          "status": "imported",
+          "title": "Short arXiv Fixture",
+          "version_id": "bdd1495f-548c-4a96-88ce-f85ecaeeabb9"
+        },
+        "row_arxiv": "2501.12345",
+        "versions": 1
+      },
+      "unprotected_encrypt_text": {
+        "file": {
+          "pages": 1,
+          "requires_password": false,
+          "text": "This is an unprotected PDF with a benign custom key."
+        },
+        "import": {
+          "pages": 1,
+          "paper_id": "2fe2aa27-fc2f-40f7-9e5d-3f410cfa1891",
+          "sha256": "33532ceef79719570947de045314fec375258719898c6657511b7d6df2714500",
+          "status": "imported",
+          "title": "PDF Encryption Documentation",
+          "version_id": "ca9a2137-812c-4899-9976-668923c02e95"
+        }
+      },
+      "bib_same_title_different_doi": {
+        "duplicates": 0,
+        "errors": [],
+        "failed": 0,
+        "imported": 2
+      },
+      "prior_pdf_cases": {
+        "ValidUpper.PDF": "imported",
+        "encrypted.pdf": "failed",
+        "no-pages.pdf": "failed",
+        "reference-doi.pdf": "imported"
+      },
+      "folder_case_collision": {
+        "move": {
+          "ok": false,
+          "error": "同一目录下已有这个名称"
+        },
+        "delete": {
+          "ok": true,
+          "result": {
+            "deleted": "b756fe51-9225-40a9-80f9-0617c2742828",
+            "ok": true,
+            "papers_unassigned": 0,
+            "parent_id": null,
+            "reparented": 1
+          }
+        },
+        "root_names": [
+          "Case Collision",
+          "case collision"
+        ]
+      },
+      "backup_snapshots": {
+        "expected": [
+          {
+            "key": "SNAP0001",
+            "resource": "resource"
+          },
+          {
+            "key": "SNAP0002",
+            "resource": "second-resource"
+          }
+        ],
+        "restored": [
+          {
+            "key": "SNAP0001",
+            "resource": "second-resource"
+          },
+          {
+            "key": "SNAP0002",
+            "resource": "second-resource"
+          }
+        ],
+        "restore_succeeded": true
+      }
+    },
+    "desktop_notes": {
+      "unrelated favorite update during a pending note draft": {
+        "favorite": true,
+        "noteFieldAfter": "Previously saved draft",
+        "notesDatabase": "Previously saved draft",
+        "warning": "笔记已在其他窗口更新，已重新载入最新版本"
+      },
+      "dirty note when quitting the whole app": {
+        "attempted": "New paragraph before immediate app close",
+        "persisted": "New paragraph before immediate app close"
+      }
+    },
+    "desktop_multitab_exit": {
+      "open_reader_tabs": 2,
+      "artificial_save_delay_ms": 950,
+      "status_before": "保存中…",
+      "shutdown_ms": 97,
+      "persisted_note": "previously stored"
+    },
+    "browser_supplement_and_page": [
+      {
+        "name": "library full-text hit in supplementary attachment",
+        "backendHitIsSupplement": true,
+        "readerDisplaysPrimary": true,
+        "findStatus": "无匹配"
+      },
+      {
+        "name": "partial translation changes source page on mode switch",
+        "before": "5",
+        "after": "4",
+        "persisted": 4
+      }
+    ],
+    "browser_partial_translation_navigation": [
+      {
+        "name": "translated page strips cross physical page count and source page labels",
+        "activeMode": "translated",
+        "physical_pages": 3,
+        "navLabels": [
+          "跳转到第 3 页",
+          "跳转到第 4 页",
+          "跳转到第 5 页",
+          "跳转到第 6 页",
+          "跳转到第 7 页",
+          "跳转到第 8 页"
+        ],
+        "thumbnailExistsForSource4": false,
+        "loadedPlaceholder": true,
+        "clicked_source_page": 4,
+        "displayed_source_page_after_click": "4"
+      }
+    ],
+    "restore_replay": {
+      "notes_after": "Latest published note",
+      "conflicts_before": 0,
+      "new_conflicts": [
+        {
+          "paths": [
+            "/paper"
+          ],
+          "remote_notes": "Previously published note"
+        }
+      ],
+      "sync": "completed",
+      "pulled": 2
+    },
+    "streaming_cancel": {
+      "headers": {
+        "cancelled": {
+          "cancelled": true,
+          "ok": true
+        },
+        "settled_within_1200ms": false,
+        "reply_ok": false,
+        "error": "已停止生成",
+        "stored_messages": 0
+      },
+      "silent": {
+        "cancelled": {
+          "cancelled": true,
+          "ok": true
+        },
+        "settled_within_1200ms": true,
+        "reply_ok": false,
+        "error": "已停止生成",
+        "stored_messages": 0
+      },
+      "partial": {
+        "cancelled": null,
+        "settled_within_1200ms": true,
+        "reply_ok": false,
+        "error": "模型流式响应未正常结束（缺少结束标记），本轮回答未保存，请重试",
+        "stored_messages": 0
+      }
+    },
+    "cached_attachment_digest": {
+      "first_generated_from": "supplement",
+      "second_requested": "main document",
+      "second_returns_main": true,
+      "reader_before_new_request_gets_supplement": true,
+      "same_exact_response": false,
+      "model_calls_total": 2
+    },
+    "managed_pdf_integrity": {
+      "reimport_status": "duplicate",
+      "original_sha": "7c5ad8c0af93ef5e7c1cee6311c4d9605f8040389c54d4c8b064f388daa5f068",
+      "managed_sha_after_reimport": "dcb69733b5bb9859d66117acca06409763c83c08053b6b2c72c503f1a8e02f9c",
+      "backup_restore_completed": true,
+      "restored_bytes_match_original": false,
+      "restored_bytes_match_replacement": true
+    },
+    "edge_samples": {
+      "pdf_encrypt_false_positive": {
+        "control": {
+          "oracle": {
+            "needs_password": false,
+            "pages": 1,
+            "trailer_has_encrypt": false,
+            "has_text": true
+          },
+          "import": {
+            "pages": 1,
+            "paper_id": "81978011-500b-4cc9-b8f2-027205d8d5be",
+            "sha256": "258bd495472e403d4e91ff660ecffb18a52060e3b97f996964f3a4524853544a",
+            "status": "imported",
+            "title": "PDF docs sample control",
+            "version_id": "62008a6c-aa90-44f8-a473-c45b5903b388"
+          }
+        },
+        "string": {
+          "oracle": {
+            "needs_password": false,
+            "pages": 1,
+            "trailer_has_encrypt": false,
+            "has_text": true
+          },
+          "import": {
+            "error": "PDF 已加密或需要密码，请先解密并另存为普通 PDF 再导入",
+            "path": "/tmp/moonlight-fix-edge-cy7afty9/string.pdf",
+            "status": "failed"
+          }
+        },
+        "page_key": {
+          "oracle": {
+            "needs_password": false,
+            "pages": 1,
+            "trailer_has_encrypt": false,
+            "has_text": true
+          },
+          "import": {
+            "error": "PDF 已加密或需要密码，请先解密并另存为普通 PDF 再导入",
+            "path": "/tmp/moonlight-fix-edge-cy7afty9/page_key.pdf",
+            "status": "failed"
+          }
+        }
+      },
+      "merge_plain_notes": {
+        "incoming": "First group.\n\nNo complications.\n\nSecond group.\n\nNo complications.",
+        "merged": "Separate prior note.\n\nFirst group.\n\nNo complications.\n\nSecond group.",
+        "occurrences": 1
+      },
+      "source_attachment_rebind_old_annotation": {
+        "before_page_text": "primary.pdf",
+        "after_page_text": "Unrelated text on the replacement first page",
+        "same_annotation": true,
+        "same_version_id": true,
+        "annotation_page": 0,
+        "annotation_quote": "quoted text",
+        "sender_sync": "completed",
+        "peer_sync": "completed"
+      },
+      "identical_html_different_assets": {
+        "expected": {
+          "SNAP0001": "resource",
+          "SNAP0002": "fixture-second-figure"
+        },
+        "peer_files": [
+          {
+            "key": "SNAP0001",
+            "rel": "files/c6ef872e10e7316cfb5433896199496df4366731ecb082442c58df05ea8e43eb/index.html",
+            "figure": "fixture-second-figure",
+            "unrelated_sidecar_synced": true
+          },
+          {
+            "key": "SNAP0002",
+            "rel": "files/c6ef872e10e7316cfb5433896199496df4366731ecb082442c58df05ea8e43eb/index.html",
+            "figure": "fixture-second-figure",
+            "unrelated_sidecar_synced": true
+          }
+        ]
+      }
+    }
+  }
+}

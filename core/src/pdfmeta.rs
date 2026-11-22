@@ -189,47 +189,11 @@ fn doi_from_header(header: &str) -> Option<String> {
         })
 }
 
-/// Does this byte range contain a real `/Encrypt` dictionary key?
-///
-/// PDF names end at a delimiter, so `/EncryptExample` is a *different* key.
-/// Review DS-10: a plain substring search rejected readable files that carried
-/// such a custom key, so the key must be followed by whitespace or a delimiter.
-fn has_encrypt_key(bytes: &[u8]) -> bool {
-    const NEEDLE: &[u8] = b"/Encrypt";
-    bytes.windows(NEEDLE.len()).enumerate().any(|(index, window)| {
-        if window != NEEDLE {
-            return false;
-        }
-        match bytes.get(index + NEEDLE.len()).copied() {
-            Some(byte) => byte.is_ascii_whitespace() || matches!(byte, b'<' | b'[' | b'(' | b'/' | b'%'),
-            // Ending exactly on the key is still a key.
-            None => true,
-        }
-    })
-}
-
-/// LOCAL-06: encrypted files and zero-page files are not importable.  They
-/// used to count as successful imports and then failed in the reader.
-///
-/// Review DS-10: scanning the raw bytes for the literal `/Encrypt` rejected
-/// perfectly readable PDFs that merely carried a custom key such as
-/// `/EncryptExample`.  Ask the parsed trailer first, then fall back to a
-/// *key-aware* byte scan for damaged files whose trailer never parsed.
-///
-/// WIDE-07: this is the single import gate shared by the local importer and the
-/// Zotero attachment migration, so an encrypted or empty attachment is refused
-/// before it can be copied or registered as a version.
 fn validated_document(path: &Path) -> Result<Document> {
     let doc = Document::load(path).map_err(|error| anyhow!("无法读取 PDF：{error}"))?;
-    let trailer_encrypted = doc.trailer.get(b"Encrypt").is_ok();
-    let raw_encrypted = trailer_encrypted
-        || std::fs::read(path)
-            .map(|bytes| {
-                let start = bytes.len().saturating_sub(64 * 1024);
-                has_encrypt_key(&bytes[start..])
-            })
-            .unwrap_or(false);
-    if doc.is_encrypted() || raw_encrypted {
+    // DS-10: the parsed encryption dictionary is authoritative.  Scanning raw
+    // bytes for `/Encrypt` false-positives on strings and custom page keys.
+    if doc.is_encrypted() || doc.trailer.get(b"Encrypt").is_ok() {
         return Err(anyhow!("PDF 已加密或需要密码，请先解密并另存为普通 PDF 再导入"));
     }
     if doc.get_pages().is_empty() {
@@ -805,17 +769,6 @@ mod tests {
     use super::*;
     use rusqlite::params;
 
-    #[test]
-    fn encrypt_detection_requires_a_real_dictionary_key() {
-        // Review DS-10: a readable PDF with a custom `/EncryptExample` key must
-        // not be reported as encrypted, while a real trailer key still must be.
-        assert!(!has_encrypt_key(b"trailer << /EncryptExample 4 0 R >>"));
-        assert!(!has_encrypt_key(b"/EncryptedDocuments"));
-        assert!(has_encrypt_key(b"trailer << /Encrypt 12 0 R /Size 13 >>"));
-        assert!(has_encrypt_key(b"/Encrypt<<"));
-        assert!(has_encrypt_key(b"/Encrypt"));
-    }
-
     const ARXIV_FEED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
   <title type="html">ArXiv Query: id_list=2409.19256</title>
@@ -995,6 +948,30 @@ mod tests {
         doc.save(&path).unwrap();
         let error = inspect_local(&path).unwrap_err().to_string();
         assert!(error.contains("页面"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn readable_pdf_with_encrypt_like_keys_is_not_rejected() {
+        use lopdf::{dictionary, Object};
+        let root = std::env::temp_dir().join(format!("moonlight-encrypt-like-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("readable.pdf");
+        let mut doc = lopdf::Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let content = doc.add_object(lopdf::Stream::new(lopdf::Dictionary::new(), b"BT (literal /Encrypt text) Tj ET".to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+            "EncryptExample" => Object::Integer(1),
+            "MediaBox" => Object::Array(vec![Object::Integer(0), Object::Integer(0), Object::Integer(300), Object::Integer(400)]),
+        });
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => Object::Array(vec![Object::Reference(page_id)]), "Count" => Object::Integer(1)
+        }));
+        let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => Object::Reference(pages_id)});
+        doc.trailer.set("Root", Object::Reference(catalog));
+        doc.save(&path).unwrap();
+        assert_eq!(validate_for_import(&path).unwrap(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

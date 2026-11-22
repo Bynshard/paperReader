@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const mocks = vi.hoisted(() => ({ organizePlan: vi.fn(), bulkAssign: vi.fn(), setShortNote: vi.fn(), updatePaper: vi.fn() }));
+const mocks = vi.hoisted(() => ({ organizePlan: vi.fn(), bulkAssign: vi.fn(), setShortNote: vi.fn(), updatePaper: vi.fn(), getPaper: vi.fn() }));
 vi.mock('../src/api', () => ({ api: mocks }));
 
 import LibraryAgentModal, { applyBatches, type PlanRow } from '../src/LibraryAgentModal';
@@ -20,6 +20,7 @@ beforeEach(() => {
   mocks.bulkAssign.mockResolvedValue({ updated: 1 });
   mocks.setShortNote.mockResolvedValue({});
   mocks.updatePaper.mockResolvedValue({});
+  mocks.getPaper.mockImplementation(async (id: string) => ({ id, title: `Paper ${id}`, updated_at: 7, notes: '' }));
 });
 
 describe('LibraryAgentModal plan/apply (FEAT-AI-04)', () => {
@@ -191,5 +192,20 @@ describe('LibraryAgentModal plan/apply (FEAT-AI-04)', () => {
     expect(mocks.bulkAssign).toHaveBeenCalledWith({ paper_ids: ['p2'], category_id: 'c1', tags: [] });
     await waitFor(() => expect(onApplied).toHaveBeenCalledTimes(2));
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('WIDE-13: captures the revision of a paper that is not on the current page', async () => {
+    mocks.organizePlan.mockResolvedValueOnce({
+      plan: [{ paper_id: 'p2', title: 'Paper 2', before: { short_note: '' }, after: { short_note: '页外论文的新速记' }, reason: '概括' }],
+    });
+    const { onApplied } = mount();
+    fireEvent.click(screen.getByRole('button', { name: '一句话速记' }));
+    fireEvent.click(screen.getByRole('button', { name: '生成整理计划' }));
+    await screen.findByRole('list', { name: '整理变更预览' });
+    // p2 is off-page: the component had to fetch its preview revision (7).
+    expect(mocks.getPaper).toHaveBeenCalledWith('p2');
+    fireEvent.click(screen.getByRole('button', { name: '应用已选变更' }));
+    await waitFor(() => expect(mocks.setShortNote).toHaveBeenCalledWith('p2', '页外论文的新速记', 7));
+    expect(onApplied).toHaveBeenCalled();
   });
 });

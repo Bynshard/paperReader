@@ -9,9 +9,11 @@ test('NOTE-07: main flushes renderer drafts before closing the window or quittin
   const main=source('main.cjs');
   // Main -> renderer request and renderer -> main confirmation.
   assert.match(main,/contents\.send\('app:flush-drafts'\)/);
-  assert.match(main,/ipcMain\.once\('app:drafts-flushed'/);
-  // Hard 1500 ms cap: a hung renderer must never block quitting.
-  assert.match(main,/setTimeout\(\(\) => finish\(false\), 1500\)/);
+  // DS-03: every tab may confirm, and a clean tab's early ack must not
+  // short-circuit the grace window while the active tab is still saving.
+  assert.match(main,/ipcMain\.on\('app:drafts-flushed'/);
+  assert.match(main,/const onFlushed = \(\) => \{ acknowledged = true; \};/);
+  assert.match(main,/setTimeout\(\(\) => finish\(acknowledged\), 1500\)/);
   // Both the window close path and the quit path await the same flush.
   assert.match(main,/win\.on\("close", \(event\) => \{/);
   assert.match(main,/await flushRendererDrafts\(\);/);

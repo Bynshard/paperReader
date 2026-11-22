@@ -142,6 +142,58 @@ fn copy_tree(source:&Path,dest:&Path)->Result<()> {
         else if kind.is_file(){fs::copy(entry.path(),&target)?;}
     }Ok(())
 }
+
+/// Direct local resources referenced by an HTML snapshot (`src=` / `href=`).
+fn html_asset_paths(html: &std::path::Path) -> Result<Vec<std::path::PathBuf>> {
+    let source = fs::read_to_string(html).with_context(|| format!("无法读取网页快照：{}", html.display()))?;
+    let parent = html.parent().ok_or_else(|| anyhow!("网页快照缺少父目录"))?;
+    let re = regex::Regex::new(r#"(?i)(?:src|href)\s*=\s*["']([^"']+)["']"#)?;
+    let mut out = Vec::new();
+    for capture in re.captures_iter(&source) {
+        let raw = capture[1].trim();
+        if raw.is_empty() || raw.starts_with('#') || raw.starts_with("data:") || raw.starts_with("http:") || raw.starts_with("https:") || raw.starts_with("//") {
+            continue;
+        }
+        let relative = raw.split(['?', '#']).next().unwrap_or(raw).replace('\\', "/");
+        let candidate = parent.join(&relative);
+        let Ok(candidate) = candidate.canonicalize() else { continue };
+        let Ok(parent_canonical) = parent.canonicalize() else { continue };
+        if candidate.starts_with(&parent_canonical) && candidate.is_file() && !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    Ok(out)
+}
+
+/// Content-addressed resource root for one HTML snapshot: identical HTML with
+/// different pictures must not share a managed directory (WIDE-02 / DS-06).
+fn snapshot_resource_hash(html: &std::path::Path, assets: &[std::path::PathBuf]) -> Result<String> {
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let main_hash = sha256_file(html)?;
+    entries.push((html.file_name().unwrap_or_default().to_string_lossy().to_string(), main_hash));
+    let parent = html.parent().unwrap_or_else(|| std::path::Path::new("."));
+    for asset in assets {
+        let relative = asset.strip_prefix(parent).unwrap_or(asset).to_string_lossy().replace('\\', "/");
+        entries.push((relative, sha256_file(asset)?));
+    }
+    entries.sort();
+    Ok(crate::library::sha256_bytes(entries.iter().map(|(name, hash)| format!("{name}:{hash}")).collect::<Vec<_>>().join("|").as_bytes()))
+}
+
+fn copy_snapshot(html: &std::path::Path, assets: &[std::path::PathBuf], dest: &std::path::Path) -> Result<()> {
+    fs::create_dir_all(dest)?;
+    let name = html.file_name().ok_or_else(|| anyhow!("网页快照缺少文件名"))?;
+    fs::copy(html, dest.join(name))?;
+    let parent = html.parent().unwrap_or_else(|| std::path::Path::new("."));
+    for asset in assets {
+        let relative = asset.strip_prefix(parent).unwrap_or(asset);
+        let target = dest.join(relative);
+        if let Some(dir) = target.parent() { fs::create_dir_all(dir)?; }
+        fs::copy(asset, &target)?;
+    }
+    Ok(())
+}
+
 fn normalize_external(lib:&Library)->Result<()> {
     // A portable replica cannot point at another computer's absolute paths.
     // Copy linked attachments into the managed library before publishing.
@@ -168,28 +220,44 @@ fn normalize_external(lib:&Library)->Result<()> {
             let bytes=fs::metadata(&dest)?.len() as i64;
             let pages=crate::pdfmeta::page_count(&dest).with_context(||format!("无法读取外链 PDF 页数：{path}"))?;
             let conn=lib.conn();let tx=conn.unchecked_transaction()?;
-            tx.execute("UPDATE versions SET rel_path=?,sha256=?,bytes=?,pages=? WHERE id=? AND rel_path=?",params![rel,sha,bytes,pages,id,path])?;
-            if old_sha!=sha {
-                // Old text blocks and page maps cannot be trusted for new bytes.
-                tx.execute("DELETE FROM blocks WHERE paper_id=? AND version_id=?",params![paper_id,id])?;
-                tx.execute("UPDATE versions SET page_map=NULL WHERE id=?",params![id])?;
+            if old_sha==sha {
+                tx.execute("UPDATE versions SET rel_path=?,sha256=?,bytes=?,pages=? WHERE id=? AND rel_path=?",params![rel,sha,bytes,pages,id,path])?;
+                tx.execute("UPDATE zotero_files SET rel_path=?,status='copied' WHERE version_id=? AND rel_path=?",params![rel,id,path])?;
+            } else {
+                // WIDE-03 retest: new bytes must get a NEW version identity.  The
+                // old version row (and its annotations/blocks) stays historical;
+                // reusing its id would point old annotations at the new page.
+                let new_id=Uuid::new_v4().to_string();
+                tx.execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,lang,engine,model,created_at,source_version_id,page_map) SELECT ?,paper_id,kind,?,?,?,?,lang,engine,model,?,source_version_id,NULL FROM versions WHERE id=?",params![new_id,sha,rel,pages,bytes,now_ms(),id])?;
+                // Keep the old row's path portable for sync; the old bytes may no
+                // longer exist, so its file is intentionally not published.
+                let old_managed=format!("files/{old_sha}.pdf");
+                let old_rel=if lib.root().join(&old_managed).is_file(){old_managed}else{format!("files/legacy-{old_sha}.pdf")};
+                tx.execute("UPDATE versions SET rel_path=? WHERE id=?",params![old_rel,id])?;
+                tx.execute("UPDATE zotero_files SET version_id=?,rel_path=?,status='copied' WHERE version_id=?",params![new_id,rel,id])?;
                 tx.execute("UPDATE papers SET digest_json=NULL,digest_version_id=NULL WHERE id=? AND digest_version_id=?",params![paper_id,id])?;
             }
-            tx.execute("UPDATE zotero_files SET rel_path=?,status='copied' WHERE version_id=? AND rel_path=?",params![rel,id,path])?;tx.commit()?;
+            tx.commit()?;
         }else if !model::safe_path(&path){return Err(anyhow!("库中有无效 PDF 路径"));}
     }
     let items={let conn=lib.conn();let mut stmt=conn.prepare("SELECT id,rel_path FROM zotero_files WHERE rel_path LIKE '/%' OR substr(rel_path,2,1)=':' OR substr(rel_path,1,1)=char(92)")?;let items=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;items};
-    for (id,path) in items {if Path::new(&path).is_absolute(){check_cancel(lib)?;let source=Path::new(&path);let sha=sha256_file(source).with_context(||format!("外链附件不可用：{path}"))?;let name=source.file_name().ok_or_else(||anyhow!("invalid linked attachment"))?;
-        let rel=PathBuf::from("files").join(&sha).join(name);let dest=lib.root().join(&rel);fs::create_dir_all(dest.parent().unwrap())?;
-        if !dest.exists(){fs::copy(source,&dest)?;}
-        // WIDE-02: a Zotero HTML snapshot references its resources through a
-        // sibling `assets/` folder. Copying only the main file leaves the
-        // receiver with a broken document, so publish the whole storage folder.
-        if let Some(parent)=source.parent() {
-            if parent.join("assets").is_dir() {
-                copy_tree(parent,dest.parent().unwrap()).with_context(||format!("无法复制网页快照资源：{}",parent.display()))?;
-            }
-        }
+    for (id,path) in items {if Path::new(&path).is_absolute(){check_cancel(lib)?;let source=Path::new(&path);let name=source.file_name().ok_or_else(||anyhow!("invalid linked attachment"))?.to_string_lossy().to_string();
+        let rel=if source.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("html")) {
+            // WIDE-02 retest: identical HTML bytes with different pictures must
+            // get distinct resource roots; copy only referenced resources.
+            let assets=html_asset_paths(source)?;
+            let resource=snapshot_resource_hash(source,&assets)?;
+            let rel=PathBuf::from("files").join(format!("zotero-{resource}")).join(&name);
+            let dest=lib.root().join(&rel);
+            let directory=dest.parent().ok_or_else(||anyhow!("网页快照路径无效"))?;
+            copy_snapshot(source,&assets,directory)?;
+            rel
+        } else {
+            let sha=sha256_file(source).with_context(||format!("外链附件不可用：{path}"))?;
+            let rel=PathBuf::from("files").join(&sha).join(&name);let dest=lib.root().join(&rel);fs::create_dir_all(dest.parent().unwrap())?;
+            if !dest.exists(){fs::copy(source,&dest)?;}
+            rel
+        };
         lib.conn().execute("UPDATE zotero_files SET rel_path=?,status='copied' WHERE id=? AND rel_path=?",params![rel.to_string_lossy().replace('\\',"/"),id,path])?;
     }}Ok(())
 }
@@ -485,21 +553,29 @@ mod tests {
         assert_ne!(changed_sha,original_sha);
         let bytes=fs::metadata(&linked).unwrap().len() as i64;
         normalize_external(&lib).unwrap();
-        let (sha,rel,pages,stored,page_map):(String,String,i64,i64,Option<String>)=lib.conn().query_row("SELECT sha256,rel_path,pages,bytes,page_map FROM versions WHERE id='v'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap();
+        // WIDE-03 retest: a changed linked file gets a NEW version id; the old
+        // version and its annotations stay historical rather than pointing at
+        // the new page content.
+        let (old_sha,old_rel,old_pages):(String,String,i64)=lib.conn().query_row("SELECT sha256,rel_path,pages FROM versions WHERE id='v'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(old_sha,original_sha,"old version keeps its identity");
+        assert_eq!(old_pages,1);
+        assert!(old_rel.starts_with("files/legacy-"),"{old_rel}");
+        assert_eq!(lib.conn().query_row("SELECT COUNT(*) FROM blocks WHERE version_id='v'",[],|r|r.get::<_,i64>(0)).unwrap(),1,"old text stays with the old version");
+        let (new_id,sha,rel,pages,stored):(String,String,String,i64,i64)=lib.conn().query_row("SELECT id,sha256,rel_path,pages,bytes FROM versions WHERE paper_id='p' AND sha256=? ORDER BY created_at DESC LIMIT 1",[&changed_sha],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap();
+        assert_ne!(new_id,"v","new bytes must not reuse the old version id");
         assert_eq!(sha,changed_sha);
         assert_eq!(rel,format!("files/{changed_sha}.pdf"));
         assert_eq!(pages,2,"page count must follow the edited source");
         assert_eq!(stored,bytes);
-        assert_eq!(page_map,None,"stale page geometry must be dropped");
         assert!(lib.root().join(&rel).is_file());
-        assert_eq!(lib.conn().query_row("SELECT COUNT(*) FROM blocks WHERE version_id='v'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
-        // The receiver applies the same document: hash, byte count and pages
-        // all match the managed blob (which sync pulls under `rel`).
+        // The receiver applies the same document and sees both versions.
         let doc=model::load(&lib.conn(),"paper:p").unwrap();
         let received=Library::new(&root.join("receiver")).unwrap();
         {let conn=received.conn();let tx=conn.unchecked_transaction().unwrap();model::apply(&tx,"paper:p",&doc).unwrap();tx.commit().unwrap();}
-        let (rsha,rrel,rpages,rbytes):(String,String,i64,i64)=received.conn().query_row("SELECT sha256,rel_path,pages,bytes FROM versions WHERE id='v'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
-        assert_eq!((rsha,rrel,rpages,rbytes),(changed_sha.clone(),format!("files/{changed_sha}.pdf"),2,bytes));
+        let (rsha,rrel,rpages):(String,String,i64)=received.conn().query_row("SELECT sha256,rel_path,pages FROM versions WHERE id=?",[&new_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!((rsha,rrel,rpages),(changed_sha.clone(),format!("files/{changed_sha}.pdf"),2));
+        let received_old:i64=received.conn().query_row("SELECT pages FROM versions WHERE id='v'",[],|r|r.get(0)).unwrap();
+        assert_eq!(received_old,1,"old version page count stays unchanged");
         drop(received);drop(lib);fs::remove_dir_all(root).unwrap();
     }
 
@@ -523,9 +599,12 @@ mod tests {
         normalize_external(&lib).unwrap();
         let (rel,status):(String,String)=lib.conn().query_row("SELECT rel_path,status FROM zotero_files WHERE id='f'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
         assert_eq!(status,"copied");
-        let expected=format!("files/{sha}/snapshot.html");
-        assert_eq!(rel,expected);
-        let asset=format!("files/{sha}/assets/figure.png");
+        // WIDE-02 retest: identical HTML with different assets gets a resource-
+        // addressed root rather than a directory keyed by the HTML hash alone.
+        assert!(rel.starts_with("files/zotero-")&&rel.ends_with("/snapshot.html"),"{rel}");
+        let expected=rel.clone();
+        let directory=rel.trim_end_matches("/snapshot.html").to_string();
+        let asset=format!("{directory}/assets/figure.png");
         assert!(lib.root().join(&rel).is_file());
         assert_eq!(fs::read(lib.root().join(&asset)).unwrap(),figure);
         // The commit's file list comes from this walk, so the receiver is asked
@@ -585,6 +664,33 @@ mod tests {
         fs::write(lib.root().join("files/inflight.pdf"),b"%PDF-inflight").unwrap();
         cleanup_orphans(&lib,target).unwrap();
         assert!(lib.root().join("files/inflight.pdf").is_file());
+        drop(lib);fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test] fn identical_snapshots_with_different_assets_do_not_share_a_directory() {
+        // WIDE-02 retest: same HTML bytes, different assets/figure.png.
+        let root=temp_root("linked-html-collision");
+        let lib=Library::new(&root.join("sender")).unwrap();
+        let html="<p>same</p><img src=\"assets/figure.png\">";
+        lib.conn().execute("INSERT INTO papers(id,title,authors,imported_at,updated_at) VALUES('p','Snapshots','',0,0)",[]).unwrap();
+        for (key,image) in [("SNAP1",b"first-image".as_slice()),("SNAP2",b"second-image".as_slice())] {
+            let storage=root.join("zotero").join("storage").join(key);
+            fs::create_dir_all(storage.join("assets")).unwrap();
+            fs::write(storage.join("snapshot.html"),html).unwrap();
+            fs::write(storage.join("assets/figure.png"),image).unwrap();
+            fs::write(storage.join("unreferenced.txt"),b"must-not-sync").unwrap();
+            let file=storage.join("snapshot.html");
+            lib.conn().execute("INSERT INTO zotero_files(id,paper_id,attachment_key,title,content_type,original_path,rel_path,version_id,status) VALUES(?, 'p', ?, 'snapshot','text/html',?1,?1,NULL,'linked')",params![file.to_string_lossy().to_string(),key]).unwrap();
+        }
+        normalize_external(&lib).unwrap();
+        let rows:Vec<String>={let conn=lib.conn();let mut st=conn.prepare("SELECT rel_path FROM zotero_files ORDER BY id").unwrap();let mapped=st.query_map([],|r|r.get::<_,String>(0)).unwrap();mapped.filter_map(Result::ok).collect::<Vec<String>>()};
+        assert_eq!(rows.len(),2);
+        assert_ne!(rows[0],rows[1],"identical HTML with different images must not share a directory: {rows:?}");
+        for (index,image) in [b"first-image".as_slice(),b"second-image".as_slice()].iter().enumerate() {
+            let dir=Path::new(&rows[index]).parent().unwrap();
+            assert_eq!(fs::read(lib.root().join(dir).join("assets/figure.png")).unwrap(),*image);
+            assert!(!lib.root().join(dir).join("unreferenced.txt").exists(),"only referenced assets are copied");
+        }
         drop(lib);fs::remove_dir_all(root).unwrap();
     }
 }

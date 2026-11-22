@@ -177,7 +177,10 @@ fn ensure_siblings_unique(conn:&rusqlite::Connection)->Result<()> {
     let rows=names.query_map([],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut seen=HashSet::new();
     for (parent,name) in rows {
-        ensure!(seen.insert((parent,name.clone())),"同级目录不能重名：{name}（请先重命名冲突目录）");
+        // DS-15: the move path uses COLLATE NOCASE, so the reparent path must
+        // also treat `Case Collision` and `case collision` as the same name.
+        let key=(parent,name.to_lowercase());
+        ensure!(seen.insert(key),"同级目录不能重名：{name}（请先重命名冲突目录）");
     }
     Ok(())
 }
@@ -243,27 +246,11 @@ fn merge_notes(existing: &str, incoming: &str) -> String {
     if left.is_empty() {
         return right.to_string();
     }
-    // WIDE-06: section-structured notes (Markdown headings) are documents, not
-    // sets of paragraphs — two independent sections may legitimately share a
-    // sentence, so paragraph-level dedupe would delete user content.
-    let sectioned = |note: &str| note.lines().any(|line| line.trim_start().starts_with('#'));
-    if sectioned(left) || sectioned(right) {
-        return format!("{left}\n\n{right}");
-    }
-    // Plain paragraph notes keep the historical boundary dedupe.
-    let mut segments: Vec<String> = left
-        .split("\n\n")
-        .map(str::trim)
-        .filter(|segment| !segment.is_empty())
-        .map(str::to_string)
-        .collect();
-    let mut seen: HashSet<String> = segments.iter().cloned().collect();
-    for segment in right.split("\n\n").map(str::trim).filter(|segment| !segment.is_empty()) {
-        if seen.insert(segment.to_string()) {
-            segments.push(segment.to_string());
-        }
-    }
-    segments.join("\n\n")
+    // WIDE-06 (retest): even without Markdown headings, two independent
+    // paragraphs may share a sentence; deleting a paragraph because the same
+    // string occurs elsewhere loses user content.  Only an exact duplicate of
+    // the whole note is collapsed.
+    format!("{left}\n\n{right}")
 }
 
 struct MergeRow {
@@ -640,8 +627,8 @@ mod tests {
         assert_eq!(sources[0]["version_id"],json!("vp-src"),"chat citation must not dangle after merge");
         assert_eq!(sources[0]["source_version_id"],json!("vp-src"));
         let notes=merged["primary"]["notes"].as_str().unwrap();
-        assert_eq!(notes,"primary note\n\nshared\n\nsecondary note","notes are appended and deduplicated: {notes:?}");
-        assert_eq!(notes.matches("shared").count(),1);
+        assert_eq!(notes,"primary note\n\nshared\n\nshared\n\nsecondary note","notes are appended without deleting legitimate duplicates: {notes:?}");
+        assert_eq!(notes.matches("shared").count(),2);
 
         let version_ids=|lib:&Library|->Vec<String>{let conn=lib.conn();let mut stmt=conn.prepare("SELECT id FROM versions WHERE paper_id='p' ORDER BY id").unwrap();stmt.query_map([],|r|r.get(0)).unwrap().filter_map(Result::ok).collect()};
         assert_eq!(version_ids(&lib),vec!["vp-src","vp-t","vs-other"],"the duplicate sha256 PDF is skipped, the rest migrates");

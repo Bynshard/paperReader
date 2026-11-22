@@ -48,6 +48,8 @@ export type Paper = {
   tags: Tag[];
   /** Cached one-page structured digest (§3.4.1); null until generated. */
   digest?: { markdown: string; generated_at: number; model?: string | null; version_id?: string | null } | null;
+  /** DS-16: source attachment that produced the cached digest. */
+  digest_version_id?: string | null;
   versions: Version[];
 };
 

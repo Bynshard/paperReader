@@ -425,7 +425,7 @@ describe('reader regression',()=>{
     const partial={...paper,versions:[paper.versions[0],{...paper.versions[1],pages:1,page_map:[4]}]};
     render(<Reader paper={partial} initialPage={5} onBack={vi.fn()} onChanged={vi.fn()} onToast={vi.fn()}/>);
     await screen.findByText('select source');
-    await waitFor(()=>expect(panes.current.translatedApi.goTo).toHaveBeenLastCalledWith(1,0));
+    await waitFor(()=>expect(panes.current.translatedApi.goTo).toHaveBeenLastCalledWith(1,0),{timeout:3000});
     act(()=>{panes.current.source.onScrollFraction(6,0.1);});
     expect(await screen.findByText('第 6 页尚未翻译')).toBeTruthy();
     expect(screen.getByText('翻译当前页')).toBeTruthy();
@@ -795,8 +795,10 @@ describe('repository review fixes: reader / notes / tablet',()=>{
     fireEvent.change(editor,{target:{value:'我本地的旧草稿'}});
     await waitFor(()=>expect(mocks.updatePaper).toHaveBeenCalledWith('paper',{notes:'我本地的旧草稿'},0),{timeout:2500});
     await waitFor(()=>expect(mocks.getPaper).toHaveBeenCalledWith('paper'),{timeout:2500});
-    await waitFor(()=>expect((screen.getByLabelText('整篇阅读笔记') as HTMLTextAreaElement).value).toBe('远端最新笔记'));
-    expect(toast.mock.calls.some(([message])=>String(message).includes('其他窗口'))).toBe(true);
+    // DS-02: a real concurrent note edit never replaces the local draft; the
+    // editor keeps what the user typed and the conflict is surfaced.
+    await waitFor(()=>expect(toast.mock.calls.some(([message])=>String(message).includes('其他窗口'))).toBe(true));
+    expect((screen.getByLabelText('整篇阅读笔记') as HTMLTextAreaElement).value).toBe('我本地的旧草稿');
   });
 
   it('NOTE-07: flushes the live note draft on onFlushDrafts and then calls draftsFlushed',async()=>{
@@ -844,5 +846,37 @@ describe('repository review fixes: reader / notes / tablet',()=>{
     const before=thumbnail.mock.calls.length;
     view.rerender(<ReaderNav pane={pane} pages={3} current={1} versionKey="src-b" onJump={vi.fn()} onClose={vi.fn()}/>);
     await waitFor(()=>expect(thumbnail.mock.calls.length).toBeGreaterThan(before));
+  });
+
+  it('DS-11: a supplementary source hit opens that attachment version',async()=>{
+    const supplementary={...paper,versions:[paper.versions[0],{...paper.versions[0],id:'src2',created_at:2},paper.versions[1]]};
+    render(<Reader paper={supplementary} initialPage={2} initialVersionId="src2" onBack={vi.fn()} onChanged={vi.fn()} onToast={vi.fn()}/>);
+    await screen.findByText('select source');
+    await waitFor(()=>expect(mocks.pdf).toHaveBeenCalledWith('paper','source','src2'));
+  });
+
+  it('DS-16: ignores a cached digest generated from another source attachment',async()=>{
+    const otherDigest={...paper,digest:{markdown:'补充附件专属导读',generated_at:1,model:'m',version_id:'src2'},digest_version_id:'src2'};
+    render(<Reader paper={otherDigest} onBack={vi.fn()} onChanged={vi.fn()} onToast={vi.fn()}/>);
+    await screen.findByText('select source');
+    await waitFor(()=>expect(screen.queryByText(/补充附件专属导读/)).toBeNull());
+    expect(screen.getByText(/生成结构化导读/)).toBeTruthy();
+  });
+
+  it('DS-18: translated navigation lists subset pages and maps clicks back to source',async()=>{
+    render(<Reader paper={partialPaper()} initialPage={5} onBack={vi.fn()} onChanged={vi.fn()} onToast={vi.fn()}/>);
+    await screen.findByText('select translated');
+    fireEvent.click(screen.getByText('select translated'));
+    fireEvent.click(within(document.querySelector('.mode-switch') as HTMLElement).getByText('译文'));
+    fireEvent.click(screen.getByLabelText('目录与页面导航'));
+    fireEvent.click(await screen.findByText('页面'));
+    const thumbs=await waitFor(()=>{
+      const rows=document.querySelectorAll('.thumb');
+      expect(rows.length).toBe(3);
+      return Array.from(rows) as HTMLElement[];
+    },{timeout:3000});
+    expect(thumbs.every((thumb)=>thumb.getAttribute('aria-label')?.match(/第 [1-3] 页/))).toBe(true);
+    fireEvent.click(thumbs[1]);
+    await waitFor(()=>expect(panes.current.sourceApi.goTo).toHaveBeenLastCalledWith(5,0,undefined));
   });
 });

@@ -389,7 +389,7 @@ fn executor_for(method: &str) -> Option<Executor> {
         "explain" | "translate_text" | "ai_digest" | "claim_verify" | "organize_plan" | "synthesis_matrix" | "translation_probe" | "refresh_citations"
         | "refresh_metadata" | "check_babeldoc" | "fetch_models" => Some(Executor::Network),
         // 会批量写库或搬运大文件的本地重任务，必须串行。
-        "import_pdfs" | "zotero_import" | "zotero_api_import" | "export" | "export_annotated_pdf"
+        "import_pdfs" | "import_pdf_with_metadata" | "zotero_import" | "zotero_api_import" | "export" | "export_annotated_pdf"
         | "backup_create" | "backup_restore" => Some(Executor::LocalWrite),
         // FEAT-UX-02/03/04: merging rewrites many rows, bibliography import
         // writes a batch of papers and saving the glossary replaces a table —

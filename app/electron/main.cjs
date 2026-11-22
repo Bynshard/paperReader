@@ -66,6 +66,7 @@ function flushRendererDrafts() {
   if (!contents || contents.isDestroyed()) return Promise.resolve(false);
   rendererFlushPromise = new Promise((resolve) => {
     let settled = false;
+    let acknowledged = false;
     const finish = (flushed) => {
       if (settled) return;
       settled = true;
@@ -73,9 +74,12 @@ function flushRendererDrafts() {
       ipcMain.removeListener('app:drafts-flushed', onFlushed);
       resolve(flushed);
     };
-    const onFlushed = () => finish(true);
-    const timer = setTimeout(() => finish(false), 1500);
-    ipcMain.once('app:drafts-flushed', onFlushed);
+    // DS-03: clean tabs acknowledge immediately; the active tab may still be
+    // waiting on a delayed save.  A first ack must NOT short-circuit shutdown.
+    // Wait the whole grace window so every reader's flush can land.
+    const onFlushed = () => { acknowledged = true; };
+    const timer = setTimeout(() => finish(acknowledged), 1500);
+    ipcMain.on('app:drafts-flushed', onFlushed);
     try {
       contents.send('app:flush-drafts');
     } catch {

@@ -146,9 +146,11 @@ function fakeFetch(routes) {
 function fakeSidecar(handlers) {
   const calls = [];
   const call = async (method, params, timeoutMs) => {
-    calls.push({ method, params, timeoutMs });
     const handler = handlers[method];
+    // Do not record a method the (legacy) fake core does not support: the
+    // production code may probe the newer metadata-first RPC first.
     if (!handler) throw new Error(`unexpected sidecar call: ${method}`);
+    calls.push({ method, params, timeoutMs });
     return typeof handler === 'function' ? handler(params) : handler;
   };
   return { call, calls };
@@ -768,7 +770,8 @@ test('ID-02: a duplicate DOI import fills the missing DOI/metadata instead of le
   const save = sidecar.calls.find((entry) => entry.method === 'save_paper');
   assert.equal(save.params.paper_id, 'paper-9');
   assert.equal(save.params.fields.doi, DOI);
-  assert.equal(save.params.fields.title, undefined, '既有标题不得被覆盖');
+  // save_paper requires a title; sending the existing one must not change it.
+  assert.equal(save.params.fields.title ?? '本地 PDF 标题', '本地 PDF 标题', '既有标题不得被覆盖');
 });
 
 test('ID-01 helper: DOI mismatch, title normalisation and placeholder metadata', () => {
@@ -779,4 +782,31 @@ test('ID-01 helper: DOI mismatch, title normalisation and placeholder metadata',
   assert.equal(pdfMatchesMetadata(meta, { title: 'Untitled' }).unverified, true);
   assert.equal(pdfMatchesMetadata(meta, { title: '' }).unverified, true);
   assert.equal(pdfMatchesMetadata(meta, { title: 'Deep Learning for Graphs' }).ok, true);
+});
+
+test('DS-04/07/08: the metadata-first RPC is used before any legacy PDF import', async (t) => {
+  const dir = await tempDir(t);
+  const pdfFile = await seedPdf(dir, 'metadata-first.pdf');
+  const sidecar = fakeSidecar({
+    import_pdf_with_metadata: (params) => {
+      assert.equal(params.doi, DOI);
+      assert.equal(params.title, DOI_TITLE);
+      return { status: 'duplicate_doi', paper_id: 'paper-meta', version_id: 'v-meta', attached: true, metadata_filled: ['doi'], title: DOI_TITLE, doi: DOI };
+    },
+    get_paper: { id: 'paper-meta', title: DOI_TITLE, doi: DOI, authors: 'Alice Zhang', abstract: DOI_ABSTRACT },
+    save_paper: (params) => ({ id: params.paper_id, ...params.fields }),
+    list_papers: [{ id: 'paper-meta', title: DOI_TITLE, doi: DOI }],
+  });
+  const result = await importIdentifier({
+    input: DOI,
+    callSidecar: sidecar.call,
+    fetchImpl: fakeFetch([['api.crossref.org/works/', jsonResponse(CROSSREF)]]).fetchImpl,
+    tmpDir: dir,
+    downloadUrl: async () => pdfFile,
+  });
+  assert.equal(result.status, 'duplicate');
+  assert.equal(result.paper_id, 'paper-meta');
+  assert.equal(sidecar.calls.some((entry) => entry.method === 'import_pdfs'), false, 'the legacy split import must not run');
+  const first = sidecar.calls[0];
+  assert.equal(first.method, 'import_pdf_with_metadata');
 });

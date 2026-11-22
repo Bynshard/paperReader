@@ -133,6 +133,16 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
       const value = Number(paper.updated_at);
       if (Number.isFinite(value)) revisions[paper.id] = value;
     }
+    // WIDE-13: a paper may not be on the visible page.  Fetch its revision now
+    // so Apply can still pin exactly the state the plan previewed.
+    await Promise.all(paperIds.map(async (id) => {
+      if (revisions[id] !== undefined) return;
+      try {
+        const fresh = await api.getPaper(id);
+        const value = Number(fresh?.updated_at);
+        if (Number.isFinite(value)) revisions[id] = value;
+      } catch { /* leave missing; Apply will refuse that row */ }
+    }));
     setLoading(true); setError(""); setPlan(null); setSelected(new Set()); setAppliedIds(new Set()); setFailures([]); setPreviewRevisions({});
     try {
       const result = await api.organizePlan(paperIds, nextGoal);
@@ -203,16 +213,15 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
         const rowsInBatch = applicable.filter((row) => batch.ids.includes(row.paper_id));
         try {
           if (goal === "short_note") {
-            // short notes need the revision the user previewed (WIDE-13), not
-            // the current list value which may already include external edits.
+            // WIDE-13: always pin the revision captured when the plan was
+            // generated.  Never fall back to an unlocked write just because the
+            // paper left the current page.
             const row = rowsInBatch[0]!;
-            const paper = papers?.find((item) => item.id === row.paper_id);
-            if (paper) {
-              const expected = previewRevisions[row.paper_id] ?? (Number(paper.updated_at) || 0);
-              await api.setShortNote(row.paper_id, String(batch.value), expected);
-            } else {
-              await api.updatePaper(row.paper_id, { short_note: String(batch.value) });
+            const expected = previewRevisions[row.paper_id];
+            if (expected === undefined) {
+              throw new Error(`《${row.title}》缺少预览时的修订号，为避免覆盖未见内容已跳过`);
             }
+            await api.setShortNote(row.paper_id, String(batch.value), expected);
           } else if (goal === "categorize") {
             await api.bulkAssign({ paper_ids: batch.ids, category_id: String(batch.value), tags: [] });
           } else {

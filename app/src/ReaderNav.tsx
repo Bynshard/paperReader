@@ -64,7 +64,7 @@ export default function ReaderNav({ pane, pages, current, versionKey, onJump, on
           {outline && <OutlineRows items={outline} depth={0} current={current} onJump={onJump} />}
         </div>
       )}
-      {tab === "pages" && <PageStrip pane={pane} pages={pages} current={current} versionKey={versionKey} onJump={onJump} />}
+      {tab === "pages" && <PageStrip key={`${versionKey ?? ""}:${pages}`} pane={pane} pages={pages} current={current} versionKey={versionKey} onJump={onJump} />}
       {tab === "figures" && <FigureGallery pane={pane} versionKey={versionKey} onJump={onJump} onPin={onPin} />}
       {tab === "annotations" && <AnnotationList annotations={annotations ?? []} onJump={onJump} onInsertNote={onInsertNote} />}
     </aside>

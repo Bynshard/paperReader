@@ -480,7 +480,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     try { const saved = Number(localStorage.getItem("moonlight-reader-split")); return saved >= 0.28 && saved <= 0.72 ? saved : 0.5; } catch { return 0.5; }
   });
   const splitDrag = useRef<{ left: number; width: number } | null>(null);
-  const [digest, setDigest] = useState<Paper["digest"]>(paper.digest ?? null);
+  const [digest, setDigest] = useState<Paper["digest"]>(null);
   const [digestBusy, setDigestBusy] = useState(false);
   const [clock, setClock] = useState(Date.now());
   // UX-BUG-04: the notes tab is a live Markdown editor with 600 ms autosave.
@@ -686,7 +686,10 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const toTranslatedPage = (sourcePageOne: number) => translatedPageNumber(pageMapRef.current, sourcePageOne);
   const goToTranslated = (sourcePageOne: number, fraction = 0, bbox?: number[]) => {
     const target = toTranslatedPage(sourcePageOne);
-    if (target != null) transApi.current?.goTo(target, fraction, bbox);
+    if (target != null) {
+      if (bbox) transApi.current?.goTo(target, fraction, bbox);
+      else transApi.current?.goTo(target, fraction);
+    }
     return target;
   };
   const goToPane = (side: "source" | "translated", sourcePageOne: number, fraction = 0, bbox?: number[]) => {
@@ -747,9 +750,15 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   // was supplied, open the find bar prefilled so the phrase is highlighted.
   useEffect(() => {
     if (!initialPage || initialPage < 1) return;
+    // Wait for the requested source attachment (DS-11) so the jump lands in
+    // that document rather than the primary PDF.
+    if (initialVersionId && source && source.versionId !== initialVersionId) {
+      const targetIsSource = paper.versions.some((version) => version.id === initialVersionId && version.kind === "source");
+      if (targetIsSource) return;
+    }
     jumpTo(initialPage, 0, undefined, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialPage]);
+  }, [initialPage, source?.versionId, translated?.versionId]);
   useEffect(() => {
     if (initialSearch) setFindOpen(true);
   }, [initialSearch]);
@@ -878,7 +887,10 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     setLoading(true);
     (async () => {
       try {
-        const bytes = paper.versions.some((version) => version.kind === "source") ? await api.pdf(paper.id, "source") : null;
+        // DS-11: a supplementary search hit must open the attachment it came
+        // from, not always the primary source PDF.
+        const initialSource = paper.versions.find((version) => version.id === initialVersionId && version.kind === "source")?.id;
+        const bytes = paper.versions.some((version) => version.kind === "source") ? await api.pdf(paper.id, "source", initialSource) : null;
         if (cancelled) return;
         setSource(bytes);
       } catch (e) {
@@ -1159,14 +1171,15 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   }, [page, source?.pages, source?.versionId, scale, active]);
 
   const savePosition = () => {
-    // READ-02: a translated pane reports *subset* pages; the reader cursor,
-    // history and database always live in source-page space.  Converting here
-    // stops "原文第 5 页 → 切回原文跳到第 1 页" on partial translations.
+    // DS-12: the reader cursor is already maintained in SOURCE-page space by
+    // `syncScroll`/`remember`; re-sampling the pane page here could disagree
+    // with the page the header shows (partial translation).  Only take the
+    // fraction from the pane.
     const side = activePane.current;
     const pane = side === "translated" ? transApi.current : sourceApi.current;
     if (pane) {
       const position = pane.getPosition();
-      const sourcePage = side === "translated" ? sourcePageForTranslated(pageMapRef.current, position.page - 1) + 1 : position.page;
+      const sourcePage = positionRef.current.page || page;
       remember(sourcePage, position.fraction);
       return { page: sourcePage, fraction: position.fraction };
     }
@@ -1190,7 +1203,13 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
 
   useEffect(() => { let alive = true; api.listJobs().then((rows) => { const active = rows.find((row) => row.paper_id === paper.id && !["completed", "failed", "cancelled"].includes(row.status)); if (alive && active) setJob({ id: active.id, status: active.status, startedAt: active.created_at || Date.now() }); }).catch(() => undefined); return () => { alive = false; }; }, [paper.id]);
   useEffect(() => { if (!job) return; const timer = setInterval(() => setClock(Date.now()), 1000); return () => clearInterval(timer); }, [job?.id]);
-  useEffect(() => { setDigest(paper.digest ?? null); }, [paper.id]);
+  useEffect(() => {
+    // DS-16: a digest belongs to the source attachment that generated it.
+    const cached = paper.digest ?? null;
+    const cachedVersion = paper.digest_version_id ?? cached?.version_id ?? null;
+    const activeVersion = source?.versionId ?? null;
+    setDigest(cached && (!activeVersion || !cachedVersion || cachedVersion === activeVersion) ? cached : null);
+  }, [paper.id, paper.digest, paper.digest_version_id, source?.versionId]);
   useEffect(() => {
     const move = (event: PointerEvent) => {
       const drag = splitDrag.current;
@@ -1349,13 +1368,36 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       const fresh = await api.getPaper(paper.id);
       noteRevision.current = Number(fresh.updated_at) || noteRevision.current;
       onChanged(fresh);
-      // Only replace the editor when the user has not typed anything newer: a
-      // newer local draft must never be overwritten by the reload.
-      if (noteDraftRef.current === attempted) {
-        const latest = fresh.notes ?? "";
-        setNoteDraft(latest); noteDraftRef.current = latest; savedNote.current = latest; setNoteState("idle");
+      const serverNote = fresh.notes ?? "";
+      // DS-02: the row's updated_at may move for metadata-only changes (a star
+      // toggle).  If the notes are still our saved base, the draft is safe:
+      // retry it against the fresh revision instead of replacing it with the
+      // stale server copy.
+      if (serverNote === savedNote.current) {
+        try {
+          const retried = await api.updatePaper(paper.id, { notes: attempted }, noteRevision.current);
+          noteRevision.current = Number(retried.updated_at) || noteRevision.current;
+          if (noteDraftRef.current === attempted) {
+            savedNote.current = attempted;
+            onChanged(retried);
+            setNoteState("saved");
+          }
+          return true;
+        } catch {
+          setNoteState("error");
+          onToast("笔记保存失败：修订号已变化，已保留你的草稿，请稍后重试");
+          return true;
+        }
       }
-      onToast("笔记已在其他窗口更新，已重新载入最新版本");
+      // A real concurrent note edit: never overwrite the local draft.  Keep it
+      // in the editor and let the user decide what to keep.
+      if (noteDraftRef.current !== attempted) {
+        // A newer local edit already exists; leave it untouched.
+      } else {
+        setNoteDraft(attempted); noteDraftRef.current = attempted;
+      }
+      setNoteState("error");
+      onToast("笔记已在其他窗口修改；你的草稿已保留，请对比后再保存");
       return true;
     } catch {
       setNoteState("error");
@@ -2074,11 +2116,19 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         onClose={() => { setFindOpen(false); setFindMatches([]); setFindIndex(0); }} />}
 
       <div className="reader-body">
-        {navTab && !zenMode && <ReaderNav pane={activeSide === "translated" ? transApi : sourceApi} pages={source.pages} current={page} versionKey={`${activeSide}:${activeSide === "translated" ? translated?.versionId ?? "" : source.versionId}`} onJump={(target, fraction) => jumpTo(target, fraction)}
+        {navTab && !zenMode && (() => {
+          // DS-18: the translated pane has its own subset pages; the nav must
+          // show those (never untranslated source pages) and map a click back
+          // to the source page used by the reader cursor.
+          const translatedNav = activeSide === "translated" && !!translatedVersion;
+          const navPages = translatedNav ? translatedVersion.pages : source.pages;
+          const navCurrent = translatedNav ? (toTranslatedPage(page) ?? 1) : page;
+          return <ReaderNav pane={activeSide === "translated" ? transApi : sourceApi} pages={navPages} current={navCurrent} versionKey={`${activeSide}:${activeSide === "translated" ? translated?.versionId ?? "" : source.versionId}`} onJump={(target, fraction) => jumpTo(translatedNav ? sourcePageForTranslated(pageMapRef.current, target - 1) + 1 : target, fraction)}
           onPin={(target, fraction, src) => setPinned({ page: target, fraction, src, x: Math.max(20, window.innerWidth - 360), y: Math.max(80, window.innerHeight - 280), side: activeSide })}
           annotations={annotations}
           onInsertNote={(annotation) => void insertAnnotationNote(annotation)}
-          onClose={() => setNavTab(null)} />}
+          onClose={() => setNavTab(null)} />;
+        })()}
         <div className={`panes mode-${mode} active-${activeSide}`} ref={panesRef}>
           {(mode === "source" || mode === "dual") && (
             <div className="pane-slot" style={mode === "dual" ? { flex: `0 1 ${splitRatio * 100}%` } : undefined}>

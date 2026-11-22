@@ -999,15 +999,17 @@ impl Library {
                     self.restore(&paper_id)?;
                 }
                 let old_path = if Path::new(&old_rel).is_absolute() { PathBuf::from(&old_rel) } else { self.root.join(&old_rel) };
-                if !old_path.exists() {
-                    // LOCAL-07: the managed copy vanished; restore it from this
-                    // intact original instead of reporting "duplicate" forever.
+                // DS-17: existence is not integrity.  A managed file replaced by
+                // different valid bytes must be repaired from the intact source.
+                let managed_intact = old_path.is_file()
+                    && sha256_file(&old_path).ok().as_deref() == Some(sha.as_str());
+                if !managed_intact {
+                    // LOCAL-07 / DS-17: missing or corrupted managed copy; restore
+                    // it from this intact original instead of reporting duplicate.
                     if let Some(parent) = old_path.parent() { fs::create_dir_all(parent)?; }
-                    if old_path != dest && dest.exists() {
-                        fs::copy(&dest, &old_path)?;
-                    } else {
-                        fs::rename(&tmp, &old_path)?;
-                    }
+                    // The snapshot in `tmp` is the verified source; always use it.
+                    if old_path.exists() { let _ = fs::remove_file(&old_path); }
+                    fs::rename(&tmp, &old_path)?;
                     let _ = fs::remove_file(&tmp);
                     self.conn().execute(
                         "UPDATE versions SET bytes=? WHERE id=?",
@@ -1185,6 +1187,9 @@ impl Library {
             // Cached 1-page digest (§3.4.1), already parsed so the renderer can
             // render it without a second RPC.  `null` until it is generated.
             "digest": row.get::<_, Option<String>>("digest_json")?.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()),
+            // DS-16: the reader must only use a digest generated from the source
+            // attachment it is actually showing.
+            "digest_version_id": row.get::<_, Option<String>>("digest_version_id")?,
             "short_note":row.get::<_,String>("short_note")?,"citation_count":row.get::<_,Option<i64>>("citation_count")?,"citation_source":row.get::<_,Option<String>>("citation_source")?,"citation_updated_at":row.get::<_,Option<i64>>("citation_updated_at")?,"citation_url":row.get::<_,Option<String>>("citation_url")?,
         });
         drop(rows);
@@ -2220,6 +2225,157 @@ impl Library {
             }
         };
         Ok((vid, created))
+    }
+
+
+    /// DS-04/07/08: import one downloaded PDF together with the *resolved*
+    /// metadata.  The DOI/arXiv identity is known before the insert, so a PDF
+    /// whose body DOI disagrees is rejected and same-DOI/arXiv versions attach
+    /// to one paper instead of creating duplicates.
+    pub fn import_pdf_with_metadata(&self, p: &Value) -> Result<Value> {
+        let raw_path = p.get("path").and_then(Value::as_str).map(str::trim).filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow!("缺少 PDF 路径"))?;
+        let path = PathBuf::from(raw_path);
+        anyhow::ensure!(path.is_absolute() && path.is_file(), "PDF 路径不存在或不是绝对路径");
+        let field = |key: &str| p.get(key).and_then(Value::as_str).map(str::trim).filter(|value| !value.is_empty()).map(str::to_string);
+        let supplied_doi = field("doi").map(|value| crate::citations::doi(&value)).filter(|value| crate::citations::valid_doi(value));
+        let supplied_arxiv = field("arxiv").map(|value| crate::citations::arxiv(&value)).filter(|value| crate::citations::valid_arxiv(value));
+        let title = field("title").unwrap_or_default();
+        let authors = field("authors").unwrap_or_default();
+        let year = field("year");
+        let venue = field("venue").unwrap_or_default();
+        let abstract_text = field("abstract");
+
+        let bytes = fs::read(&path)?;
+        anyhow::ensure!(bytes.starts_with(b"%PDF-"), "文件不是有效的 PDF");
+        let sha = sha256_bytes(&bytes);
+        fs::create_dir_all(self.root.join("tmp"))?;
+        let tmp = self.root.join("tmp").join(format!("import-{}.pdf", Uuid::new_v4()));
+        fs::write(&tmp, &bytes)?;
+        let (pdf_meta, text) = match pdfmeta::inspect(&tmp) {
+            Ok(value) => value,
+            Err(error) => { let _ = fs::remove_file(&tmp); return Err(error); }
+        };
+        // DS-04: the PDF body is authoritative for its own identity.
+        if let (Some(wanted), Some(actual)) = (supplied_doi.as_deref(), pdf_meta.doi.as_deref()) {
+            let actual = crate::citations::doi(actual);
+            if crate::citations::valid_doi(&actual) && !actual.eq_ignore_ascii_case(wanted) {
+                let _ = fs::remove_file(&tmp);
+                return Err(anyhow!("PDF 正文 DOI（{actual}）与请求 DOI（{wanted}）不一致，已拒绝导入"));
+            }
+        }
+        if let (Some(wanted), Some(actual)) = (supplied_arxiv.as_deref(), pdf_meta.arxiv.as_deref()) {
+            if arxiv_base_id(wanted) != arxiv_base_id(actual) {
+                let _ = fs::remove_file(&tmp);
+                return Err(anyhow!("PDF 正文 arXiv 编号（{actual}）与请求编号（{wanted}）不一致，已拒绝导入"));
+            }
+        }
+        let effective_doi = supplied_doi.clone().or_else(|| pdf_meta.doi.clone().map(|value| crate::citations::doi(&value)).filter(|value| crate::citations::valid_doi(value)));
+        let effective_arxiv = supplied_arxiv.clone().or_else(|| pdf_meta.arxiv.clone());
+        let rel = format!("files/{sha}.pdf");
+        let dest = self.root.join(&rel);
+        let bytes_len = bytes.len() as i64;
+
+        let mut existing: Option<String> = None;
+        if let Some(doi) = effective_doi.as_deref() {
+            existing = self.conn().query_row(
+                "SELECT id FROM papers WHERE lower(trim(doi))=lower(trim(?)) AND deleted_at IS NULL ORDER BY imported_at LIMIT 1",
+                params![doi], |row| row.get(0),
+            ).optional()?;
+        }
+        if existing.is_none() {
+            if let Some(base) = effective_arxiv.as_deref().map(arxiv_base_id) {
+                existing = find_paper_by_arxiv(&self.conn(), &base)?;
+            }
+        }
+        if existing.is_none() {
+            existing = self.conn().query_row(
+                "SELECT p.id FROM versions v JOIN papers p ON p.id=v.paper_id WHERE v.sha256=? AND v.kind='source' LIMIT 1",
+                params![sha], |row| row.get::<_, String>(0),
+            ).optional()?;
+        }
+        let mut status = "imported".to_string();
+        let paper_id = if let Some(id) = existing {
+            status = if supplied_doi.is_some() { "duplicate_doi" } else if supplied_arxiv.is_some() { "duplicate_arxiv" } else { "duplicate_hash" }.to_string();
+            id
+        } else {
+            let id = Uuid::new_v4().to_string();
+            let paper_title = if !title.is_empty() { title.clone() } else if !pdf_meta.title.is_empty() { pdf_meta.title.clone() } else { "Untitled".into() };
+            self.conn().execute(
+                "INSERT INTO papers(id,title,authors,year,venue,doi,arxiv,abstract,imported_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                params![id, paper_title, if !authors.is_empty() { authors.clone() } else { pdf_meta.authors.clone() }, year.clone().or_else(|| pdf_meta.year.clone()), if !venue.is_empty() { venue.clone() } else { pdf_meta.venue.clone() }, effective_doi, effective_arxiv, abstract_text.clone().or_else(|| pdf_meta.abstract_text.clone()), now_ms(), now_ms()],
+            )?;
+            if let Err(error) = self.attach_pdf_bytes(&id, &sha, &rel, &dest, &tmp, bytes_len, pdf_meta.pages, &text) {
+                self.remove_managed_if_unreferenced(&rel);
+                let _ = fs::remove_file(&tmp);
+                let _ = self.conn().execute("DELETE FROM papers WHERE id=?", params![id]);
+                return Err(error);
+            }
+            return Ok(json!({
+                "status": status, "paper_id": id,
+                "version_id": self.conn().query_row("SELECT id FROM versions WHERE paper_id=? ORDER BY created_at LIMIT 1", params![id], |r| r.get::<_, String>(0)).ok(),
+                "attached": false, "metadata_filled": [],
+                // The *PDF's own* identity is what callers verify against the
+                // resolved record; `paper_title` is the stored effective title.
+                "title": pdf_meta.title, "doi": pdf_meta.doi, "arxiv": pdf_meta.arxiv,
+                "paper_title": title, "sha256": sha, "pages": pdf_meta.pages,
+            }));
+        };
+
+        let already: Option<String> = self.conn().query_row(
+            "SELECT id FROM versions WHERE paper_id=? AND kind='source' AND sha256=? LIMIT 1",
+            params![paper_id, sha], |row| row.get(0),
+        ).optional()?;
+        let version_id = if let Some(existing_version) = already {
+            // Repair a corrupted/missing managed copy of the same sha.
+            let existing_path = self.version_path(&existing_version)?;
+            if !existing_path.is_file() || sha256_file(&existing_path).ok().as_deref() != Some(sha.as_str()) {
+                if let Some(parent) = existing_path.parent() { fs::create_dir_all(parent)?; }
+                if existing_path.exists() { let _ = fs::remove_file(&existing_path); }
+                fs::rename(&tmp, &existing_path)?;
+            }
+            let _ = fs::remove_file(&tmp);
+            Some(existing_version)
+        } else {
+            self.attach_pdf_bytes(&paper_id, &sha, &rel, &dest, &tmp, bytes_len, pdf_meta.pages, &text)?;
+            Some(self.conn().query_row("SELECT id FROM versions WHERE paper_id=? AND sha256=? AND kind='source' ORDER BY created_at LIMIT 1", params![paper_id, sha], |r| r.get::<_, String>(0))?)
+        };
+        // Fill only empty metadata; never overwrite user edits.
+        let filled: Vec<String> = {
+            let conn = self.conn();
+            let mut out = Vec::new();
+            for (column, value) in [("doi", effective_doi.clone()), ("arxiv", effective_arxiv.clone()), ("title", (!title.is_empty()).then_some(title.clone())), ("authors", (!authors.is_empty()).then_some(authors.clone())), ("year", year.clone()), ("venue", (!venue.is_empty()).then_some(venue.clone())), ("abstract", abstract_text.clone())] {
+                let Some(value) = value else { continue };
+                let changed = conn.execute(&format!("UPDATE papers SET {column}=? WHERE id=? AND (trim({column})='' OR {column} IS NULL)"), params![value, paper_id])?;
+                if changed > 0 { out.push(column.to_string()); }
+            }
+            conn.execute("UPDATE papers SET updated_at=? WHERE id=?", params![now_ms(), paper_id])?;
+            out
+        };
+        let _ = fs::remove_file(&tmp);
+        Ok(json!({
+            "status": status, "paper_id": paper_id, "version_id": version_id,
+            "attached": version_id.is_some(), "metadata_filled": filled,
+            "title": pdf_meta.title, "doi": pdf_meta.doi, "arxiv": pdf_meta.arxiv,
+            "paper_title": title, "sha256": sha, "pages": pdf_meta.pages,
+        }))
+    }
+
+    fn attach_pdf_bytes(&self, paper_id: &str, sha: &str, rel: &str, dest: &Path, tmp: &Path, bytes: i64, pages: i64, text: &str) -> Result<()> {
+        anyhow::ensure!(pages > 0, "PDF 没有任何可读取的页面");
+        let intact = dest.is_file() && sha256_file(dest).ok().as_deref() == Some(sha);
+        if !intact {
+            if let Some(parent) = dest.parent() { fs::create_dir_all(parent)?; }
+            if dest.exists() { let _ = fs::remove_file(dest); }
+            fs::rename(tmp, dest)?;
+        }
+        let version_id = Uuid::new_v4().to_string();
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        tx.execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,lang,created_at) VALUES(?,?,?,?,?,?,?,?,?)", params![version_id, paper_id, "source", sha, rel, pages, bytes, "en", now_ms()])?;
+        Self::index_coarse_text(&tx, paper_id, &version_id, text)?;
+        tx.commit()?;
+        Ok(())
     }
 
     // ---- gateway --------------------------------------------------------
@@ -4169,5 +4325,82 @@ mod gateway_tests {
         drop(lib);
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(fake_dir).unwrap();
+    }
+
+    #[test]
+    fn metadata_first_import_attaches_to_an_existing_doi_record() {
+        let (lib, root) = temp_library();
+        lib.conn().execute("INSERT INTO papers(id,title,authors,imported_at,updated_at,doi) VALUES('meta','Metadata Only','',1,1,'10.1000/existing')", []).unwrap();
+        let source = std::env::temp_dir().join(format!("moonlight-meta-pdf-{}", Uuid::new_v4()));
+        fs::create_dir_all(&source).unwrap();
+        let pdf = source.join("paper.pdf");
+        fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../samples/generated/narrow-column.pdf"), &pdf).unwrap();
+        let result = lib.import_pdf_with_metadata(&json!({
+            "path": pdf.to_string_lossy(), "title": "Metadata Only", "authors": "Ada",
+            "year": "2024", "venue": "Venue", "doi": "10.1000/existing"
+        })).unwrap();
+        assert_eq!(result["status"], json!("duplicate_doi"), "{result}");
+        assert_eq!(result["attached"], json!(true), "{result}");
+        assert_eq!(result["paper_id"], json!("meta"));
+        let versions: i64 = lib.conn().query_row("SELECT COUNT(*) FROM versions WHERE paper_id='meta'", [], |r| r.get(0)).unwrap();
+        assert_eq!(versions, 1);
+        let filled: String = lib.conn().query_row("SELECT authors FROM papers WHERE id='meta'", [], |r| r.get(0)).unwrap();
+        assert_eq!(filled, "Ada");
+        drop(lib);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(source).unwrap();
+    }
+
+    #[test]
+    fn same_doi_and_arxiv_versions_attach_to_one_paper() {
+        let (lib, root) = temp_library();
+        let source = std::env::temp_dir().join(format!("moonlight-meta2-{}", Uuid::new_v4()));
+        fs::create_dir_all(&source).unwrap();
+        let first = source.join("a.pdf");
+        let second = source.join("b.pdf");
+        fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../samples/generated/narrow-column.pdf"), &first).unwrap();
+        one_page_pdf(&second);
+        let meta = |path: &std::path::Path, doi: &str, arxiv: &str| json!({
+            "path": path.to_string_lossy(), "title": "Same Paper", "authors": "A",
+            "doi": doi, "arxiv": arxiv
+        });
+        let one = lib.import_pdf_with_metadata(&meta(&first, "10.1000/same2", "2501.1234v1")).unwrap();
+        let two = lib.import_pdf_with_metadata(&meta(&second, "10.1000/same2", "2501.1234v2")).unwrap();
+        assert_eq!(one["paper_id"], two["paper_id"], "same DOI/arXiv must stay one paper: {one} {two}");
+        let papers: i64 = lib.conn().query_row("SELECT COUNT(*) FROM papers", [], |r| r.get(0)).unwrap();
+        assert_eq!(papers, 1);
+        let versions: i64 = lib.conn().query_row("SELECT COUNT(*) FROM versions WHERE kind='source'", [], |r| r.get(0)).unwrap();
+        assert_eq!(versions, 2, "distinct bytes attach as two source versions");
+        let doi: String = lib.conn().query_row("SELECT doi FROM papers", [], |r| r.get(0)).unwrap();
+        assert_eq!(doi, "10.1000/same2");
+        drop(lib);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(source).unwrap();
+    }
+
+    #[test]
+    fn reimport_repairs_a_replaced_managed_pdf_body() {
+        let (lib, root) = temp_library();
+        let source = std::env::temp_dir().join(format!("moonlight-replace-{}", Uuid::new_v4()));
+        fs::create_dir_all(&source).unwrap();
+        let pdf = source.join("paper.pdf");
+        let other = source.join("other.pdf");
+        fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../samples/generated/narrow-column.pdf"), &pdf).unwrap();
+        one_page_pdf(&other);
+        let path = pdf.to_string_lossy().to_string();
+        let first = lib.import_paths(vec![path.clone()]).pop().unwrap();
+        let sha = first["sha256"].as_str().unwrap().to_string();
+        let managed = lib.root().join(format!("files/{sha}.pdf"));
+        assert!(managed.is_file());
+        // Replace the managed content with another valid PDF (same path).
+        fs::copy(&other, &managed).unwrap();
+        assert_ne!(sha256_file(&managed).unwrap(), sha);
+        let again = lib.import_paths(vec![path]).pop().unwrap();
+        assert_eq!(again["status"], json!("imported"), "{again}");
+        assert_eq!(again["repaired"], json!(true), "{again}");
+        assert_eq!(sha256_file(&managed).unwrap(), sha, "intact original restores the bytes");
+        drop(lib);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(source).unwrap();
     }
 }

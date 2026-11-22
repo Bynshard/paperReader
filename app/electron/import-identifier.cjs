@@ -669,6 +669,10 @@ async function completeDuplicateMetadata(callSidecar, paperId, metadata) {
     for (const [key, value] of Object.entries(fields)) {
       if (!current(key)) writable[key] = value;
     }
+    // save_paper requires a title even when only DOI/venue change (DS-07).
+    if (Object.keys(writable).length && !writable.title) {
+      writable.title = current('title') || collapse(metadata?.title) || 'Untitled';
+    }
   } else {
     // Older sidecar: only the identifier fields are idempotent enough to write
     // blind.  This still fixes the empty-DOI reproduction.
@@ -774,11 +778,30 @@ async function importIdentifier({ input, callSidecar, fetchImpl, tmpDir, downloa
    * sidecar `failed` row is an error for this candidate (next one may work).
    */
   async function importCandidate(temporary) {
-    const imported = await callSidecar('import_pdfs', {paths: [temporary]}, IMPORT_TIMEOUT_MS);
-    const first = Array.isArray(imported) ? imported[0] : imported;
+    // DS-04/07/08: the resolved DOI/arXiv identity is passed into the same core
+    // transaction that attaches the PDF, so a wrong body DOI is rejected before
+    // any row exists and same-DOI/arXiv versions attach to one paper.
+    const params = { path: temporary, ...metadataFields(metadata) };
+    let first;
+    try {
+      const imported = await callSidecar('import_pdf_with_metadata', params, IMPORT_TIMEOUT_MS);
+      first = Array.isArray(imported) ? imported[0] : imported;
+    } catch (error) {
+      const message = String(error?.message || error);
+      // Backward compatibility with an older installed core: only an explicitly
+      // unsupported method falls back to the legacy two-step import.
+      if (!/unexpected sidecar call|unknown method|不支持|unsupported methods?/i.test(message)) throw error;
+      const imported = await callSidecar('import_pdfs', {paths: [temporary]}, IMPORT_TIMEOUT_MS);
+      first = Array.isArray(imported) ? imported[0] : imported;
+    }
     if (!first || typeof first !== 'object') throw new Error('导入 PDF 没有返回结果，请重试');
     if (first.status === 'failed') throw new Error(`PDF 入库失败：${first.error || '未知错误'}`);
     if (typeof first.paper_id !== 'string' || !first.paper_id) throw new Error('导入结果缺少论文编号，请重试');
+    // Normalise the core's duplicate_doi/duplicate_arxiv/duplicate_hash names to
+    // the duplicate branch the caller already handles.
+    if (typeof first.status === 'string' && first.status.startsWith('duplicate')) {
+      return {...first, status: 'duplicate'};
+    }
     return first;
   }
 

@@ -1189,7 +1189,9 @@ mod version_tests {
         lib.reload_gateway(&json!({"base_url":upstream,"model":"fixture-model","api_key":"fixture-key"})).unwrap();
         let result = claim_verify(&lib, &json!({"paper_id":"p","claim":"KV cache memory grows with batch size"})).unwrap();
         assert_ne!(result["verdict"], json!("supported"), "no valid evidence can remain 'supported': {result}");
-        assert!(!result["answer"].as_str().unwrap().contains("[999]"), "invalid citation must be stripped: {result}");
+        let visible = result["answer"].as_str().unwrap();
+        assert!(!visible.contains("[999]"), "invalid citation must be stripped: {result}");
+        assert!(!visible.contains("支持") && !visible.contains("一致"), "affirmative claim must not survive without evidence: {result}");
         assert!(result["sources"].as_array().unwrap().is_empty(), "{result}");
         assert!(!result["warnings"].as_array().unwrap().is_empty(), "{result}");
         if let Some(gateway) = lib.gateway() { gateway.shutdown(); }
@@ -1808,10 +1810,14 @@ pub fn claim_verify(lib: &Library, params: &Value) -> Result<Value> {
             verdict = "conditional".to_string();
         }
         if !invalid_numbers.is_empty() {
+            // WIDE-11 retest: keeping the model's “原文明确支持…” sentence next
+            // to a warning still shown a positive claim.  Replace the visible
+            // answer entirely with an honest unable-to-confirm message.
+            answer = "未能在原文中找到模型引用的可核对依据，无法确认该陈述是否成立；请人工核对原文。".to_string();
             warnings.push("没有任何可打开的原文依据，判定已下调，请人工核对".to_string());
         }
     }
-    if !warnings.is_empty() {
+    if !warnings.is_empty() && !answer.is_empty() {
         answer = format!("{}\n\n（{}）", answer.trim(), warnings.join("；"));
     }
     Ok(json!({"verdict": verdict, "answer": answer, "sources": sources, "warnings": warnings}))

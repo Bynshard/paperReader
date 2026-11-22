@@ -751,21 +751,43 @@ pub fn chat_stream_with_role(
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(600))
         .build()?;
-    let resp = client
-        .post(format!("{}/chat/completions", gateway.base_url.trim_end_matches('/')))
-        .bearer_auth(&gateway.token)
-        // Per-request model override (AI panel can use a stronger chat model
-        // than the translation model). The loopback gateway honours it.
-        .header("x-moonlight-model", &gateway.model)
-        .header("x-moonlight-thinking", thinking.as_header())
-        .header("x-moonlight-role", role)
-        .json(&json!({
-            "model": gateway.model,
-            "messages": messages,
-            "temperature": temperature,
-            "stream": true,
-        }))
-        .send()?;
+    // DS-14: `.send()` blocks until the upstream sends response headers, so it
+    // must not sit in the cancellation path.  Move it to a helper thread and
+    // poll `cancel` while waiting; cancelling closes the receiver and drops the
+    // eventual response instead of waiting for a silent upstream.
+    let (response_tx, response_rx) = std::sync::mpsc::channel();
+    let url = format!("{}/chat/completions", gateway.base_url.trim_end_matches('/'));
+    let token = gateway.token.clone();
+    let model = gateway.model.clone();
+    let role = role.to_string();
+    std::thread::spawn(move || {
+        let result = client
+            .post(url)
+            .bearer_auth(token)
+            .header("x-moonlight-model", &model)
+            .header("x-moonlight-thinking", thinking.as_header())
+            .header("x-moonlight-role", &role)
+            .json(&json!({
+                "model": &model,
+                "messages": messages,
+                "temperature": temperature,
+                "stream": true,
+            }))
+            .send();
+        let _ = response_tx.send(result);
+    });
+    let resp = loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(anyhow!("已停止生成"));
+        }
+        match response_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(result) => break result?,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(anyhow!("模型连接已关闭，请重试"));
+            }
+        }
+    };
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().unwrap_or_default();
@@ -2053,6 +2075,34 @@ mod diagnostic_tests {
         };
         assert!(wait(&translation_body).contains("translate-model"));
         assert!(wait(&chat_body).contains("qa-model"));
+        gateway.shutdown();
+        let _ = std::fs::remove_file(&log);
+    }
+
+    #[test]
+    fn cancelling_while_waiting_for_response_headers_returns_promptly() {
+        use std::sync::Arc;
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let port = match server.server_addr() { tiny_http::ListenAddr::IP(addr) => addr.port(), _ => panic!("no ip") };
+        std::thread::spawn(move || {
+            for request in server.incoming_requests() {
+                // Simulate a silent upstream that only sends headers much later.
+                std::thread::sleep(Duration::from_secs(3));
+                let _ = request.respond(Response::from_string("data: [DONE]\n\n").with_header(header("Content-Type", "text/event-stream")));
+                break;
+            }
+        });
+        let log = std::env::temp_dir().join(format!("moonlight-usage-{}.jsonl", uuid::Uuid::new_v4()));
+        let gateway = start_gateway(format!("http://127.0.0.1:{port}/v1"), "test-model".into(), "sk-test".into(), "openai".into(), None, log.clone()).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(100)); flag.store(true, Ordering::SeqCst); });
+        let started = Instant::now();
+        let error = chat_stream(&gateway, vec![json!({"role":"user","content":"hi"})], 0.1, ThinkingMode::Disabled, &cancel, |_, _| {})
+            .unwrap_err().to_string();
+        let elapsed = started.elapsed();
+        assert!(error.contains("已停止生成"), "{error}");
+        assert!(elapsed < Duration::from_millis(1200), "cancel waited for response headers: {elapsed:?}");
         gateway.shutdown();
         let _ = std::fs::remove_file(&log);
     }
