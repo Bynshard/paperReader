@@ -15,7 +15,11 @@ type MoonlightBridge = {
   revealAttachment: (paperId:string,fileId:string) => Promise<void>;
   syncSettings: () => Promise<SyncSettings>;
   configureSync: (input:{profile:SyncProfile;auto_minutes:number}) => Promise<SyncSettings>;
-  saveText: (defaultName: string, text: string) => Promise<{ saved: boolean; path?: string }>;
+  saveText: (defaultName: string, text: string) => Promise<{ saved: boolean; path?: string; download?: boolean }>;
+  /** NOTE-07: the desktop shell asks the renderer to persist live drafts before exit. */
+  onFlushDrafts?: (cb: () => void | Promise<void>) => () => void;
+  /** Called after the renderer finished flushing drafts so the shell may quit. */
+  draftsFlushed?: () => void;
   translationAction?: (action:string,input?:unknown) => Promise<unknown>;
   aiAction?: (action:string,input?:unknown) => Promise<unknown>;
   backup?: (action:string)=>Promise<{cancelled?:boolean;path?:string}>;
@@ -44,6 +48,44 @@ const LAN_TOKEN_KEY = "moonlight-lan-token";
 const RETRY_503_DELAYS_MS = [250, 750] as const;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Read a Blob's text in every environment (jsdom/WebViews lack Blob#text). */
+function readBlobText(blob: Blob): Promise<string> {
+  if (typeof blob.text === "function") return blob.text();
+  return new Promise<string>((resolve, reject) => {
+    try {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result ?? ""));
+      reader.onerror = () => reject(reader.error ?? new Error("无法读取导出内容"));
+      reader.readAsText(blob);
+    } catch (error) {
+      reject(error);
+    }
+  });
+}
+
+/**
+ * PAD-01: `crypto.randomUUID` is missing in non-secure contexts (plain HTTP on
+ * the LAN, an Android WebView).  Every request id must still be a unique
+ * string, otherwise the AI/quick-ask call throws before it reaches the backend.
+ * Prefer the native UUID, fall back to `getRandomValues`, then to time+Math.
+ */
+export function newRequestId(): string {
+  const cryptoApi = typeof globalThis !== "undefined" ? (globalThis as { crypto?: Crypto }).crypto : undefined;
+  try {
+    if (cryptoApi && typeof cryptoApi.randomUUID === "function") return cryptoApi.randomUUID();
+  } catch { /* some environments expose it but throw outside secure contexts */ }
+  const bytes = new Uint8Array(16);
+  try {
+    if (cryptoApi && typeof cryptoApi.getRandomValues === "function") {
+      cryptoApi.getRandomValues(bytes);
+      return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    }
+  } catch { /* fall through to the Math.random path */ }
+  let random = "";
+  for (let i = 0; i < 24; i += 1) random += Math.floor(Math.random() * 16).toString(16);
+  return `req-${Date.now().toString(16)}-${random}`;
+}
 
 /**
  * The pairing token arrives as `?token=…` in the link the desktop shows for
@@ -148,17 +190,59 @@ export function createHttpBridge(): MoonlightBridge {
     };
   };
   const saveText = async (defaultName: string, text: string) => {
-    // A browser cannot write to an arbitrary path; a download is the closest
-    // equivalent and keeps “保存回答/导出” working on the tablet.
-    const href = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
+    // PAD-03: never report success before the payload is really delivered.
+    // A browser cannot write to an arbitrary path, so we first build the Blob
+    // and read it back (proves the content is in the blob the download gets),
+    // then either use the File System Access API (a real file write) or hand a
+    // self-contained URL to the download machinery.  The old code revoked the
+    // blob: URL after 1s; the Android shell's ACTION_VIEW never got the bytes.
+    const name = defaultName || "moonlight.txt";
+    const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+    const delivered = await readBlobText(blob);
+    if (delivered !== text) throw new Error("导出内容生成失败，请重试");
+    const picker = typeof window !== "undefined"
+      ? (window as unknown as { showSaveFilePicker?: (options: { suggestedName: string; types: { description: string; accept: Record<string, string[]> }[] }) => Promise<{ name?: string; createWritable: () => Promise<{ write: (data: Blob) => Promise<void>; close: () => Promise<void> }> }> }).showSaveFilePicker
+      : undefined;
+    if (typeof picker === "function") {
+      const handle = await picker({
+        suggestedName: name,
+        types: [{ description: "文本文件", accept: { "text/plain": [".txt", ".md", ".csv", ".json", ".bib", ".ris"] } }],
+      });
+      const writable = await handle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+      return { saved: true as const, path: handle.name };
+    }
+    // Android WebView cannot resolve a `blob:` URL outside this document, so
+    // embed the bytes in a data: URL there.  Desktop browsers keep the cheap
+    // blob: download path.
+    const userAgent = typeof navigator !== "undefined" ? navigator.userAgent : "";
+    const androidWebView = /Android/i.test(userAgent) && /;\s*wv[);]/i.test(userAgent);
+    let href: string;
+    if (androidWebView && typeof FileReader !== "undefined") {
+      href = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result ?? ""));
+        reader.onerror = () => reject(reader.error ?? new Error("无法读取导出内容"));
+        reader.readAsDataURL(blob);
+      });
+      if (!href.startsWith("data:")) throw new Error("导出内容生成失败，请重试");
+    } else {
+      href = URL.createObjectURL(blob);
+    }
     const anchor = document.createElement("a");
     anchor.href = href;
-    anchor.download = defaultName || "moonlight.txt";
+    anchor.download = name;
+    anchor.rel = "noreferrer";
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
-    setTimeout(() => URL.revokeObjectURL(href), 1000);
-    return { saved: true };
+    // Keep the URL alive long enough for the download manager (and the Android
+    // shell) to consume it; the old 1s revoke could race a real save dialog.
+    if (!androidWebView) setTimeout(() => URL.revokeObjectURL(href), 30_000);
+    // One macrotask: the click has been dispatched before we report success.
+    await sleep(0);
+    return { saved: true as const, download: true as const };
   };
   const desktopOnly = (message: string) => () => Promise.reject(new Error(message));
   /**
@@ -310,7 +394,7 @@ export const api = {
   // the reader UI, and the backend never touches `papers.updated_at` for it.
   setReadingPosition: (paper_id: string, page: number, fraction: number, mode: string) =>
     bridge().call("set_reading_position", { paper_id, page, fraction, mode }) as Promise<{ ok: boolean }>,
-  updatePaper: (id: string, fields: Record<string, unknown>) => bridge().call("update_paper", { paper_id: id, fields }) as Promise<Paper>,
+  updatePaper: (id: string, fields: Record<string, unknown>, expected_updated_at?: number) => bridge().call("update_paper", expected_updated_at === undefined ? { paper_id: id, fields } : { paper_id: id, fields, expected_updated_at }) as Promise<Paper>,
   trash: (id: string) => bridge().call("trash_paper", { paper_id: id }),
   restore: (id: string) => bridge().call("restore_paper", { paper_id: id }),
   purge: (id: string) => bridge().call("purge_paper", { paper_id: id }),
@@ -377,6 +461,10 @@ export const api = {
   zoteroApiImport: (params: Record<string, unknown>) => bridge().call("zotero_api_import", params, 10 * 60 * 1000) as Promise<any>,
   pickPdfs: () => bridge().pickPdfs(),
   saveText: (name: string, text: string) => bridge().saveText(name, text),
+  /** NOTE-07: register the shell's "flush drafts before quit" hook. */
+  onFlushDrafts: (cb: () => void | Promise<void>): (() => void) => bridge().onFlushDrafts?.(cb) ?? (() => undefined),
+  /** Tell the shell the current drafts are persisted (safe to quit). */
+  draftsFlushed: () => bridge().draftsFlushed?.(),
   appInfo: () => bridge().appInfo(),
   onEvent: (cb: (msg: JobEvent | { event: 'import_progress'; completed:number; total:number }) => void) => bridge().onEvent(cb as never),
 };

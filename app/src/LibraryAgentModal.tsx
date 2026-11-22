@@ -22,6 +22,9 @@ export const GOALS: { value: OrganizeGoal; label: string }[] = [
 
 export type PlanRow = { paper_id: string; title: string; before: unknown; after: unknown; reason: string };
 
+/** One failed apply group (AGENT-01: partial success must stay visible/retryable). */
+type ApplyFailure = { ids: string[]; titles: string[]; message: string };
+
 type Props = {
   paperIds: string[];
   papers?: PaperSummary[];
@@ -99,12 +102,17 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
   const [loading, setLoading] = useState(false);
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState("");
+  /** AGENT-01: ids already written by a previous (possibly partial) apply. */
+  const [appliedIds, setAppliedIds] = useState<Set<string>>(new Set());
+  const [failures, setFailures] = useState<ApplyFailure[]>([]);
 
   const selectedRows = useMemo(() => (plan || []).filter((row) => selected.has(row.paper_id)), [plan, selected]);
+  const pendingRows = useMemo(() => selectedRows.filter((row) => !appliedIds.has(row.paper_id)), [selectedRows, appliedIds]);
+  const failedIds = useMemo(() => new Set(failures.flatMap((failure) => failure.ids)), [failures]);
   const busy = loading || applying;
 
   const requestPlan = async (nextGoal: OrganizeGoal = goal) => {
-    setLoading(true); setError(""); setPlan(null); setSelected(new Set());
+    setLoading(true); setError(""); setPlan(null); setSelected(new Set()); setAppliedIds(new Set()); setFailures([]);
     try {
       const result = await api.organizePlan(paperIds, nextGoal);
       const rows = result?.plan || [];
@@ -120,7 +128,7 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
 
   const chooseGoal = (next: OrganizeGoal) => {
     if (busy || next === goal) return;
-    setGoal(next); setPlan(null); setSelected(new Set()); setError("");
+    setGoal(next); setPlan(null); setSelected(new Set()); setError(""); setAppliedIds(new Set()); setFailures([]);
   };
 
   const toggle = (paperId: string, checked: boolean) => {
@@ -131,42 +139,79 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
     });
   };
 
-  const apply = async () => {
-    if (!plan || !selectedRows.length) return;
-    setApplying(true); setError("");
+  /**
+   * AGENT-01: apply group by group and keep whatever succeeded.
+   *
+   * The old loop threw on the first error, so successful groups were silently
+   * discarded, the modal reported total failure, the library was not refreshed
+   * and a retry re-submitted already-applied rows.  Now every group is attempted
+   * independently, applied rows are marked/disabled, failures are listed per
+   * group, and the caller can retry just the failed groups.
+   */
+  const apply = async (rowsToApply?: PlanRow[]) => {
+    const pending = (rowsToApply ?? pendingRows).filter((row) => !appliedIds.has(row.paper_id));
+    if (!pending.length) return;
+    setApplying(true); setError(""); setFailures([]);
     let applied = 0;
+    const nextApplied = new Set<string>();
+    const nextFailures: ApplyFailure[] = [];
     try {
-      // short notes need the row's updated_at for the optimistic lock; the plan
-      // only carries text, so merge the summaries App already has.
-      if (goal === "short_note") {
-        let failed = 0;
-        for (const row of selectedRows) {
-          const after = asRecord(row.after);
-          const text = typeof after?.short_note === "string" ? after.short_note : null;
-          if (text === null) { failed++; continue; }
-          const paper = papers?.find((item) => item.id === row.paper_id);
-          try {
-            if (paper) await api.setShortNote(row.paper_id, text, paper.updated_at);
-            else await api.updatePaper(row.paper_id, { short_note: text });
-            applied++;
-          } catch { failed++; }
-        }
-        if (failed) throw new Error(`${failed} 条速记写入失败`);
-      } else {
-        for (const batch of applyBatches(selectedRows, goal)) {
-          if (goal === "categorize") await api.bulkAssign({ paper_ids: batch.ids, category_id: String(batch.value), tags: [] });
-          else await api.bulkAssign({ paper_ids: batch.ids, tags: batch.value as string[] });
+      const batches = applyBatches(pending, goal);
+      for (const batch of batches) {
+        const rowsInBatch = pending.filter((row) => batch.ids.includes(row.paper_id));
+        try {
+          if (goal === "short_note") {
+            // short notes need the row's updated_at for the optimistic lock; the
+            // plan only carries text, so merge the summaries App already has.
+            const row = rowsInBatch[0]!;
+            const paper = papers?.find((item) => item.id === row.paper_id);
+            if (paper) await api.setShortNote(row.paper_id, String(batch.value), paper.updated_at);
+            else await api.updatePaper(row.paper_id, { short_note: String(batch.value) });
+          } else if (goal === "categorize") {
+            await api.bulkAssign({ paper_ids: batch.ids, category_id: String(batch.value), tags: [] });
+          } else {
+            await api.bulkAssign({ paper_ids: batch.ids, tags: batch.value as string[] });
+          }
+          for (const id of batch.ids) nextApplied.add(id);
           applied += batch.ids.length;
+        } catch (e) {
+          nextFailures.push({ ids: batch.ids, titles: rowsInBatch.map((row) => row.title), message: (e as Error).message || String(e) });
         }
       }
-      await onApplied();
-      onToast?.(`已应用 ${applied} 篇论文的整理变更`);
-      onClose();
     } catch (e) {
-      setError(`应用失败：${(e as Error).message}`);
-    } finally {
-      setApplying(false);
+      // Grouping itself failed (e.g. a plan row lacks the goal field): nothing
+      // from this pending set was written.
+      nextFailures.push({ ids: pending.map((row) => row.paper_id), titles: pending.map((row) => row.title), message: (e as Error).message || String(e) });
     }
+
+    if (applied) {
+      setAppliedIds((current) => new Set([...current, ...nextApplied]));
+      setSelected((current) => {
+        const next = new Set(current);
+        for (const id of nextApplied) next.delete(id);
+        return next;
+      });
+      // The library must reflect everything that was actually written, even if
+      // another group failed afterwards.
+      try { await onApplied(); } catch { /* the refresh is best-effort */ }
+    }
+    setFailures(nextFailures);
+    const failed = nextFailures.reduce((total, failure) => total + failure.ids.length, 0);
+    if (failed) {
+      setError(`部分应用失败：已成功 ${applied} 篇，失败 ${failed} 篇。可只重试失败的分组。`);
+      onToast?.(`已应用 ${applied} 篇，${failed} 篇失败，可重试失败分组`);
+    } else {
+      onToast?.(`已应用 ${applied} 篇论文的整理变更`);
+    }
+    setApplying(false);
+    if (!failed) onClose();
+  };
+
+  /** AGENT-01: retry only the groups that failed last time. */
+  const retryFailed = () => {
+    if (!plan || !failures.length) return;
+    const ids = new Set(failures.flatMap((failure) => failure.ids));
+    void apply(plan.filter((row) => ids.has(row.paper_id)));
   };
 
   const allSelected = !!plan?.length && selected.size === plan.length;
@@ -203,32 +248,46 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
         </div>
 
         {loading && <p className="muted synthesis-loading" role="status">正在读取论文元数据、导读与现有分类…</p>}
-        {error && <p className="error-box" role="alert">{error}</p>}
+        {error && <div className="error-box" role="alert">
+          <p>{error}</p>
+          {failures.length > 0 && <>
+            <ul className="agent-failure-list" aria-label="应用失败分组">
+              {failures.map((failure) => <li key={failure.ids.join(',')}>{failure.titles.join('、')}：{failure.message}</li>)}
+            </ul>
+            <button type="button" className="btn tiny agent-retry-failed" disabled={applying} onClick={retryFailed}>
+              重试失败分组（{failures.reduce((total, failure) => total + failure.ids.length, 0)} 篇）
+            </button>
+          </>}
+        </div>}
 
         {plan && plan.length > 0 && (
           <ul className="agent-plan-list" aria-label="整理变更预览">
-            {plan.map((row) => (
-              <li key={row.paper_id} className={`agent-plan-row ${selected.has(row.paper_id) ? "on" : ""}`}>
-                <input type="checkbox" aria-label={`应用 ${row.title} 的变更`} checked={selected.has(row.paper_id)}
-                  disabled={applying} onChange={(event) => toggle(row.paper_id, event.target.checked)} />
-                <div className="agent-plan-body">
-                  <div className="agent-plan-title">{row.title}</div>
-                  <div className="agent-diff">
-                    <span className="agent-before">当前：{describePlanValue(row.before, categories, tags)}</span>
-                    <span className="agent-arrow" aria-hidden="true">→</span>
-                    <span className="agent-after">计划：{describePlanValue(row.after, categories, tags)}</span>
+            {plan.map((row) => {
+              const done = appliedIds.has(row.paper_id);
+              const failed = failedIds.has(row.paper_id);
+              return (
+                <li key={row.paper_id} className={`agent-plan-row ${selected.has(row.paper_id) ? "on" : ""} ${done ? "applied" : ""} ${failed ? "failed" : ""}`}>
+                  <input type="checkbox" aria-label={`应用 ${row.title} 的变更`} checked={done || selected.has(row.paper_id)}
+                    disabled={applying || done} onChange={(event) => toggle(row.paper_id, event.target.checked)} />
+                  <div className="agent-plan-body">
+                    <div className="agent-plan-title">{row.title}{done && <span className="agent-applied" role="status">已应用</span>}</div>
+                    <div className="agent-diff">
+                      <span className="agent-before">当前：{describePlanValue(row.before, categories, tags)}</span>
+                      <span className="agent-arrow" aria-hidden="true">→</span>
+                      <span className="agent-after">计划：{describePlanValue(row.after, categories, tags)}</span>
+                    </div>
+                    {row.reason && <div className="agent-reason">理由：{row.reason}</div>}
                   </div>
-                  {row.reason && <div className="agent-reason">理由：{row.reason}</div>}
-                </div>
-              </li>
-            ))}
+                </li>
+              );
+            })}
           </ul>
         )}
 
         <div className="modal-actions">
-          <span className="muted small agent-count">已选 {selected.size} / {plan?.length ?? 0} 条</span>
+          <span className="muted small agent-count">已选 {selected.size} / {plan?.length ?? 0} 条{appliedIds.size ? ` · 已应用 ${appliedIds.size} 条` : ""}</span>
           <button type="button" className="btn" disabled={applying} onClick={onClose}>取消</button>
-          <button type="button" className="btn primary" disabled={busy || !selectedRows.length} onClick={() => void apply()}>
+          <button type="button" className="btn primary" disabled={busy || !pendingRows.length} onClick={() => void apply()}>
             <Check size={14} />{applying ? "正在应用…" : "应用已选变更"}
           </button>
         </div>

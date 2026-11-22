@@ -41,16 +41,17 @@ try{
  report.steps.push('Native file chooser, import, metadata, notes and tags');
  await page.locator('.paper-title').dblclick();await page.locator('.pane-source canvas[data-rendered="true"]').first().waitFor();report.steps.push('PDF.js renders through file protocol and native IPC');
  // Forced OCR also verifies the bundled worker, local protocol, WASM and languages.
- await page.getByRole('button',{name:'更多解析选项',exact:true}).click();
- await page.getByRole('button',{name:'OCR 当前页',exact:true}).click();
- await page.getByText('解析完成；空白页或无法识别的页面可能没有正文',{exact:true}).waitFor({timeout:150000});
+ // The current reader keeps the parsing capsule collapsed; the OCR entry now
+ // lives under “⋯ 更多工具” (aria-label) instead of the old parse-options menu.
+ await page.getByRole('button',{name:'更多工具',exact:true}).first().click();
+ await page.getByRole('button',{name:'强制 OCR 当前页',exact:true}).first().click();
+ await page.locator('.textLayer span[data-ocr="true"]').first().waitFor({timeout:150000});
  const ocr=await page.evaluate(async()=>{
    const papers=await window.moonlight.call('list_papers');
    const paper=await window.moonlight.call('get_paper',{paper_id:papers[0].id});
    return window.moonlight.call('blocks',{paper_id:paper.id,version_id:paper.versions.find(v=>v.kind==='source').id,page:0});
  });
  assert(ocr.some(b=>b.kind==='ocr'&&/attention/i.test(b.text)));
- await page.locator('.textLayer span[data-ocr="true"]').first().waitFor();
  report.steps.push('Bundled offline OCR renders a selectable text layer and persists recognized evidence');
  // Uses the bundled official App Server, reads its isolated signed-out account only.
  // Never opens OAuth or sends a paper/model request in CI.

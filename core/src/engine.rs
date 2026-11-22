@@ -681,6 +681,12 @@ fn log_chat(log_path: &Path, status: u16, started: Instant, usage: Value, stream
 /// `thinking` is carried in `x-moonlight-thinking` so the loopback gateway can
 /// pick the dialect/thinking per request; it is never stored globally.
 pub fn chat(gateway: &Gateway, messages: Vec<Value>, temperature: f64, thinking: ThinkingMode) -> Result<String> {
+    chat_with_role(gateway, messages, temperature, thinking, "chat")
+}
+
+/// AI-01: the caller declares the role explicitly so selection translation can
+/// never be routed to the Q&A endpoint (and vice versa).
+pub fn chat_with_role(gateway: &Gateway, messages: Vec<Value>, temperature: f64, thinking: ThinkingMode, role: &str) -> Result<String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(300))
         .build()?;
@@ -691,7 +697,7 @@ pub fn chat(gateway: &Gateway, messages: Vec<Value>, temperature: f64, thinking:
         // than the translation model). The loopback gateway honours it.
         .header("x-moonlight-model", &gateway.model)
         .header("x-moonlight-thinking", thinking.as_header())
-        .header("x-moonlight-role", "chat")
+        .header("x-moonlight-role", role)
         .json(&json!({
             "model": gateway.model,
             "messages": messages,
@@ -728,6 +734,18 @@ pub fn chat_stream(
     temperature: f64,
     thinking: ThinkingMode,
     cancel: &AtomicBool,
+    on_delta: impl FnMut(&str, &str),
+) -> Result<StreamOutput> {
+    chat_stream_with_role(gateway, messages, temperature, thinking, cancel, "chat", on_delta)
+}
+
+pub fn chat_stream_with_role(
+    gateway: &Gateway,
+    messages: Vec<Value>,
+    temperature: f64,
+    thinking: ThinkingMode,
+    cancel: &AtomicBool,
+    role: &str,
     mut on_delta: impl FnMut(&str, &str),
 ) -> Result<StreamOutput> {
     let client = reqwest::blocking::Client::builder()
@@ -740,7 +758,7 @@ pub fn chat_stream(
         // than the translation model). The loopback gateway honours it.
         .header("x-moonlight-model", &gateway.model)
         .header("x-moonlight-thinking", thinking.as_header())
-        .header("x-moonlight-role", "chat")
+        .header("x-moonlight-role", role)
         .json(&json!({
             "model": gateway.model,
             "messages": messages,
@@ -753,18 +771,32 @@ pub fn chat_stream(
         let text = resp.text().unwrap_or_default();
         return Err(anyhow!("model error {}: {}", status, text));
     }
+    // AI-04: read the SSE body on a helper thread so a silent upstream cannot
+    // block cancellation until the next token arrives.
+    let (sender, receiver) = std::sync::mpsc::channel::<Result<String>>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(resp).lines() {
+            if sender.send(line.map_err(|error| anyhow!(error))).is_err() { break; }
+        }
+    });
     let mut output = StreamOutput::default();
-    for line in BufReader::new(resp).lines() {
+    let mut finished = false;
+    loop {
         if cancel.load(Ordering::SeqCst) {
             return Err(anyhow!("已停止生成"));
         }
-        let line = line?;
+        let line = match receiver.recv_timeout(Duration::from_millis(200)) {
+            Ok(line) => line?,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         let Some(data) = line.trim().strip_prefix("data:") else { continue };
         let data = data.trim();
         if data.is_empty() {
             continue;
         }
         if data == "[DONE]" {
+            finished = true;
             break;
         }
         let Ok(chunk) = serde_json::from_str::<Value>(data) else { continue };
@@ -788,6 +820,9 @@ pub fn chat_stream(
         if changed {
             on_delta(&output.answer, &output.reasoning);
         }
+    }
+    if !finished && !output.answer.is_empty() {
+        return Err(anyhow!("模型流式响应未正常结束（缺少结束标记），本轮回答未保存，请重试"));
     }
     Ok(output)
 }
@@ -1977,6 +2012,47 @@ mod diagnostic_tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(log_text.contains("\"stream\":true"), "{log_text}");
+        gateway.shutdown();
+        let _ = std::fs::remove_file(&log);
+    }
+
+    #[test]
+    fn incomplete_stream_without_done_is_an_error() {
+        let upstream = mock_sse_upstream("data: {\"choices\":[{\"delta\":{\"content\":\"半句\"}}]}\n\n");
+        let log = std::env::temp_dir().join(format!("moonlight-usage-{}.jsonl", uuid::Uuid::new_v4()));
+        let gateway = start_gateway(upstream, "test-model".into(), "sk-test".into(), "openai".into(), None, log.clone()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let error = chat_stream(&gateway, vec![json!({"role":"user","content":"hi"})], 0.1, ThinkingMode::Disabled, &cancel, |_, _| {})
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("未正常结束"), "{error}");
+        gateway.shutdown();
+        let _ = std::fs::remove_file(&log);
+    }
+
+    #[test]
+    fn translate_role_uses_the_translation_endpoint_and_chat_uses_the_override() {
+        let (translation_url, translation_body) = mock_capturing_upstream("{\"choices\":[{\"message\":{\"content\":\"translated\"}}]}");
+        let (chat_url, chat_body) = mock_capturing_upstream("{\"choices\":[{\"message\":{\"content\":\"answered\"}}]}");
+        let log = std::env::temp_dir().join(format!("moonlight-usage-{}.jsonl", uuid::Uuid::new_v4()));
+        let qa_route = ChatRoute { upstream: chat_url, model: "qa-model".into(), api_key: "qa-key".into(), preset: "openai".into() };
+        let gateway = start_gateway(translation_url, "translate-model".into(), "sk-test".into(), "openai".into(), Some(qa_route), log.clone()).unwrap();
+        assert_eq!(
+            chat_with_role(&gateway, vec![json!({"role":"user","content":"translate me"})], 0.0, ThinkingMode::Disabled, "translate").unwrap(),
+            "translated"
+        );
+        assert_eq!(chat(&gateway, vec![json!({"role":"user","content":"answer me"})], 0.0, ThinkingMode::Disabled).unwrap(), "answered");
+        let wait = |slot: &Arc<std::sync::Mutex<String>>| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let text = slot.lock().unwrap().clone();
+                if !text.is_empty() { return text; }
+                assert!(Instant::now() < deadline, "upstream never received the request");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        assert!(wait(&translation_body).contains("translate-model"));
+        assert!(wait(&chat_body).contains("qa-model"));
         gateway.shutdown();
         let _ = std::fs::remove_file(&log);
     }

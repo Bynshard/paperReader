@@ -80,6 +80,8 @@ export default function App() {
   const [importProgress, setImportProgress] = useState<string>();
   const [toast, setToast] = useState<string | null>(null);
   const [info, setInfo] = useState<AppInfo | null>(null);
+  /** PAD-02: why `app_info` failed (e.g. browser opened without a pairing token). */
+  const [appInfoError, setAppInfoError] = useState("");
   const [showSettings, setShowSettings] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
   const [editPaper, setEditPaper] = useState<Paper | null>(null);
@@ -183,6 +185,17 @@ export default function App() {
   }, [syncQuery.data, refreshCloud]);
   const papers = pageQuery.data?.items || [];
   const taxonomy = taxQuery.data || { categories: [], tags: [] };
+  /**
+   * PAD-02: the browser/LAN build reports `headless: true` from `app_info`; a
+   * browser without a pairing token fails `app_info` (and the page query) with
+   * 尚未配对.  Both clients cannot open a local file / directory chooser, so the
+   * desktop-only import entry must not be rendered there.
+   */
+  const pairingError = [appInfoError, pageQuery.error?.message]
+    .find((message): message is string => !!message && /尚未配对|配对已失效/.test(message));
+  const unpaired = !!pairingError;
+  const browserMode = info?.headless === true;
+  const localImport = !browserMode && !unpaired;
   useEffect(() => {
     if (pageQuery.data && offset >= pageQuery.data.total && offset > 0) setOffset(Math.max(0, Math.floor((pageQuery.data.total - 1) / 100) * 100));
   }, [pageQuery.data, offset]);
@@ -245,7 +258,7 @@ export default function App() {
   }), [client, refreshCloud]);
 
   useEffect(() => { const timer = setTimeout(() => { setSearch(query); setOffset(0); }, 200); return () => clearTimeout(timer); }, [query]);
-  useEffect(() => { api.appInfo().then(setInfo).catch(() => undefined); }, []);
+  useEffect(() => { api.appInfo().then((value) => { setInfo(value); setAppInfoError(""); }).catch((e) => setAppInfoError(String((e as Error)?.message || e))); }, []);
   useEffect(() => { const timer = setTimeout(() => setToast(null), 3200); return () => clearTimeout(timer); }, [toast]);
   useEffect(() => {
     if (!navOpen) return;
@@ -325,13 +338,20 @@ export default function App() {
     }
   };
 
-  /** After an import, quietly complete venue/year/abstract for DOI/arXiv papers. */
+  /** After an import, quietly complete venue/year/abstract for verified DOI/arXiv papers. */
   const backfillMetadata = useCallback(async (ids: string[]) => {
     const missing: string[] = [];
     for (const id of ids) {
       try {
         const paper = await api.getPaper(id);
-        if ((paper.doi || paper.arxiv) && (!paper.venue || !paper.year || !paper.abstract)) missing.push(id);
+        const hasDoi = typeof paper.doi === "string" && paper.doi.trim().length > 0;
+        const hasArxiv = typeof paper.arxiv === "string" && paper.arxiv.trim().length > 0;
+        // LOCAL-03: a DOI scraped from the references section is not this
+        // paper's identifier. Never send an unverified DOI to the online
+        // registry (the backend must mark it verified, or say it came from
+        // metadata rather than references).
+        if (hasDoi && !doiIsTrusted(paper)) continue;
+        if ((hasDoi || hasArxiv) && (!paper.venue || !paper.year || !paper.abstract)) missing.push(id);
       } catch { /* a deleted/unreadable row must not break the import */ }
     }
     if (!missing.length) return;
@@ -556,9 +576,9 @@ export default function App() {
 
   return (
     <div className={`app ${reading ? "is-reading" : ""} ${dragActive ? "dragging" : ""}`}
-      onDragOver={(event) => { event.preventDefault(); if (event.dataTransfer?.types?.includes("Files")) setDragActive(true); }}
+      onDragOver={(event) => { if (!localImport) return; event.preventDefault(); if (event.dataTransfer?.types?.includes("Files")) setDragActive(true); }}
       onDragLeave={(event) => { if (event.currentTarget === event.target) setDragActive(false); }}
-      onDrop={(event) => { event.preventDefault(); setDragActive(false); void importDropped(event.dataTransfer?.files ?? null); }}>
+      onDrop={(event) => { event.preventDefault(); setDragActive(false); if (localImport) void importDropped(event.dataTransfer?.files ?? null); }}>
       <aside className={`sidebar ${reading ? "reader-mode" : ""} ${navOpen ? "open" : ""}`} aria-label="论文库导航">
         <div className="brand">
           <span className="brand-mark"><Moon size={22} /></span>
@@ -652,6 +672,7 @@ export default function App() {
                 trashed={filter.kind === "trash"}
                 onImported={(message) => { setToast(message); void reload(); }}
                 importing={importing} importProgress={importProgress}
+                localImport={localImport}
               />
               {inspect && <Inspector paper={inspect.paper} loading={inspect.loading} error={inspect.error} categories={taxonomy.categories} onClose={() => { inspectRequest.current++; setInspect(null); }} onOpen={(paper) => void open(paper)} onSaved={updatePaper} onToast={setToast} />}
             </div>
@@ -668,7 +689,10 @@ export default function App() {
         </div>
       </main>
 
-      {showTasks && <TaskCenter onClose={() => setShowTasks(false)} onOpen={(id) => { void api.getPaper(id).then((paper) => { openTab(paper); setShowTasks(false); }).catch((e) => setToast(e.message)); }} />}
+      {showTasks && <TaskCenter onClose={() => setShowTasks(false)}
+        onOpen={(id) => { void api.getPaper(id).then((paper) => { openTab(paper); setShowTasks(false); }).catch((e) => setToast(e.message)); }}
+        onOpenSettings={(tab) => { setShowTasks(false); openSettings(tab === "ai" ? "ai" : "translation"); }}
+        onPickBabeldoc={() => { setShowTasks(false); openSettings("translation"); }} />}
       {showFolders && <FolderManager items={taxonomy.categories} onChanged={reload} onClose={() => setShowFolders(false)} />}
       {showTags && <TagManager tags={taxonomy.tags} onChanged={reload} onClose={() => setShowTags(false)} />}
       {organizeIds && <OrganizePapers ids={organizeIds} categories={taxonomy.categories} tags={taxonomy.tags} onSaved={reload} onClose={() => setOrganizeIds(null)} />}
@@ -744,6 +768,27 @@ export default function App() {
       {showSettings && <SettingsModal info={info} initialTab={settingsTab} onClose={() => setShowSettings(false)} onChanged={refreshCloud} onOpenPaper={(paper) => { setShowSettings(false); void open(paper); }} />}
     </div>
   );
+}
+
+/**
+ * LOCAL-03: may this DOI be used for an online metadata lookup?
+ *
+ * The backend is expected to expose either a boolean verification flag or the
+ * provenance of the identifier.  A DOI extracted only from the references
+ * section must never reach Crossref, so absent provenance means "unverified".
+ */
+function doiIsTrusted(paper: Paper): boolean {
+  const record = paper as Paper & {
+    is_doi_verified?: boolean;
+    doi_verified?: boolean;
+    doi_source?: string;
+    identifier_source?: string;
+  };
+  if (typeof record.is_doi_verified === "boolean") return record.is_doi_verified;
+  if (typeof record.doi_verified === "boolean") return record.doi_verified;
+  const source = String(record.doi_source ?? record.identifier_source ?? "").toLowerCase();
+  if (!source) return false;
+  return !/reference|bibliograph|citation/.test(source);
 }
 
 /** Clipboard write with a legacy fallback for LAN/PWA contexts without the async API. */

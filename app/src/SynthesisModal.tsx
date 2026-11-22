@@ -42,7 +42,11 @@ export function normalizeMatrix(input: SynthesisMatrix): SynthesisMatrix {
   return { dimensions, rows };
 }
 
-const pageSuffix = (cell?: MatrixCell) => cell?.page != null ? ` [p.${cell.page + 1}]` : "";
+/**
+ * SYN-01: the core returns the *actual* 1-based page, so the UI must render it
+ * verbatim and jump to the same value — no client-side +1.
+ */
+const pageSuffix = (cell?: MatrixCell) => cell?.page != null ? ` [p.${cell.page}]` : "";
 const cellText = (cell?: MatrixCell) => `${cell?.text ?? ""}${pageSuffix(cell)}`.trim();
 const escapeMarkdown = (text: string) => text.replace(/\|/g, "\\|").replace(/\r?\n/g, "<br>");
 const csvField = (text: string) => /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
@@ -182,9 +186,9 @@ export default function SynthesisModal({ paperIds, mode = "matrix", onOpenPaper,
                           <textarea aria-label={`${row.title} · ${dimension}`} rows={3} value={cell?.text ?? ""}
                             onChange={(event) => editCell(row.paper_id, dimension, event.target.value)} />
                           {cell?.page != null && (
-                            <button type="button" className="cell-page" title={`打开原文第 ${cell.page + 1} 页`}
-                              aria-label={`打开 ${row.title} 第 ${cell.page + 1} 页`}
-                              onClick={() => onOpenPaper(row.paper_id, cell.page! + 1)}>[p.{cell.page + 1}]</button>
+                            <button type="button" className="cell-page" title={`打开原文第 ${cell.page} 页`}
+                              aria-label={`打开 ${row.title} 第 ${cell.page} 页`}
+                              onClick={() => onOpenPaper(row.paper_id, cell.page!)}>[p.{cell.page}]</button>
                           )}
                         </td>
                       );

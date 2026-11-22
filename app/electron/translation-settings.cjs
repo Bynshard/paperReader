@@ -277,21 +277,41 @@ function createTranslationSettings({file, safeStorage, env = process.env, call})
    */
   function gatewayParams(source) {
     const cfg = source || current;
+    // AI-01: the primary endpoint of the sidecar gateway is ALWAYS the resolved
+    // 文档翻译 preset — never the 1-Key form and never the QA preset.  The chat
+    // override travels separately in `chat_*`, so a two-endpoint configuration
+    // cannot swap translation and Q&A after startup or a hot reload.
+    const translation = translationEndpoint(cfg);
     const qa = (Array.isArray(cfg.presets) ? cfg.presets : []).find((preset) => preset.id === cfg.qa_preset_id) || null;
     return {
-      base_url: cfg.base_url,
-      model: cfg.model,
-      api_key: cfg.api_key,
+      base_url: translation.base_url,
+      model: translation.model,
+      api_key: translation.api_key,
       qps: cfg.qps,
       babeldoc: cfg.babeldoc,
-      provider_preset: cfg.provider_preset,
+      provider_preset: translation.provider_preset,
       chat_thinking: cfg.chat_thinking,
       translation_preset_id: cfg.translation_preset_id,
       qa_preset_id: cfg.qa_preset_id,
-      chat_upstream: qa ? qa.base_url : cfg.base_url,
-      chat_model: qa ? qa.model : cfg.model,
-      chat_api_key: qa ? resolvedPresetKey(qa, cfg) : cfg.api_key,
-      chat_preset: qa ? qa.provider_preset : cfg.provider_preset,
+      chat_upstream: qa ? qa.base_url : translation.base_url,
+      chat_model: qa ? qa.model : translation.model,
+      chat_api_key: qa ? resolvedPresetKey(qa, cfg) : translation.api_key,
+      chat_preset: qa ? qa.provider_preset : translation.provider_preset,
+    };
+  }
+  /** The resolved 文档翻译 endpoint used by `reload_gateway` and the env. */
+  function translationEndpoint(cfg) {
+    const preset = (Array.isArray(cfg.presets) ? cfg.presets : []).find((entry) => entry.id === cfg.translation_preset_id) || null;
+    if (!preset) {
+      return {base_url: cfg.base_url, model: cfg.model, api_key: cfg.api_key, provider_preset: cfg.provider_preset};
+    }
+    return {
+      base_url: preset.base_url,
+      model: preset.model,
+      // Same-origin presets inherit the main key; a preset with its own key
+      // keeps it, and the main key is only a fallback for legacy files.
+      api_key: resolvedPresetKey(preset, cfg) || cfg.api_key,
+      provider_preset: preset.provider_preset,
     };
   }
   // Push a freshly saved configuration into the running sidecar so the very
@@ -511,17 +531,26 @@ function createTranslationSettings({file, safeStorage, env = process.env, call})
   const settings = {
     summary,
     gatewayParams: () => gatewayParams(current),
-    environment(){return {
-      ...(current.base_url?{MOONLIGHT_UPSTREAM:current.base_url}:{}),
-      ...(current.model?{MOONLIGHT_MODEL:current.model}:{}),
-      ...(current.api_key?{MOONLIGHT_UPSTREAM_KEY:current.api_key}:{}),
-      ...(current.babeldoc?{MOONLIGHT_BABELDOC_BIN:current.babeldoc}:{}),
-      // The sidecar resolves the wire dialect from this preset.  Without it a
-      // restarted app fell back to "deepseek" and injected `thinking` into
-      // saved OpenAI/relay/Ollama endpoints (G1 regression, Batch G4 fix).
-      ...(current.provider_preset?{MOONLIGHT_PRESET:current.provider_preset}:{}),
-      MOONLIGHT_QPS:String(current.qps),
-    };},
+    environment(){
+      // AI-01 config half: the child-process environment is ONLY the resolved
+      // 文档翻译 endpoint.  A chat override must never leak into
+      // MOONLIGHT_UPSTREAM (that is exactly how划词翻译 was sent to the Q&A
+      // endpoint, and how a restart sent Q&A to the translation endpoint): the
+      // override is delivered exclusively through `gatewayParams().chat_*` and
+      // `reload_gateway`.
+      const translation=translationEndpoint(current);
+      return {
+        ...(translation.base_url?{MOONLIGHT_UPSTREAM:translation.base_url}:{}),
+        ...(translation.model?{MOONLIGHT_MODEL:translation.model}:{}),
+        ...(translation.api_key?{MOONLIGHT_UPSTREAM_KEY:translation.api_key}:{}),
+        ...(current.babeldoc?{MOONLIGHT_BABELDOC_BIN:current.babeldoc}:{}),
+        // The sidecar resolves the wire dialect from this preset.  Without it a
+        // restarted app fell back to "deepseek" and injected `thinking` into
+        // saved OpenAI/relay/Ollama endpoints (G1 regression, Batch G4 fix).
+        ...(translation.provider_preset?{MOONLIGHT_PRESET:translation.provider_preset}:{}),
+        MOONLIGHT_QPS:String(current.qps),
+      };
+    },
     async load(){
       try {
         const saved=JSON.parse(await fs.readFile(file,'utf8'));

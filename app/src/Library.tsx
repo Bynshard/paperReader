@@ -78,6 +78,12 @@ type Props = {
   onTranslateQuick?: (p: PaperSummary) => void;
   onExportTranslated?: (p: PaperSummary) => void;
   onReveal?: (p: PaperSummary) => void;
+  /**
+   * PAD-02: false in the browser/LAN (headless) client and on an unpaired view,
+   * where the desktop file picker / Zotero directory chooser cannot work.
+   * Default true so desktop and existing embeddings keep the import entry.
+   */
+  localImport?: boolean;
 };
 
 const columnsKey = "moonlight-library-columns-v1";
@@ -102,6 +108,8 @@ const PRESETS: Record<string, Record<string, boolean>> = {
 export default function Library(props: Props) {
   const { papers, total, loading, error, sort, onSort, offset, pageSize, onOffset, query, onQuery, onOpen, onInspect, inspectedId, onCloseInspect, onImport, onImportBibliography, onImported, onZotero, onToggleFavorite, onTrash, onRestore, onPurge, onExport, onCopyCitation, onBulkExport, onEdit, onOrganize, onSynthesize, onAgent, onShortNote, onRefreshCitations, onTag, onCycleStatus, onMarkMany, onTranslateMany, onTrashMany, onRestoreMany, onPurgeMany, onEmptyTrash, trashed, importing, importProgress } = props;
   const { filterKind, onFilter, appInfo, onConfigureApiKey, jobProgress } = props;
+  /** PAD-02: browser/LAN/unpaired clients must not offer the desktop-only picker. */
+  const localImport = props.localImport !== false;
   const [view, setView] = useState<"table" | "cards">(() => { try { return localStorage.getItem("moonlight-library-view-v1") === "cards" ? "cards" : "table"; } catch { return "table"; } });
   useEffect(() => { try { localStorage.setItem("moonlight-library-view-v1", view); } catch { /* ignore */ } }, [view]);
   const initial = useMemo(initialPrefs, []);
@@ -282,9 +290,9 @@ export default function Library(props: Props) {
           <option value="citations">引用量（从高到低）</option>
         </select>
         <div className="library-actions">
-          <button ref={importButton} className="btn primary import-button" aria-label="导入论文" aria-haspopup="menu" aria-expanded={!!importMenu} disabled={importing} onClick={() => setImportMenu(anchorOf(importButton.current))}>
+          {localImport && <button ref={importButton} className="btn primary import-button" aria-label="导入论文" aria-haspopup="menu" aria-expanded={!!importMenu} disabled={importing} onClick={() => setImportMenu(anchorOf(importButton.current))}>
             <Upload size={15} /><span>{importing ? `导入中${importProgress ? ` ${importProgress}` : "…"}` : "导入"}</span><ChevronDown size={14} />
-          </button>
+          </button>}
           <div className="segmented" aria-label="论文展示方式">
             <button aria-label="表格" aria-pressed={view === "table"} className={view === "table" ? "on" : ""} onClick={() => setView("table")} title="表格视图"><Table2 size={16} /></button>
             <button aria-label="卡片" aria-pressed={view === "cards"} className={view === "cards" ? "on" : ""} onClick={() => setView("cards")} title="卡片视图"><LayoutGrid size={16} /></button>
@@ -302,7 +310,7 @@ export default function Library(props: Props) {
         </div>
       )}
 
-      {importMenu && <FloatingLayer x={importMenu.x} y={importMenu.y} onClose={() => setImportMenu(null)} ignore={importButton} className="menu library-menu" label="导入方式">
+      {localImport && importMenu && <FloatingLayer x={importMenu.x} y={importMenu.y} onClose={() => setImportMenu(null)} ignore={importButton} className="menu library-menu" label="导入方式">
         <button onClick={() => { setImportMenu(null); onImport(); }}><Upload size={15} />导入本地 PDF</button>
         <button onClick={() => { setImportMenu(null); onZotero(); }}>从 Zotero 导入</button>
         <button onClick={() => { setImportMenu(null); setIdentifierOpen(true); }}>通过 DOI / arXiv 导入</button>
@@ -310,9 +318,9 @@ export default function Library(props: Props) {
       </FloatingLayer>}
 
       {/* FEAT-UX-04: hidden picker; the text is parsed by the Rust importer. */}
-      <input ref={bibliographyInput} type="file" accept=".bib,.ris" className="sr-only" tabIndex={-1}
+      {localImport && <input ref={bibliographyInput} type="file" accept=".bib,.ris" className="sr-only" tabIndex={-1}
         aria-label="导入 BibTeX / RIS 文献清单"
-        onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ""; void importBibliographyFile(file); }} />
+        onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ""; void importBibliographyFile(file); }} />}
 
       {columnsMenu && <FloatingLayer x={columnsMenu.x} y={columnsMenu.y} onClose={() => setColumnsMenu(null)} ignore={columnsButton} className="menu library-menu column-menu" label="显示列">
         <div className="menu-head">显示列</div>
@@ -349,11 +357,11 @@ export default function Library(props: Props) {
               <div className="step-body">
                 <h3>导入第一篇论文</h3>
                 <p>PDF 拖进窗口即可导入，也可以粘贴 DOI / arXiv，或从 Zotero 迁移已有的分类与标签。</p>
-                <div className="step-actions">
+                {localImport ? <div className="step-actions">
                   <button className="btn tiny" onClick={onImport}><Upload size={14} />拖入或选择 PDF</button>
                   <button className="btn tiny" onClick={() => setIdentifierOpen(true)}>粘贴 DOI 或 arXiv</button>
                   <button className="btn tiny" onClick={onZotero}>从 Zotero 迁移</button>
-                </div>
+                </div> : <p className="remote-import-hint">伴读端不能打开本机文件选择器：请在桌面端导入 PDF，论文会自动出现在局域网论文库中。</p>}
               </div>
             </li>
             <li className="onboarding-step">
@@ -372,14 +380,16 @@ export default function Library(props: Props) {
               </div>
             </li>
           </ol>
-          <button className="btn primary onboarding-cta" onClick={onImport}><Upload size={15} />导入 PDF</button>
+          {localImport && <button className="btn primary onboarding-cta" onClick={onImport}><Upload size={15} />导入 PDF</button>}
         </section>
       ) : papers.length === 0 ? (
         <div className="empty">
           <div className="empty-icon"><Inbox size={44} /></div>
           <h2>{loading ? "正在加载论文…" : query ? "没有匹配的论文" : "当前分类没有论文"}</h2>
           <p>导入 PDF 后即可离线阅读；翻译、解释与问答按需调用已配置的模型。</p>
-          <button className="btn primary" aria-label="导入 PDF" onClick={onImport}><Upload size={15} />导入 PDF</button>
+          {localImport
+            ? <button className="btn primary" aria-label="导入 PDF" onClick={onImport}><Upload size={15} />导入 PDF</button>
+            : <p className="remote-import-hint">伴读端不能打开本机文件选择器，请在桌面端导入 PDF。</p>}
         </div>
       ) : view === "table" ? (
         <PaperTable {...tableActions} papers={papers} total={total} offset={offset} query={query} sort={sort} selected={selected} inspectedId={inspectedId}

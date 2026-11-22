@@ -2,6 +2,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
   <uses-permission android:name="android.permission.INTERNET" />
+  <!-- Only needed to write blob: exports into Downloads on Android 8–9;
+       Android 10+ uses scoped MediaStore.Downloads without a permission. -->
+  <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
 
   <application
     android:allowBackup="true"

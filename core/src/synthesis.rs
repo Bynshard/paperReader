@@ -28,7 +28,8 @@ pub const DEFAULT_DIMENSIONS: [&str; 5] = [
 const MIN_PAPERS: usize = 2;
 const MAX_PAPERS: usize = 20;
 const MAX_DIMENSIONS: usize = 12;
-const MAX_DIMENSION_CHARS: usize = 40;
+// SYN-02: a cross-paper question may be a full sentence; only absurd input is capped.
+const MAX_DIMENSION_CHARS: usize = 2000;
 /// Up to this many evidence excerpts per paper are offered to the model.
 const MAX_EXCERPTS: usize = 4;
 /// Hard ceiling for the assembled user prompt (spec: 48k chars).

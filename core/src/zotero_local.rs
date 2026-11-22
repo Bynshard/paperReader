@@ -184,6 +184,8 @@ struct ContextData<'a> {
 struct PreparedAnnotation {
     key: String, library: i64, page: i64, rects: Vec<Value>,
     quote: String, comment: String, color: String,
+    /// ZOT-03: highlight / underline / strikeout survive the migration.
+    style: String,
 }
 
 /// One attachment after hashing/copying/page-counting.  `created` lists the
@@ -250,16 +252,18 @@ impl ContextData<'_> {
                 let is_pdf=a.mime.contains("pdf") || path.extension().is_some_and(|s|s.eq_ignore_ascii_case("pdf"));
                 file.sha=Some(sha.clone());file.is_pdf=is_pdf;
                 if is_pdf {pdf_count+=1;if first_pdf {first_pdf_sha=Some(sha.clone());first_pdf=false;}}
-                let stored=if self.copy {
-                    if is_pdf {self.store_pdf(path,&sha,&mut file.created)?}
-                    else {self.store_attachment(library,a,path,&sha,&mut file.created)?}
-                } else {path.canonicalize()?.to_string_lossy().to_string()};
-                file.status=if self.copy {"copied"} else {"linked"};file.stored=Some(stored);
+                // ZOT-02: validate/decode the PDF BEFORE copying it into the
+                // managed directory, otherwise a corrupt file leaves an orphan.
                 if is_pdf {
                     file.pages=Some(crate::pdfmeta::page_count(path).with_context(||format!("invalid PDF {}",path.display()))?);
                     file.bytes=Some(fs::metadata(path)?.len() as i64);
                     if self.annotations {file.annotations=self.prepare_annotations(a,path,&mut warnings)?;}
                 }
+                let stored=if self.copy {
+                    if is_pdf {self.store_pdf(path,&sha,&mut file.created)?}
+                    else {self.store_attachment(library,a,path,&sha,&mut file.created)?}
+                } else {path.canonicalize()?.to_string_lossy().to_string()};
+                file.status=if self.copy {"copied"} else {"linked"};file.stored=Some(stored);
             } else {
                 missing.push(json!({"item":key,"attachment":a.key,"path":a.raw,"reason":if a.raw.as_deref().is_some_and(|s|s.starts_with("attachments:")) && self.base.is_none(){"linked_base_directory_required"}else{"not_available_locally"}}));
             }
@@ -314,9 +318,14 @@ impl ContextData<'_> {
         let mut geometry=None;
         while let Some(row)=rows.next()? {
             let key:String=row.get(0)?;let library:i64=row.get(1)?;let kind:String=row.get(2)?;
-            if !["1","2","3","5","highlight","note","image","underline"].contains(&kind.as_str()) {
+            if !["1","2","3","5","7","highlight","note","image","underline","strikeout"].contains(&kind.as_str()) {
                 warnings.push(json!({"annotation":key,"reason":"annotation_type_archived_only","type":kind}));continue;
             }
+            let style = match kind.as_str() {
+                "5" | "underline" => "underline",
+                "7" | "strikeout" => "strikeout",
+                _ => "highlight",
+            };
             let position:String=row.get(6)?;
             let Ok(pos)=serde_json::from_str::<Value>(&position) else {warnings.push(json!({"annotation":key,"reason":"invalid_position_json"}));continue;};
             let Some(page)=pos["pageIndex"].as_i64().filter(|p|*p>=0) else {warnings.push(json!({"annotation":key,"reason":"invalid_page_index"}));continue;};
@@ -324,7 +333,7 @@ impl ContextData<'_> {
             let rects=match normalized_rects(geometry.as_ref().unwrap(),page,&pos) {Ok(r)=>r,Err(e)=>{warnings.push(json!({"annotation":key,"reason":e.to_string()}));continue;}};
             if rects.is_empty() {warnings.push(json!({"annotation":key,"reason":"annotation_geometry_archived_only"}));continue;}
             let color=match row.get::<_,String>(5)?.to_lowercase().as_str(){"#5fb236"=>"green","#2ea8e5"=>"blue",_=>"yellow"}.to_string();
-            out.push(PreparedAnnotation{key,library,page,rects,quote:row.get::<_,String>(3)?,comment:row.get::<_,String>(4)?,color});
+            out.push(PreparedAnnotation{key,library,page,rects,quote:row.get::<_,String>(3)?,comment:row.get::<_,String>(4)?,color,style:style.to_string()});
         }
         Ok(out)
     }
@@ -399,7 +408,7 @@ impl ContextData<'_> {
         for a in annotations {
             let old:Option<String>=tx.query_row("SELECT annotation_id FROM zotero_annotation_map WHERE source_id=? AND library_id=? AND item_key=?",params![self.source_id,a.library,a.key],|r|r.get(0)).optional()?;
             let annotation=old.unwrap_or_else(||Uuid::new_v4().to_string());
-            tx.execute("INSERT INTO annotations(id,paper_id,version_kind,version_id,page,rects,quote,color,comment,created_at,updated_at) VALUES(?,?,'source',?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",params![annotation,paper,version,a.page,json!(a.rects).to_string(),a.quote,a.color,a.comment,now_ms(),now_ms()])?;
+            tx.execute("INSERT INTO annotations(id,paper_id,version_kind,version_id,page,rects,quote,color,style,comment,created_at,updated_at) VALUES(?,?,'source',?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",params![annotation,paper,version,a.page,json!(a.rects).to_string(),a.quote,a.color,a.style,a.comment,now_ms(),now_ms()])?;
             tx.execute("INSERT OR IGNORE INTO zotero_annotation_map(source_id,library_id,item_key,annotation_id) VALUES(?,?,?,?)",params![self.source_id,a.library,a.key,annotation])?;
             count+=1;
         }
@@ -424,9 +433,20 @@ fn absorb(report:&mut Value,item:&Value) {
 
 /// Remove files this item copied but never referenced, because its commit
 /// failed (or the whole batch could not be committed).
-fn drop_created(item:&PreparedItem) {
+fn drop_created(lib:&Library,item:&PreparedItem) {
     for file in &item.files {
         for path in file.created.iter().rev() {
+            // ZOT-01: another successful item in the batch may share this
+            // content-addressed file.  Never delete a path the DB references.
+            let rel = path.strip_prefix(lib.root()).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+            if !rel.is_empty() {
+                let referenced: bool = lib.conn().query_row(
+                    "SELECT EXISTS(SELECT 1 FROM versions WHERE rel_path=?) OR EXISTS(SELECT 1 FROM zotero_files WHERE rel_path=? OR rel_path LIKE ?||'/%')",
+                    params![rel, rel, rel],
+                    |r| r.get(0),
+                ).unwrap_or(true);
+                if referenced { continue; }
+            }
             if path.is_dir() {let _=fs::remove_dir_all(path);} else {let _=fs::remove_file(path);}
         }
     }
@@ -442,7 +462,7 @@ fn commit_batch(ctx:&ContextData,lib:&Library,pending:&mut Vec<PreparedItem>,rep
         let conn=lib.conn();
         let mut tx=match conn.unchecked_transaction() {
             Ok(tx)=>tx,
-            Err(e)=>{for item in pending.iter() {drop_created(item);} return Err(e.into());}
+            Err(e)=>{for item in pending.iter() {drop_created(lib,item);} return Err(e.into());}
         };
         for item in pending.iter() {
             match ctx.commit_item(&mut tx,item) {
@@ -452,11 +472,11 @@ fn commit_batch(ctx:&ContextData,lib:&Library,pending:&mut Vec<PreparedItem>,rep
         }
         if let Err(e)=tx.commit() {
             // Nothing in this batch was persisted: the copies are orphans.
-            for item in pending.iter() {drop_created(item);}
+            for item in pending.iter() {drop_created(lib,item);}
             return Err(e.into());
         }
     }
-    for item in failed {drop_created(item);}
+    for item in failed {drop_created(lib,item);}
     report["errors"].as_array_mut().unwrap().extend(errors);
     pending.clear();
     Ok(())
@@ -798,5 +818,24 @@ INSERT INTO itemAnnotations VALUES(3,2,1,'quoted text','a comment','#5fb236','{"
         let annotations:i64=conn.query_row("SELECT COUNT(*) FROM annotations",[],|r|r.get(0)).unwrap();
         assert_eq!(annotations,2);
         drop(conn);
+    }
+
+    #[test]
+    fn underline_annotation_style_survives_migration() {
+        let _serial=serial();
+        let root=temp("lib");let dir=temp("data");
+        zotero_fixture(&dir);
+        {
+            let source=Connection::open(dir.join("zotero.sqlite")).unwrap();
+            source.execute("UPDATE itemAnnotations SET type=5",[]).unwrap();
+        }
+        let lib=Library::new(&root).unwrap();
+        let report=import(&lib,&options(&dir)).unwrap();
+        assert_eq!(report["errors"].as_array().unwrap().len(),0,"{report}");
+        let style:String=lib.conn().query_row("SELECT style FROM annotations",[],|r|r.get(0)).unwrap();
+        assert_eq!(style,"underline","Zotero underline must not become highlight");
+        drop(lib);
+        drop(dir);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

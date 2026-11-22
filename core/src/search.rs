@@ -388,29 +388,27 @@ pub fn list_page(conn: &Connection, p: &Value) -> Result<Value> {
             // `LIKE '%attention bottleneck%'` misses `attention\nbottleneck`,
             // yet every word is right there in the block.
             let tokens = query_tokens(&query);
-            let mut source_stmt = conn.prepare("SELECT id FROM versions WHERE paper_id=? AND kind='source' ORDER BY created_at,id LIMIT 1")?;
-            let mut translated_stmt = conn.prepare("SELECT id FROM versions WHERE paper_id=? AND kind='translated' ORDER BY created_at DESC,id DESC LIMIT 1")?;
-            // 同一论文最多两个候选版本：主 source 版本优先，其次最新译文。
-            let mut exact_stmt = conn.prepare("SELECT page,text,version_id FROM blocks WHERE paper_id=?1 AND version_id IN (?2,?3) AND text LIKE ?4 ESCAPE '\\' ORDER BY CASE version_id WHEN ?2 THEN 0 WHEN ?3 THEN 1 ELSE 2 END,page,block_index LIMIT 1")?;
+            // LIB-02: every attachment/source version participates, so a hit that
+            // exists only in a supplementary PDF still returns a snippet + jump
+            // target instead of an empty card.
+            let mut exact_stmt = conn.prepare("SELECT b.page,b.text,b.version_id FROM blocks b JOIN versions v ON v.id=b.version_id WHERE b.paper_id=?1 AND b.version_id IN (SELECT id FROM versions WHERE paper_id=?1 AND kind='source' UNION SELECT v.id FROM versions v WHERE v.paper_id=?1 AND v.kind='translated' AND v.id=(SELECT t.id FROM versions t WHERE t.paper_id=v.paper_id AND t.kind='translated' AND (t.source_version_id IS v.source_version_id) ORDER BY t.created_at DESC,t.id DESC LIMIT 1)) AND b.text LIKE ?2 ESCAPE '\\' ORDER BY CASE v.kind WHEN 'source' THEN 0 ELSE 1 END,b.page,b.block_index LIMIT 1")?;
             let mut token_stmt = if tokens.len() > 1 {
-                let mut sql = String::from("SELECT page,text,version_id FROM blocks WHERE paper_id=?1 AND version_id IN (?2,?3)");
+                let mut sql = String::from("SELECT b.page,b.text,b.version_id FROM blocks b JOIN versions v ON v.id=b.version_id WHERE b.paper_id=?1 AND b.version_id IN (SELECT id FROM versions WHERE paper_id=?1 AND kind='source' UNION SELECT v.id FROM versions v WHERE v.paper_id=?1 AND v.kind='translated' AND v.id=(SELECT t.id FROM versions t WHERE t.paper_id=v.paper_id AND t.kind='translated' AND (t.source_version_id IS v.source_version_id) ORDER BY t.created_at DESC,t.id DESC LIMIT 1))");
                 for index in 0..tokens.len() {
-                    sql.push_str(&format!(" AND text LIKE ?{} ESCAPE '\\'", index + 4));
+                    sql.push_str(&format!(" AND b.text LIKE ?{} ESCAPE '\\'", index + 2));
                 }
-                sql.push_str(" ORDER BY CASE version_id WHEN ?2 THEN 0 WHEN ?3 THEN 1 ELSE 2 END,page,block_index LIMIT 1");
+                sql.push_str(" ORDER BY CASE v.kind WHEN 'source' THEN 0 ELSE 1 END,b.page,b.block_index LIMIT 1");
                 Some(conn.prepare(&sql)?)
             } else {
                 None
             };
             for item in items.iter_mut() {
                 let paper_id = item["id"].as_str().unwrap().to_string();
-                let source = source_stmt.query_row(params![&paper_id], |r| r.get::<_,String>(0)).optional()?.unwrap_or_default();
-                let translated = translated_stmt.query_row(params![&paper_id], |r| r.get::<_,String>(0)).optional()?.unwrap_or_default();
-                let exact = exact_stmt.query_row(params![&paper_id, &source, &translated, &pattern], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,Option<String>>(2)?))).optional()?;
+                let exact = exact_stmt.query_row(params![&paper_id, &pattern], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,Option<String>>(2)?))).optional()?;
                 let (hit, needle) = match (exact, token_stmt.as_mut()) {
                     (Some(hit), _) => (Some(hit), query.as_str()),
                     (None, Some(stmt)) => {
-                        let mut args: Vec<SqlValue> = vec![SqlValue::Text(paper_id.clone()), SqlValue::Text(source.clone()), SqlValue::Text(translated.clone())];
+                        let mut args: Vec<SqlValue> = vec![SqlValue::Text(paper_id.clone())];
                         args.extend(tokens.iter().map(|token| SqlValue::Text(format!("%{}%", like_escape(token)))));
                         let hit = stmt.query_row(params_from_iter(args.iter()), |r| Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,Option<String>>(2)?))).optional()?;
                         (hit, tokens[0].as_str())

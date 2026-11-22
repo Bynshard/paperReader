@@ -43,4 +43,15 @@ contextBridge.exposeInMainWorld("moonlight", {
     ipcRenderer.on("sidecar:event", handler);
     return () => ipcRenderer.removeListener("sidecar:event", handler);
   },
+  // NOTE-07 close/quit contract: the main process asks the renderer to flush
+  // its pending note draft, then the renderer confirms with draftsFlushed().
+  onFlushDrafts: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = () => {
+      try { cb(); } catch { /* a renderer bug must not block quitting */ }
+    };
+    ipcRenderer.on("app:flush-drafts", handler);
+    return () => ipcRenderer.removeListener("app:flush-drafts", handler);
+  },
+  draftsFlushed: () => ipcRenderer.send("app:drafts-flushed"),
 });

@@ -388,16 +388,28 @@ function crossrefArxiv(message) {
   return null;
 }
 
-function crossrefPdfUrl(message) {
+function crossrefPdfUrls(message) {
+  const urls = [];
+  const push = (value) => {
+    const url = typeof value === 'string' ? value.trim() : '';
+    if (!/^https:\/\//i.test(url)) return;
+    if (urls.some((existing) => existing.toLowerCase() === url.toLowerCase())) return;
+    urls.push(url);
+  };
   const links = Array.isArray(message?.link) ? message.link : [];
   for (const link of links) {
     const url = typeof link?.URL === 'string' ? link.URL : '';
     const type = String(link?.['content-type'] || '').toLowerCase();
-    if (/^https:\/\//i.test(url) && (type === 'application/pdf' || /\.pdf(?:$|\?)/i.test(url))) return url;
+    if (type === 'application/pdf' || /\.pdf(?:$|\?)/i.test(url)) push(url);
   }
   const primary = message?.resource?.primary?.URL;
-  if (typeof primary === 'string' && /^https:\/\//i.test(primary) && /\.pdf(?:$|\?)/i.test(primary)) return primary;
-  return null;
+  if (typeof primary === 'string' && /\.pdf(?:$|\?)/i.test(primary)) push(primary);
+  return urls;
+}
+
+/** Back-compat helper: the first candidate, or null. */
+function crossrefPdfUrl(message) {
+  return crossrefPdfUrls(message)[0] || null;
 }
 
 async function resolveDoi(identifier, { fetchImpl, timeoutMs = META_TIMEOUT_MS } = {}) {
@@ -431,8 +443,11 @@ async function resolveDoi(identifier, { fetchImpl, timeoutMs = META_TIMEOUT_MS }
   if (arxiv) metadata.arxiv = arxiv;
   const abstract = plainText(firstString(message.abstract));
   if (abstract) metadata.abstract = abstract.slice(0, 20000);
-  const pdfUrl = crossrefPdfUrl(message);
-  if (pdfUrl) metadata.pdfUrl = pdfUrl;
+  const pdfUrls = crossrefPdfUrls(message);
+  if (pdfUrls.length) {
+    metadata.pdfUrls = pdfUrls;
+    metadata.pdfUrl = pdfUrls[0];
+  }
   return metadata;
 }
 
@@ -512,6 +527,167 @@ function sourceOf(kind) {
   return kind === 'arxiv' ? 'arxiv' : 'doi';
 }
 
+// ---- identity verification (ID-01) --------------------------------------
+
+/** Bare lowercase DOI for comparison: strips resolver prefixes/punctuation. */
+function normalizeDoi(value) {
+  return String(value == null ? '' : value)
+    .trim()
+    .replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '')
+    .replace(/^doi\s*:\s*/i, '')
+    .replace(/[.,;]+$/, '')
+    .toLowerCase();
+}
+
+/** Lowercase alphanumerics (incl. CJK) only — spacing/punctuation-insensitive. */
+function normalizedTitle(value) {
+  return collapse(value).toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, '');
+}
+
+function titleWords(value) {
+  return collapse(value)
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ')
+    .split(' ')
+    .filter((word) => word.length > 2 || /[\u4e00-\u9fff]/.test(word));
+}
+
+const PLACEHOLDER_TITLES = new Set(['untitled', 'untitleddocument', 'notitle', 'pdf', 'document', 'microsoftword', '无标题']);
+
+/**
+ * Compare the title the core parsed from the downloaded PDF with the resolved
+ * Crossref/arXiv title.  Returns `null` when the PDF carries no usable title
+ * (scans, placeholder metadata) — unknown is not a mismatch.
+ */
+function titlesMatch(pdfTitle, recordTitle) {
+  const left = normalizedTitle(pdfTitle);
+  const right = normalizedTitle(recordTitle);
+  if (!left || !right || PLACEHOLDER_TITLES.has(left) || PLACEHOLDER_TITLES.has(right) || left.length < 5) return null;
+  if (left === right) return true;
+  if (left.length >= 10 && right.length >= 10 && (left.includes(right) || right.includes(left))) return true;
+  const recordWords = new Set(titleWords(recordTitle));
+  const pdfWords = titleWords(pdfTitle);
+  if (recordWords.size && pdfWords.length) {
+    const shared = pdfWords.filter((word) => recordWords.has(word)).length;
+    if (shared / Math.min(recordWords.size, pdfWords.length) >= 0.7) return true;
+  }
+  return false;
+}
+
+/**
+ * ID-01: `import_pdfs` parses the PDF inside the core and returns its embedded
+ * title (plus DOI/arXiv when the backend exposes them).  A PDF whose identifier
+ * or title contradicts the resolved record must never receive that metadata.
+ */
+function pdfMatchesMetadata(metadata, imported) {
+  const pdfDoi = normalizeDoi(imported?.doi || imported?.metadata?.doi || '');
+  const recordDoi = normalizeDoi(metadata?.doi || '');
+  if (pdfDoi && recordDoi && pdfDoi !== recordDoi) {
+    return {ok: false, reason: `PDF 内置 DOI（${pdfDoi}）与题录 DOI（${recordDoi}）不一致`};
+  }
+  const pdfArxiv = splitArxiv(imported?.arxiv || imported?.metadata?.arxiv || '');
+  const recordArxiv = splitArxiv(metadata?.arxiv || '');
+  if (pdfArxiv && recordArxiv && pdfArxiv.id !== recordArxiv.id) {
+    return {ok: false, reason: `PDF 内置 arXiv 编号（${pdfArxiv.id}）与题录（${recordArxiv.id}）不一致`};
+  }
+  const titleMatch = titlesMatch(imported?.title || imported?.metadata?.title || '', metadata?.title);
+  if (titleMatch === false) {
+    const pdfTitle = collapse(imported?.title || imported?.metadata?.title).slice(0, 80);
+    return {ok: false, reason: `PDF 标题「${pdfTitle}」与题录「${collapse(metadata?.title).slice(0, 80)}」不一致`};
+  }
+  return {ok: true, unverified: titleMatch === null};
+}
+
+// ---- metadata-only fallback (ID-01) -------------------------------------
+
+function bibtexEntry(metadata) {
+  const clean = (value) => collapse(value).replace(/[{}]/g, '');
+  const authors = (Array.isArray(metadata?.authors) ? metadata.authors : []).map(clean).filter(Boolean);
+  const firstAuthor = authors.length ? authors[0].split(/\s+/).pop().toLowerCase().replace(/[^a-z0-9]/g, '') : 'moonlight';
+  const year = Number(metadata?.year);
+  const key = `${firstAuthor || 'moonlight'}${Number.isFinite(year) && year > 1800 ? year : ''}`;
+  const fields = [];
+  if (clean(metadata?.title)) fields.push(`title = {${clean(metadata.title)}}`);
+  if (authors.length) fields.push(`author = {${authors.join(' and ')}}`);
+  if (Number.isFinite(year) && year > 1800) fields.push(`year = {${year}}`);
+  if (clean(metadata?.venue)) fields.push(`journal = {${clean(metadata.venue)}}`);
+  if (clean(metadata?.doi)) fields.push(`doi = {${clean(metadata.doi)}}`);
+  if (metadata?.arxiv) fields.push(`eprint = {${clean(metadata.arxiv)}}`);
+  return `@article{${key}, ${fields.join(', ')}}`;
+}
+
+/**
+ * Import the resolved record without any PDF.  Used only when every candidate
+ * PDF contradicts the record: a metadata-only paper is honest, a wrong PDF
+ * bound to a real DOI is not.
+ */
+async function importMetadataOnly(callSidecar, metadata, source) {
+  const result = await callSidecar('import_bibliography', {format: 'bibtex', text: bibtexEntry(metadata)}, IMPORT_TIMEOUT_MS);
+  const imported = Number(result?.imported) || 0;
+  const duplicates = Number(result?.duplicates) || 0;
+  if (!imported && !duplicates) {
+    const errors = Array.isArray(result?.errors) ? result.errors.filter(Boolean).join('；') : '';
+    throw new Error(`题录导入失败${errors ? `：${errors}` : ''}`);
+  }
+  const query = collapse(metadata?.doi) || collapse(metadata?.title);
+  const list = await callSidecar('list_papers', {query}, SAVE_TIMEOUT_MS);
+  const papers = Array.isArray(list) ? list : [];
+  const wantedDoi = normalizeDoi(metadata?.doi);
+  const wantedTitle = normalizedTitle(metadata?.title);
+  const found = papers.find((paper) => (wantedDoi && normalizeDoi(paper?.doi) === wantedDoi))
+    || papers.find((paper) => (wantedTitle && normalizedTitle(paper?.title) === wantedTitle))
+    || papers.find((paper) => (wantedTitle && normalizedTitle(paper?.title).includes(wantedTitle.slice(0, 40))))
+    || (duplicates ? papers[0] : null);
+  if (!found || typeof found.id !== 'string' || !found.id) throw new Error('题录已建立，但未能取回论文编号');
+  return {
+    status: imported ? 'imported' : 'duplicate',
+    paper_id: found.id,
+    title: collapse(found.title) || collapse(metadata?.title),
+    source,
+    metadata_filled: true,
+    metadata_only: true,
+    warning: '没有可安全绑定的开放 PDF（下载到的文件与题录不一致），仅导入了题录；可在浏览器下载 PDF 后拖入导入',
+  };
+}
+
+/**
+ * ID-02: a DOI duplicate still has to fill the fields the existing paper is
+ * missing (DOI/title/venue/…) instead of reporting the DOI and leaving the row
+ * empty.  Existing non-empty fields are never overwritten.
+ */
+async function completeDuplicateMetadata(callSidecar, paperId, metadata) {
+  const fields = metadataFields(metadata);
+  const writable = {};
+  let paper = null;
+  try {
+    paper = await callSidecar('get_paper', {paper_id: paperId}, SAVE_TIMEOUT_MS);
+  } catch {
+    paper = null;
+  }
+  if (paper && typeof paper === 'object') {
+    const current = (key) => (typeof paper[key] === 'string' ? paper[key].trim() : '');
+    for (const [key, value] of Object.entries(fields)) {
+      if (!current(key)) writable[key] = value;
+    }
+  } else {
+    // Older sidecar: only the identifier fields are idempotent enough to write
+    // blind.  This still fixes the empty-DOI reproduction.
+    if (fields.doi) writable.doi = fields.doi;
+    if (fields.arxiv) writable.arxiv = fields.arxiv;
+  }
+  const updated = Object.keys(writable);
+  if (updated.length) {
+    try {
+      await callSidecar('save_paper', {paper_id: paperId, fields: writable}, SAVE_TIMEOUT_MS);
+    } catch {
+      // The duplicate report must stay truthful: no update happened.
+      return {updated: [], pdf_attached: null};
+    }
+  }
+  const versions = Array.isArray(paper?.versions) ? paper.versions : null;
+  return {updated, pdf_attached: versions ? versions.some((entry) => entry && entry.kind === 'source') : null};
+}
+
 /**
  * Parse → resolve metadata → fetch an open PDF → import through the sidecar →
  * complete metadata. Resolves to:
@@ -527,38 +703,106 @@ async function importIdentifier({ input, callSidecar, fetchImpl, tmpDir, downloa
     ? await resolveArxiv(parsed.version ? parsed.id + parsed.version : parsed.id, { fetchImpl })
     : await resolveDoi(parsed.id, { fetchImpl });
   const directory = tmpDir || path.join(os.tmpdir(), 'moonlight-import');
-  let temporary = null;
+  const temporaryFiles = new Set();
+  const failures = [];
   try {
     if (parsed.kind === 'arxiv') {
-      temporary = localPath(await download(parsed.version ? parsed.id + parsed.version : parsed.id, directory, { fetchImpl }));
+      // arXiv has exactly one canonical PDF; a title mismatch cannot be retried.
+      const requested = parsed.version ? parsed.id + parsed.version : parsed.id;
+      const temporary = localPath(await download(requested, directory, { fetchImpl }));
+      temporaryFiles.add(temporary);
+      const first = await importCandidate(temporary);
+      if (first.status === 'duplicate') return await duplicateResult(first, metadata, source, callSidecar);
+      const identity = pdfMatchesMetadata(metadata, first);
+      if (identity.ok === false) {
+        failures.push(`arXiv PDF：${identity.reason}`);
+        await detachFreshImport(first);
+      } else {
+        return await completeImported(first, metadata, source, identity);
+      }
     } else {
-      if (!metadata.pdfUrl) throw new Error('该 DOI 没有可下载的开放 PDF，可在浏览器下载后拖入导入');
-      temporary = localPath(await downloadUrl(metadata.pdfUrl, directory, { fetchImpl }));
+      const candidates = Array.isArray(metadata.pdfUrls) && metadata.pdfUrls.length
+        ? metadata.pdfUrls
+        : (metadata.pdfUrl ? [metadata.pdfUrl] : []);
+      if (!candidates.length) throw new Error('该 DOI 没有可下载的开放 PDF，可在浏览器下载后拖入导入');
+      for (const [index, url] of candidates.entries()) {
+        let temporary;
+        try {
+          temporary = localPath(await downloadUrl(url, directory, { fetchImpl }));
+          temporaryFiles.add(temporary);
+        } catch (error) {
+          // ID-04: a 403/404 on one publisher link must not abort the others.
+          failures.push(`候选 PDF ${index + 1} 下载失败：${error && error.message ? error.message : error}`);
+          continue;
+        }
+        let first;
+        try {
+          first = await importCandidate(temporary);
+        } catch (error) {
+          failures.push(`候选 PDF ${index + 1} 入库失败：${error && error.message ? error.message : error}`);
+          continue;
+        }
+        if (first.status === 'duplicate') {
+          const duplicate = await duplicateResult(first, metadata, source, callSidecar);
+          return duplicate;
+        }
+        const identity = pdfMatchesMetadata(metadata, first);
+        if (identity.ok === false) {
+          failures.push(`候选 PDF ${index + 1}：${identity.reason}`);
+          await detachFreshImport(first);
+          continue;
+        }
+        return await completeImported(first, metadata, source, identity);
+      }
     }
-    const imported = await callSidecar('import_pdfs', { paths: [temporary] }, IMPORT_TIMEOUT_MS);
+
+    // No downloaded PDF can be safely bound: import the record alone instead of
+    // binding a wrong PDF (ID-01).  A failure here re-surfaces the original
+    // reasons, never a generic "success".
+    try {
+      return await importMetadataOnly(callSidecar, metadata, source);
+    } catch (metadataError) {
+      const detail = failures.length ? `${failures.join('；')}；${metadataError && metadataError.message ? metadataError.message : metadataError}` : (metadataError && metadataError.message ? metadataError.message : metadataError);
+      throw new Error(`无法导入这篇论文：${detail}`);
+    }
+  } finally {
+    for (const file of temporaryFiles) await fsp.rm(file, { force: true }).catch(() => {});
+  }
+
+  /**
+   * Import one downloaded candidate and normalise the core's result shape.  A
+   * sidecar `failed` row is an error for this candidate (next one may work).
+   */
+  async function importCandidate(temporary) {
+    const imported = await callSidecar('import_pdfs', {paths: [temporary]}, IMPORT_TIMEOUT_MS);
     const first = Array.isArray(imported) ? imported[0] : imported;
     if (!first || typeof first !== 'object') throw new Error('导入 PDF 没有返回结果，请重试');
     if (first.status === 'failed') throw new Error(`PDF 入库失败：${first.error || '未知错误'}`);
     if (typeof first.paper_id !== 'string' || !first.paper_id) throw new Error('导入结果缺少论文编号，请重试');
-    const title = collapse(first.title) || collapse(metadata.title);
-    if (first.status === 'duplicate') {
-      return {
-        status: 'duplicate',
-        paper_id: first.paper_id,
-        title,
-        source,
-        message: '论文库中已存在这篇论文，未重复导入',
-        ...(metadata.doi ? { doi: metadata.doi } : {}),
-        ...(metadata.arxiv ? { arxiv: metadata.arxiv } : {}),
-      };
-    }
+    return first;
+  }
 
-    const fields = metadataFields(metadata);
+  /** Never leave a freshly created wrong paper behind (the PDF goes to trash). */
+  async function detachFreshImport(first) {
+    if (first.attached === true || first.repaired === true) return false;
+    try {
+      await callSidecar('trash_paper', {paper_id: first.paper_id}, SAVE_TIMEOUT_MS);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Fill the metadata of a verified import (save_paper, then refresh). */
+  async function completeImported(first, meta, kind, identity) {
+    const title = collapse(first.title) || collapse(meta.title);
+    const fields = metadataFields(meta);
     let metadata_filled = false;
     let warning;
+    if (identity.unverified) warning = '已导入 PDF，但文件内没有可用的标题/DOI，未能校验它与题录是否对应';
     try {
       if (!fields.title) throw new Error('缺少标题');
-      const paper = await callSidecar('save_paper', { paper_id: first.paper_id, fields }, SAVE_TIMEOUT_MS);
+      const paper = await callSidecar('save_paper', {paper_id: first.paper_id, fields}, SAVE_TIMEOUT_MS);
       metadata_filled = true;
       if (paper) {
         const savedTitle = collapse(paper.title);
@@ -567,27 +811,45 @@ async function importIdentifier({ input, callSidecar, fetchImpl, tmpDir, downloa
     } catch {
       // Never lose a successful import because metadata completion failed.
       try {
-        await callSidecar('refresh_metadata', { paper_id: first.paper_id, force: true }, SAVE_TIMEOUT_MS);
+        await callSidecar('refresh_metadata', {paper_id: first.paper_id, force: true}, SAVE_TIMEOUT_MS);
         metadata_filled = true;
       } catch (error) {
         warning = `已在论文库中，但元数据补全失败：${error && error.message ? error.message : error}`;
       }
     }
-
     const result = {
       status: 'imported',
       paper_id: first.paper_id,
       title: collapse(fields.title) || title,
-      source,
+      source: kind,
       metadata_filled,
     };
-    if (metadata.doi) result.doi = metadata.doi;
-    if (metadata.arxiv) result.arxiv = metadata.arxiv;
+    if (meta.doi) result.doi = meta.doi;
+    if (meta.arxiv) result.arxiv = meta.arxiv;
     if (warning) result.warning = warning;
     return result;
-  } finally {
-    if (temporary) await fsp.rm(temporary, { force: true }).catch(() => {});
   }
+}
+
+/** ID-02: duplicate branch that repairs the existing record instead of lying. */
+async function duplicateResult(first, metadata, source, callSidecar) {
+  const title = collapse(first.title) || collapse(metadata.title);
+  const filled = await completeDuplicateMetadata(callSidecar, first.paper_id, metadata);
+  const result = {
+    status: 'duplicate',
+    paper_id: first.paper_id,
+    title,
+    source,
+    message: '论文库中已存在这篇论文，未重复导入',
+  };
+  if (metadata.doi) result.doi = metadata.doi;
+  if (metadata.arxiv) result.arxiv = metadata.arxiv;
+  if (filled.updated && filled.updated.length) {
+    result.metadata_filled = true;
+    result.updated = filled.updated;
+  }
+  if (filled.pdf_attached === false) result.warning = '论文库中已有这篇题录，但还没有可阅读的 PDF，请在浏览器下载后拖入导入';
+  return result;
 }
 
 module.exports = {
@@ -595,9 +857,12 @@ module.exports = {
   splitArxiv,
   resolveArxiv,
   resolveDoi,
+  crossrefPdfUrl,
+  crossrefPdfUrls,
   downloadArxivPdf,
   downloadPdfUrl,
   importIdentifier,
+  pdfMatchesMetadata,
   MAX_PDF_BYTES,
   MAX_INPUT_LENGTH,
 };

@@ -92,30 +92,45 @@ fn resolve_array(doc: &Document, object: &Object) -> Option<Vec<Object>> {
     }
 }
 
-/// `/MediaBox` may live on the page or be inherited from a `/Pages` ancestor.
-fn media_box(doc: &Document, page_id: lopdf::ObjectId) -> Option<PageBox> {
+/// The visible page box.  pdf.js renders `/CropBox` when present, so annotation
+/// coordinates are normalised against the crop box — not the (often larger)
+/// `/MediaBox`.  Both boxes may be inherited from a `/Pages` ancestor.
+fn page_box(doc: &Document, page_id: lopdf::ObjectId) -> Option<PageBox> {
     let mut current = page_id;
     for _ in 0..8 {
         let dictionary = doc.get_dictionary(current).ok()?;
-        if let Ok(raw) = dictionary.get(b"MediaBox") {
-            if let Some(values) = resolve_array(doc, raw) {
-                if values.len() == 4 {
-                    let nums: Vec<f64> = values.iter().filter_map(number).collect();
-                    if nums.len() == 4 {
-                        let (x0, y0, x1, y1) = (nums[0], nums[1], nums[2], nums[3]);
-                        let w = (x1 - x0).abs();
-                        let h = (y1 - y0).abs();
-                        if w > 1.0 && h > 1.0 {
-                            return Some(PageBox { x0, y0, w, h });
-                        }
-                    }
-                }
+        // CropBox wins over MediaBox on the same dictionary; if the page has
+        // only MediaBox but an ancestor has CropBox, PDF inheritance rules still
+        // prefer the nearest CropBox, which the loop finds on the parent pass.
+        for key in [b"CropBox".as_slice(), b"MediaBox".as_slice()] {
+            let Ok(raw) = dictionary.get(key) else { continue };
+            let Some(values) = resolve_array(doc, raw) else { continue };
+            if values.len() != 4 { continue; }
+            let nums: Vec<f64> = values.iter().filter_map(number).collect();
+            if nums.len() != 4 { continue; }
+            let (x0, y0, x1, y1) = (nums[0], nums[1], nums[2], nums[3]);
+            let w = (x1 - x0).abs();
+            let h = (y1 - y0).abs();
+            if w > 1.0 && h > 1.0 {
+                return Some(PageBox { x0, y0, w, h });
             }
         }
         let parent = dictionary.get(b"Parent").ok()?.as_reference().ok()?;
         current = parent;
     }
     None
+}
+
+/// Annotations are stored against *source* pages (0-based), even when they are
+/// attached to a translated version.  `page_map[translated_page] = source_page`,
+/// so exporting the translated PDF must search for the source page and use the
+/// found position.  The previous implementation indexed the map with the source
+/// page (wrong direction) and exported zero annotations (NOTE-04).
+fn translated_page_for(page_map: Option<&[i64]>, source_page: i64) -> Option<i64> {
+    match page_map {
+        None => Some(source_page),
+        Some(map) => map.iter().position(|mapped| *mapped == source_page).map(|index| index as i64),
+    }
 }
 
 /// Normalise two paths for the "never overwrite the source" guard, even when
@@ -169,15 +184,12 @@ pub fn export_annotated_pdf(
     let mut written = 0usize;
 
     for annotation in annotations {
-        let page_index = page_map
-            .and_then(|map| map.get(annotation.page.max(0) as usize))
-            .copied()
-            .unwrap_or(annotation.page);
+        let Some(page_index) = translated_page_for(page_map, annotation.page.max(0)) else { continue };
         if page_index < 0 {
             continue;
         }
         let Some(&page_id) = pages.get(&(page_index as u32 + 1)) else { continue };
-        let Some(bounds) = media_box(&doc, page_id) else { continue };
+        let Some(bounds) = page_box(&doc, page_id) else { continue };
 
         let rects = normalized_rects(&annotation.rects);
         if rects.is_empty() {
@@ -404,6 +416,104 @@ mod tests {
         // Page map [1] sends source page 0 to translated page 1; the one-page PDF
         // has no page 2, so nothing is written (no crash, no wrong-page write).
         assert_eq!(export_annotated_pdf(&src, &out, &rows, Some(&[1])).unwrap(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn multi_page_pdf(path: &Path, pages: usize, crop: Option<[i64; 4]>) {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let mut kids = Vec::new();
+        for _ in 0..pages {
+            let mut dictionary = lopdf::Dictionary::new();
+            dictionary.set("Type", Object::Name(b"Page".to_vec()));
+            dictionary.set("Parent", Object::Reference(pages_id));
+            dictionary.set("MediaBox", Object::Array(vec![
+                Object::Integer(0), Object::Integer(0), Object::Integer(600), Object::Integer(800),
+            ]));
+            if let Some([x0, y0, x1, y1]) = crop {
+                dictionary.set("CropBox", Object::Array(vec![
+                    Object::Integer(x0), Object::Integer(y0), Object::Integer(x1), Object::Integer(y1),
+                ]));
+            }
+            kids.push(Object::Reference(doc.add_object(dictionary)));
+        }
+        doc.objects.insert(pages_id, Object::Dictionary(lopdf::dictionary! {
+            "Type" => "Pages", "Kids" => Object::Array(kids), "Count" => Object::Integer(pages as i64)
+        }));
+        let catalog_id = doc.add_object(lopdf::dictionary! {"Type" => "Catalog", "Pages" => Object::Reference(pages_id)});
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        doc.save(path).unwrap();
+    }
+
+    fn rect_of(doc: &Document, page_no: u32) -> Vec<f64> {
+        let page_id = *doc.get_pages().get(&page_no).unwrap();
+        let page = doc.get_dictionary(page_id).unwrap();
+        let annots = page.get(b"Annots").unwrap().as_array().unwrap();
+        let last = annots.last().unwrap();
+        let dictionary = match last {
+            Object::Reference(id) => doc.get_dictionary(*id).unwrap(),
+            Object::Dictionary(dictionary) => dictionary,
+            _ => panic!("annotation must be a dictionary"),
+        };
+        dictionary.get(b"Rect").unwrap().as_array().unwrap().iter().filter_map(number).collect()
+    }
+
+    #[test]
+    fn translated_export_maps_source_pages_through_the_page_map() {
+        let root = std::env::temp_dir().join(format!("moonlight-annot-map-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("source.pdf");
+        let out = root.join("annotated.pdf");
+        multi_page_pdf(&src, 3, None);
+        let rows = vec![
+            AnnotationRow {
+                page: 0, // source page 0 -> translated page index 2
+                rects: json!([{"x":0.1,"y":0.1,"w":0.2,"h":0.05}]),
+                quote: "q".into(), comment: "source 0".into(), color: "yellow".into(), style: "highlight".into(),
+            },
+            AnnotationRow {
+                page: 1, // source page 1 -> translated page index 1
+                rects: json!([{"x":0.1,"y":0.2,"w":0.2,"h":0.05}]),
+                quote: "q".into(), comment: "source 1".into(), color: "green".into(), style: "underline".into(),
+            },
+            AnnotationRow {
+                page: 5, // not part of this translation -> skipped
+                rects: json!([{"x":0.1,"y":0.1,"w":0.1,"h":0.1}]),
+                quote: "q".into(), comment: "missing".into(), color: "red".into(), style: "strikeout".into(),
+            },
+        ];
+        // page_map[translated] = source
+        assert_eq!(export_annotated_pdf(&src, &out, &rows, Some(&[2, 0, 1])).unwrap(), 2);
+        let doc = Document::load(&out).unwrap();
+        assert_eq!(doc.get_pages().len(), 3);
+        let page3 = rect_of(&doc, 3);
+        assert!(page3.iter().any(|value| *value > 0.0));
+        let page2 = rect_of(&doc, 2);
+        assert!(page2.iter().any(|value| *value > 0.0));
+        let page1 = doc.get_dictionary(*doc.get_pages().get(&1).unwrap()).unwrap();
+        assert!(page1.get(b"Annots").is_err(), "the source page 5 is outside the map");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn crop_box_origin_and_size_drive_the_geometry() {
+        let root = std::env::temp_dir().join(format!("moonlight-annot-crop-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("source.pdf");
+        let out = root.join("annotated.pdf");
+        multi_page_pdf(&src, 1, Some([50, 60, 550, 740]));
+        let rows = vec![AnnotationRow {
+            page: 0,
+            rects: json!([{"x":0.1,"y":0.2,"w":0.2,"h":0.1}]),
+            quote: "crop".into(), comment: "crop box".into(), color: "blue".into(), style: "highlight".into(),
+        }];
+        assert_eq!(export_annotated_pdf(&src, &out, &rows, None).unwrap(), 1);
+        let doc = Document::load(&out).unwrap();
+        let rect = rect_of(&doc, 1);
+        // x1 = 50 + .1*500 = 100; y_bottom = 740 - .3*680 = 536.
+        assert!((rect[0] - 100.0).abs() < 0.5, "{rect:?}");
+        assert!((rect[1] - 536.0).abs() < 0.5, "{rect:?}");
+        assert!((rect[2] - 200.0).abs() < 0.5, "{rect:?}");
         fs::remove_dir_all(root).unwrap();
     }
 }

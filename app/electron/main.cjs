@@ -17,7 +17,7 @@ const { createTranslationSettings, TRANSLATION_SETTINGS_ACTIONS, appInfoSummary 
 const { createPdfExport } = require('./pdf-export.cjs');
 const { createSyncSettings } = require('./sync-settings.cjs');
 const { createLanService } = require('./lan-service.cjs');
-const { importBatches } = require('./import-batches.cjs');
+const { importBatches, isPdfPath } = require('./import-batches.cjs');
 const { importIdentifier } = require('./import-identifier.cjs');
 const { spawn } = require("node:child_process");
 const path = require("node:path");
@@ -51,6 +51,39 @@ let lanService;
 let serveReady = null;
 let libraryOverride=null;
 const pending = new Map();
+
+/**
+ * NOTE-07: before the window closes or the app quits, ask the renderer to flush
+ * its pending note draft (`app:flush-drafts`) and wait for
+ * `app:drafts-flushed`, capped at 1500 ms so a hung renderer can never block
+ * quitting.  The promise is shared: window close and app quit both await the
+ * same flush instead of racing two requests.
+ */
+let rendererFlushPromise = null;
+function flushRendererDrafts() {
+  if (rendererFlushPromise) return rendererFlushPromise;
+  const contents = win && !win.isDestroyed() ? win.webContents : null;
+  if (!contents || contents.isDestroyed()) return Promise.resolve(false);
+  rendererFlushPromise = new Promise((resolve) => {
+    let settled = false;
+    const finish = (flushed) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      ipcMain.removeListener('app:drafts-flushed', onFlushed);
+      resolve(flushed);
+    };
+    const onFlushed = () => finish(true);
+    const timer = setTimeout(() => finish(false), 1500);
+    ipcMain.once('app:drafts-flushed', onFlushed);
+    try {
+      contents.send('app:flush-drafts');
+    } catch {
+      finish(false);
+    }
+  });
+  return rendererFlushPromise;
+}
 
 function projectRoot() {
   return app.isPackaged ? process.resourcesPath : path.resolve(__dirname, "..", "..");
@@ -258,7 +291,23 @@ function createWindow() {
   win.on("move", schedulePersist);
   win.on("maximize", schedulePersist);
   win.on("unmaximize", schedulePersist);
-  win.on("close", () => { clearTimeout(stateTimer); persistWindowState(); });
+  // NOTE-07: a normal window close must give the renderer's editor a chance to
+  // commit its 600 ms-debounced draft.  Flush first, then really close.
+  let closeFlushed = false;
+  win.on("close", (event) => {
+    if (!closeFlushed && !shuttingDown) {
+      event.preventDefault();
+      closeFlushed = true;
+      void flushRendererDrafts().finally(() => {
+        clearTimeout(stateTimer);
+        persistWindowState();
+        if (win && !win.isDestroyed()) win.close();
+      });
+      return;
+    }
+    clearTimeout(stateTimer);
+    persistWindowState();
+  });
   win.on("closed", () => {
     win = null;
   });
@@ -415,6 +464,15 @@ app.whenReady().then(async () => {
     lanService=createLanService({file:path.join(app.getPath('userData'),'lan-service.json')});
     await lanService.load();
     await startSidecar();
+    // AI-01: the child environment only carries the 文档翻译 endpoint, so the
+    // Q&A override must be replayed through `reload_gateway` on every cold start.
+    // Best effort on purpose: an older/Python sidecar without the RPC keeps its
+    // spawn environment (which is the translation endpoint — never swapped).
+    try {
+      await callSidecar('reload_gateway', translationSettings.gatewayParams(), 20000);
+    } catch (error) {
+      console.warn('[gateway]', String(error && error.message ? error.message : error).slice(0, 200));
+    }
     // 问答默认开思考（Batch G2）：push the persisted preference once, before the
     // renderer can send its first question.
     await applyChatThinking(translationSettings.summary().chat_thinking);
@@ -469,7 +527,7 @@ app.whenReady().then(async () => {
     });
   });
   ipcMain.handle("dialog:import-paths", async (_e, { paths }) => {
-    const files = (Array.isArray(paths) ? paths : []).filter((value) => typeof value === "string" && /\.pdf$/i.test(value));
+    const files = (Array.isArray(paths) ? paths : []).filter(isPdfPath);
     if (!files.length) throw new Error("请拖入 PDF 文件");
     return importBatches(files, callSidecar, (progress) => {
       if (win && !win.isDestroyed()) win.webContents.send('sidecar:event', {event:'import_progress', ...progress});
@@ -587,6 +645,9 @@ app.on("before-quit",event=>{
   aiService?.stop();syncSettings?.stop();
   const child=sidecar;
   (async()=>{
+    // NOTE-07: flush the renderer's pending note draft before stopping the
+    // sidecar, otherwise a last-second edit (debounced 600 ms) is lost.
+    await flushRendererDrafts();
     if(child){
       await Promise.allSettled([callSidecar('shutdown',{},2000),callSidecar('sync_cancel',{},2000)]);
       child.stdin.end();

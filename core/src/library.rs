@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS papers (
   favorite INTEGER NOT NULL DEFAULT 0, read_status TEXT NOT NULL DEFAULT 'unread',
   deleted_at INTEGER, notes TEXT NOT NULL DEFAULT '',
   last_read_page INTEGER, last_read_fraction REAL, last_read_mode TEXT, last_read_at INTEGER,
-  digest_json TEXT
+  digest_json TEXT, digest_version_id TEXT
 );
 CREATE TABLE IF NOT EXISTS versions (
   id TEXT PRIMARY KEY, paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
@@ -245,6 +245,24 @@ pub fn sha256_file(path: &Path) -> Result<String> {
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// Hash an immutable in-memory snapshot (LOCAL-01: never reopen the source).
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+/// arXiv v1/v2 share one paper identity; the suffix stays in the stored metadata.
+fn arxiv_base_id(value: &str) -> String {
+    let trimmed = value.trim();
+    let base = trimmed
+        .rsplit_once('v')
+        .filter(|(_, suffix)| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()))
+        .map(|(base, _)| base)
+        .unwrap_or(trimmed);
+    base.trim().to_string()
 }
 
 mod hex {
@@ -481,6 +499,8 @@ fn apply_migrations(conn: &Connection, from: i64) -> Result<()> {
         // Cached 1-page structured digest (§3.4.1).  Nullable: every existing
         // paper simply reuses the no-cache path until a digest is generated.
         ensure_column(conn, "papers", "digest_json", "TEXT")?;
+        // AI-03: a digest belongs to one source attachment, not the whole paper.
+        ensure_column(conn, "papers", "digest_version_id", "TEXT")?;
     }
     if from < 5 {
         // Small key/value store for app-level preferences that must survive a
@@ -605,7 +625,9 @@ impl Library {
     pub fn open_for_mcp(root: &Path) -> Result<Arc<Self>> {
         let db = root.join("library.db");
         if !db.is_file() {
-            return Self::new(root);
+            // MCP-01: a read-only external agent must never create a DB, lock
+            // file or directory tree for a mistyped/missing path.
+            return Err(anyhow!("论文库不存在：{}（MCP 只读模式不会自动创建论文库）", root.display()));
         }
         let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -857,36 +879,136 @@ impl Library {
     }
 
     fn import_one(&self, path: &Path) -> Result<Value> {
-        if !path.exists() || path.extension().map(|e| e != "pdf").unwrap_or(true) {
+        let is_pdf = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("pdf"))
+            .unwrap_or(false);
+        if !path.is_file() || !is_pdf {
             return Err(anyhow!("not a PDF file"));
         }
-        let sha = sha256_file(path)?;
-        {
-            let conn = self.conn();
-            if let Some((id, title, deleted)) = conn
-                .query_row(
-                    "SELECT p.id,p.title,p.deleted_at FROM versions v JOIN papers p ON p.id=v.paper_id WHERE v.sha256=? AND v.kind='source'",
-                    params![sha],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<i64>>(2)?)),
-                )
-                .optional()?
-            {
-                if deleted.is_some() {
-                    conn.execute("UPDATE papers SET deleted_at=NULL WHERE id=?", params![id])?;
-                }
-                return Ok(json!({"status": "duplicate", "paper_id": id, "title": title, "sha256": sha}));
-            }
+        // LOCAL-01: take ONE immutable snapshot of the source.  Hashing, parsing
+        // and storing all use these bytes; the path is never reopened, so a
+        // concurrent replace cannot store B while recording hash(A).
+        let bytes = fs::read(path)?;
+        if !bytes.starts_with(b"%PDF-") {
+            return Err(anyhow!("文件不是有效的 PDF"));
         }
-        let (meta, text) = pdfmeta::inspect(path)?;
-        let paper_id = Uuid::new_v4().to_string();
-        let version_id = Uuid::new_v4().to_string();
+        let sha = sha256_bytes(&bytes);
+        fs::create_dir_all(self.root.join("tmp"))?;
+        let tmp = self.root.join("tmp").join(format!("{}.pdf", Uuid::new_v4()));
+        fs::write(&tmp, &bytes)?;
+        let (meta, text) = match pdfmeta::inspect(&tmp) {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(error);
+            }
+        };
         let rel = format!("files/{sha}.pdf");
         let dest = self.root.join(&rel);
-        let tmp = self.root.join("tmp").join(format!("{paper_id}.pdf"));
-        fs::copy(path, &tmp)?;
-        fs::rename(&tmp, &dest)?;
-        let bytes = dest.metadata()?.len() as i64;
-        {
+        let bytes_len = bytes.len() as i64;
+
+        // LOCAL-04 / ID-03: resolve an existing paper by DOI or arXiv base id
+        // BEFORE the hash shortcut.  A BibTeX-only record or a same-DOI PDF with
+        // different bytes must attach a source version, not create a twin.
+        let mut existing: Option<String> = None;
+        if let Some(doi) = meta.doi.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+            existing = self
+                .conn()
+                .query_row(
+                    "SELECT id FROM papers WHERE lower(trim(doi))=lower(trim(?)) AND deleted_at IS NULL ORDER BY imported_at LIMIT 1",
+                    params![doi],
+                    |row| row.get(0),
+                )
+                .optional()?;
+        }
+        if existing.is_none() {
+            if let Some(base) = meta.arxiv.as_deref().map(arxiv_base_id).filter(|value| !value.is_empty()) {
+                existing = self
+                    .conn()
+                    .query_row(
+                        "SELECT id FROM papers WHERE lower(trim(arxiv)) LIKE lower(?) || '%' AND deleted_at IS NULL ORDER BY imported_at LIMIT 1",
+                        params![base],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+            }
+        }
+        if existing.is_none() {
+            existing = self
+                .conn()
+                .query_row(
+                    "SELECT p.id FROM versions v JOIN papers p ON p.id=v.paper_id WHERE v.sha256=? AND v.kind='source' LIMIT 1",
+                    params![sha],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+        }
+
+        if let Some(paper_id) = existing {
+            let same_version: Option<(String, String)> = self
+                .conn()
+                .query_row(
+                    "SELECT id,rel_path FROM versions WHERE paper_id=? AND sha256=? AND kind='source' LIMIT 1",
+                    params![paper_id, sha],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((version_id, old_rel)) = same_version {
+                let old_path = if Path::new(&old_rel).is_absolute() { PathBuf::from(&old_rel) } else { self.root.join(&old_rel) };
+                if !old_path.exists() {
+                    // LOCAL-07: the managed copy vanished; restore it from this
+                    // intact original instead of reporting "duplicate" forever.
+                    if let Some(parent) = old_path.parent() { fs::create_dir_all(parent)?; }
+                    if old_path != dest && dest.exists() {
+                        fs::copy(&dest, &old_path)?;
+                    } else {
+                        fs::rename(&tmp, &old_path)?;
+                    }
+                    let _ = fs::remove_file(&tmp);
+                    self.conn().execute(
+                        "UPDATE versions SET bytes=? WHERE id=?",
+                        params![bytes_len, version_id],
+                    )?;
+                    self.backfill_paper_meta(&paper_id, &meta)?;
+                    return Ok(json!({"status": "imported", "paper_id": paper_id, "version_id": version_id, "sha256": sha, "repaired": true, "title": meta.title, "pages": meta.pages}));
+                }
+                let _ = fs::remove_file(&tmp);
+                self.backfill_paper_meta(&paper_id, &meta)?;
+                return Ok(json!({"status": "duplicate", "paper_id": paper_id, "title": meta.title, "sha256": sha}));
+            }
+
+            // Attach the new bytes as another source version of the same paper.
+            if !dest.exists() {
+                fs::rename(&tmp, &dest)?;
+            } else {
+                let _ = fs::remove_file(&tmp);
+            }
+            let version_id = Uuid::new_v4().to_string();
+            let staged = Self::insert_source_version(self, &paper_id, &version_id, &sha, &rel, bytes_len, &meta, &text);
+            if let Err(error) = staged {
+                self.remove_managed_if_unreferenced(&rel);
+                return Err(error);
+            }
+            self.backfill_paper_meta(&paper_id, &meta)?;
+            let conn = self.conn();
+            conn.execute("UPDATE papers SET updated_at=? WHERE id=?", params![now_ms(), paper_id])?;
+            return Ok(json!({
+                "status": "imported", "paper_id": paper_id, "version_id": version_id,
+                "title": meta.title, "pages": meta.pages, "sha256": sha, "attached": true
+            }));
+        }
+
+        // Clean install: move the validated snapshot into the managed store.
+        let paper_id = Uuid::new_v4().to_string();
+        let version_id = Uuid::new_v4().to_string();
+        if !dest.exists() {
+            fs::rename(&tmp, &dest)?;
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+        let staged = (|| -> Result<()> {
             let conn = self.conn();
             let tx = conn.unchecked_transaction()?;
             tx.execute(
@@ -906,15 +1028,75 @@ impl Library {
             )?;
             tx.execute(
                 "INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,lang,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                params![version_id, paper_id, "source", sha, rel, meta.pages, bytes, "en", now_ms()],
+                params![version_id, paper_id, "source", sha, rel, meta.pages, bytes_len, "en", now_ms()],
             )?;
             Self::index_coarse_text(&tx, &paper_id, &version_id, &text)?;
             tx.commit()?;
+            Ok(())
+        })();
+        if let Err(error) = staged {
+            // LOCAL-02: the DB rolled back; never leave a managed orphan that a
+            // sync peer would replicate without its paper/version record.
+            self.remove_managed_if_unreferenced(&rel);
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
         }
         Ok(json!({
             "status": "imported", "paper_id": paper_id, "version_id": version_id,
             "title": meta.title, "pages": meta.pages, "sha256": sha
         }))
+    }
+
+    fn backfill_paper_meta(&self, paper_id: &str, meta: &pdfmeta::PdfMeta) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE papers SET
+                title=CASE WHEN trim(title)='' THEN ? ELSE title END,
+                authors=CASE WHEN trim(authors)='' THEN ? ELSE authors END,
+                year=COALESCE(NULLIF(year,''), ?),
+                venue=CASE WHEN trim(venue)='' THEN ? ELSE venue END,
+                doi=COALESCE(NULLIF(trim(doi),''), ?),
+                arxiv=COALESCE(NULLIF(trim(arxiv),''), ?),
+                abstract=COALESCE(NULLIF(trim(abstract),''), ?)
+             WHERE id=?",
+            params![
+                meta.title, meta.authors, meta.year, meta.venue,
+                meta.doi, meta.arxiv, meta.abstract_text, paper_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn insert_source_version(
+        &self,
+        paper_id: &str,
+        version_id: &str,
+        sha: &str,
+        rel: &str,
+        bytes: i64,
+        meta: &pdfmeta::PdfMeta,
+        text: &str,
+    ) -> Result<()> {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,lang,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            params![version_id, paper_id, "source", sha, rel, meta.pages, bytes, "en", now_ms()],
+        )?;
+        Self::index_coarse_text(&tx, paper_id, version_id, text)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Delete a managed PDF only when no version row still references it.
+    fn remove_managed_if_unreferenced(&self, rel: &str) {
+        let referenced: bool = self
+            .conn()
+            .query_row("SELECT EXISTS(SELECT 1 FROM versions WHERE rel_path=?)", params![rel], |row| row.get(0))
+            .unwrap_or(true);
+        if !referenced {
+            let _ = fs::remove_file(self.root.join(rel));
+        }
     }
 
     fn index_coarse_text(tx: &Connection, paper_id: &str, version_id: &str, text: &str) -> Result<()> {
@@ -1013,6 +1195,11 @@ impl Library {
     /// Only an object with a non-empty `markdown` field is accepted, which
     /// keeps `paper_json`'s parse-and-return contract meaningful.
     pub fn save_digest(&self, paper_id: &str, digest: &Value) -> Result<Value> {
+        self.save_digest_for(paper_id, digest, None)
+    }
+
+    /// AI-03: cache a digest together with the source version it was built from.
+    pub fn save_digest_for(&self, paper_id: &str, digest: &Value, version_id: Option<&str>) -> Result<Value> {
         anyhow::ensure!(digest.is_object(), "导读必须是 JSON 对象");
         anyhow::ensure!(
             digest["markdown"].as_str().map_or(false, |markdown| !markdown.trim().is_empty()),
@@ -1021,7 +1208,7 @@ impl Library {
         let stored = digest.to_string();
         anyhow::ensure!(stored.len() <= 2 * 1024 * 1024, "导读过大（最多 2MB）");
         let conn = self.conn();
-        let updated = conn.execute("UPDATE papers SET digest_json=? WHERE id=?", params![stored, paper_id])?;
+        let updated = conn.execute("UPDATE papers SET digest_json=?,digest_version_id=? WHERE id=?", params![stored, version_id, paper_id])?;
         anyhow::ensure!(updated > 0, "论文不存在");
         Ok(json!({"ok": true}))
     }
@@ -1029,12 +1216,31 @@ impl Library {
     /// Read the cached digest as JSON, `None` when the paper has never been
     /// digested (or an older cached value is no longer valid JSON).
     pub fn digest_json(&self, paper_id: &str) -> Result<Option<Value>> {
+        self.digest_json_for(paper_id, None)
+    }
+
+    /// AI-03: return the cache only when it belongs to the requested source
+    /// attachment.  A legacy NULL version is accepted only for the primary
+    /// source version, so upgrading never hides an existing digest.
+    pub fn digest_json_for(&self, paper_id: &str, version_id: Option<&str>) -> Result<Option<Value>> {
         let conn = self.conn();
-        let stored: Option<Option<String>> = conn
-            .query_row("SELECT digest_json FROM papers WHERE id=?", [paper_id], |r| r.get(0))
+        let stored: Option<(Option<String>, Option<String>)> = conn
+            .query_row("SELECT digest_json,digest_version_id FROM papers WHERE id=?", [paper_id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
-        let Some(stored) = stored else { anyhow::bail!("论文不存在") };
-        Ok(stored.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()))
+        let Some((raw, stored_version)) = stored else { anyhow::bail!("论文不存在") };
+        let Some(raw) = raw else { return Ok(None) };
+        let primary: Option<String> = conn
+            .query_row("SELECT id FROM versions WHERE paper_id=? AND kind='source' ORDER BY created_at,id LIMIT 1", [paper_id], |r| r.get(0))
+            .optional()?;
+        let wanted = version_id.map(str::to_string).or_else(|| primary.clone());
+        let same = match (stored_version.as_deref(), wanted.as_deref()) {
+            (Some(stored), Some(wanted)) => stored == wanted,
+            (None, Some(wanted)) => primary.as_deref() == Some(wanted),
+            (None, None) => true,
+            (Some(_), None) => false,
+        };
+        if !same { return Ok(None); }
+        Ok(serde_json::from_str::<Value>(&raw).ok())
     }
 
     pub fn list_papers(&self, query: &str, category: Option<&str>, tag: Option<&str>, trashed: bool, status: Option<&str>) -> Result<Vec<Value>> {
@@ -1080,6 +1286,13 @@ impl Library {
     }
 
     pub fn update_paper(&self, paper_id: &str, fields: &Value) -> Result<Value> {
+        self.update_paper_checked(paper_id, fields, None)
+    }
+
+    /// NOTE-01: optimistic revision check.  `expected_updated_at` comes from the
+    /// renderer's last successful load/save; a delayed older autosave must not
+    /// overwrite a newer note.  `None` keeps the legacy contract.
+    pub fn update_paper_checked(&self, paper_id: &str, fields: &Value, expected_updated_at: Option<i64>) -> Result<Value> {
         let allowed = ["title", "authors", "year", "venue", "doi", "arxiv", "abstract", "read_status", "notes", "short_note"];
         let mut sets: Vec<String> = Vec::new();
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -1104,8 +1317,17 @@ impl Library {
         args.push(Box::new(paper_id.to_string()));
         {
             let conn = self.conn();
+            let tx = conn.unchecked_transaction()?;
+            if let Some(expected) = expected_updated_at {
+                let current: i64 = tx
+                    .query_row("SELECT updated_at FROM papers WHERE id=?", params![paper_id], |row| row.get(0))
+                    .optional()?
+                    .ok_or_else(|| anyhow!("论文不存在"))?;
+                anyhow::ensure!(current == expected, "内容已在其他窗口更新，已保留最新版本，请重新编辑");
+            }
             let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
-            conn.execute(&format!("UPDATE papers SET {} WHERE id=?", sets.join(",")), refs.as_slice())?;
+            tx.execute(&format!("UPDATE papers SET {} WHERE id=?", sets.join(",")), refs.as_slice())?;
+            tx.commit()?;
         }
         self.get_paper(paper_id)
     }
@@ -1528,9 +1750,11 @@ impl Library {
     pub fn annotations_for_export(&self, version_id: &str) -> Result<Vec<crate::pdf_export::AnnotationRow>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT page,rects,quote,comment,color,COALESCE(style,'highlight') FROM annotations WHERE version_id=? ORDER BY page,created_at",
+            "SELECT page,rects,quote,comment,color,COALESCE(style,'highlight') FROM annotations
+             WHERE version_id=? OR (version_id IS NULL AND paper_id=(SELECT paper_id FROM versions WHERE id=?))
+             ORDER BY page,created_at",
         )?;
-        let rows = stmt.query_map(params![version_id], |r| {
+        let rows = stmt.query_map(params![version_id, version_id], |r| {
             let rects: String = r.get(1)?;
             Ok(crate::pdf_export::AnnotationRow {
                 page: r.get(0)?,
@@ -1547,6 +1771,7 @@ impl Library {
     // ---- export ---------------------------------------------------------
     pub fn export(&self, ids: Vec<String>, format: &str) -> Result<String> {
         let mut out = Vec::new();
+        let mut used_keys: HashSet<String> = HashSet::new();
         for (index, id) in ids.iter().enumerate() {
             let paper = self.get_paper(id)?;
             match format {
@@ -1556,7 +1781,20 @@ impl Library {
                 // so an unknown format never silently changes an existing flow.
                 "gbt7714" => out.push(gbt7714(index + 1, &paper)),
                 "apa" => out.push(apa(&paper)),
-                _ => out.push(bibtex(&paper)),
+                _ => {
+                    // BIB-02: keys must be unique inside one exported file and
+                    // stable for missing author/year metadata.
+                    let mut key = bibtex_key(&paper, &used_keys);
+                    if used_keys.contains(&key) {
+                        let mut suffix = b'a';
+                        while used_keys.contains(&format!("{key}{}", suffix as char)) && suffix < b'z' {
+                            suffix += 1;
+                        }
+                        key.push(suffix as char);
+                    }
+                    used_keys.insert(key.clone());
+                    out.push(bibtex(&paper, &key));
+                }
             }
         }
         Ok(out.join("\n\n"))
@@ -1817,7 +2055,22 @@ impl Library {
             // subset page indexes back to source pages.  `None` (no selector)
             // stays NULL = full translation / identity mapping.
             let selected: Option<String>=tx.query_row("SELECT pages FROM jobs WHERE id=? AND paper_id=?",params![job_id,paper_id],|r|r.get::<_,Option<String>>(0))?;
-            let page_map=selected.as_deref().and_then(parse_pages_selector).map(|map|serde_json::to_string(&map).unwrap_or_default());
+            // TR-01: the stored page_map must describe the OUTPUT PDF.  BabelDOC
+            // often keeps all source pages with untranslated placeholders; in
+            // that case the only truthful mapping is identity (NULL).  A subset
+            // map is valid only when the output really has one page per entry.
+            let source_pages: i64 = match source_version_id {
+                Some(id) => tx.query_row("SELECT pages FROM versions WHERE id=? AND paper_id=?", params![id, paper_id], |r| r.get(0)).optional()?.unwrap_or(pages),
+                None => tx.query_row("SELECT pages FROM versions WHERE paper_id=? AND kind='source' ORDER BY created_at,id LIMIT 1", params![paper_id], |r| r.get(0)).optional()?.unwrap_or(pages),
+            };
+            let selected_map = selected.as_deref().and_then(parse_pages_selector);
+            let page_map = if pages == source_pages {
+                None
+            } else if selected_map.as_ref().map(|map| map.len() as i64) == Some(pages) {
+                selected_map.map(|map| serde_json::to_string(&map).unwrap_or_default())
+            } else {
+                anyhow::bail!("翻译输出页数（{pages}）与请求页码/页码映射不一致，已拒绝发布；请重试或整篇翻译");
+            };
             rename_with_retry(&tmp,&dest)?;
             tx.execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,lang,engine,model,created_at,source_version_id,page_map) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",params![version_id,paper_id,"translated",sha,dest_rel,pages,bytes,"zh-CN","babeldoc",model,now_ms(),source_version_id,page_map])?;
             tx.execute("UPDATE papers SET updated_at=? WHERE id=?",params![now_ms(),paper_id])?;
@@ -1844,12 +2097,23 @@ impl Library {
         notes: &str,
     ) -> Result<Value> {
         if !doi.is_empty() {
-            if let Some(id) = self
+            // Bind the guard's result first: keeping the temporary `MutexGuard`
+            // alive across the `if let` body would deadlock on the nested
+            // `self.conn()` below.
+            let existing_doi: Option<String> = self
                 .conn()
-                .query_row("SELECT id FROM papers WHERE doi=? AND deleted_at IS NULL", params![doi], |r| r.get::<_, String>(0))
-                .optional()?
-            {
-                return Ok(json!({"status": "duplicate_doi", "paper_id": id}));
+                .query_row("SELECT id FROM papers WHERE lower(trim(doi))=lower(trim(?)) AND deleted_at IS NULL", params![doi], |r| r.get::<_, String>(0))
+                .optional()?;
+            if let Some(id) = existing_doi {
+                // ZOT-04: a duplicate identifier must still attach the freshly
+                // downloaded PDF when the record has no source version yet.
+                let mut attached = false;
+                if let Some(path) = pdf.filter(|path| path.exists()) {
+                    // ID-03/ZOT-04: attach any PDF whose bytes are not yet a
+                    // version of this DOI record, even when a source already exists.
+                    attached = self.attach_external_pdf(&id, path).map(|(_, created)| created).unwrap_or(false);
+                }
+                return Ok(json!({"status": "duplicate_doi", "paper_id": id, "attached": attached}));
             }
         }
         let paper_id = Uuid::new_v4().to_string();
@@ -1875,23 +2139,40 @@ impl Library {
         let mut status = "imported_without_pdf";
         if let Some(path) = pdf {
             if path.exists() {
-                let sha = sha256_file(path)?;
-                let rel = format!("files/{sha}.pdf");
-                let dest = self.root.join(&rel);
-                let tmp = self.root.join("tmp").join(format!("api-{paper_id}.pdf"));
-                fs::copy(path, &tmp)?;
-                fs::rename(&tmp, &dest)?;
-                let pages = pdfmeta::page_count(&dest).unwrap_or(0);
-                let bytes = dest.metadata()?.len() as i64;
-                let vid = Uuid::new_v4().to_string();
-                self.conn().execute(
-                    "INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,lang,engine,model,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    params![vid, paper_id, "source", sha, rel, pages, bytes, "en", "zotero-api", Option::<String>::None, now_ms()],
-                )?;
+                self.attach_external_pdf(&paper_id, path)?;
                 status = "imported";
             }
         }
         Ok(json!({"status": status, "paper_id": paper_id}))
+    }
+
+    fn attach_external_pdf(&self, paper_id: &str, path: &Path) -> Result<(String, bool)> {
+        let sha = sha256_file(path)?;
+        let rel = format!("files/{sha}.pdf");
+        let dest = self.root.join(&rel);
+        if !dest.exists() {
+            let tmp = self.root.join("tmp").join(format!("api-{}-{}.pdf", paper_id, Uuid::new_v4()));
+            fs::copy(path, &tmp)?;
+            fs::rename(&tmp, &dest)?;
+        }
+        let pages = pdfmeta::page_count(&dest).unwrap_or(0);
+        let bytes = dest.metadata()?.len() as i64;
+        let existing: Option<String> = self.conn().query_row(
+            "SELECT id FROM versions WHERE paper_id=? AND kind='source' AND sha256=?",
+            params![paper_id, sha], |r| r.get(0),
+        ).optional()?;
+        let (vid, created) = match existing {
+            Some(id) => (id, false),
+            None => {
+                let id = Uuid::new_v4().to_string();
+                self.conn().execute(
+                    "INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,lang,engine,model,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    params![id, paper_id, "source", sha, rel, pages, bytes, "en", "zotero-api", Option::<String>::None, now_ms()],
+                )?;
+                (id, true)
+            }
+        };
+        Ok((vid, created))
     }
 
     // ---- gateway --------------------------------------------------------
@@ -2217,11 +2498,28 @@ fn probe_timeout(params: &Value) -> std::time::Duration {
     std::time::Duration::from_millis(millis as u64)
 }
 
-fn bibtex(p: &Value) -> String {
+/// Stable BibTeX key base: first author's surname (or `moonlight`), plus year.
+fn bibtex_key(p: &Value, used: &HashSet<String>) -> String {
+    let authors = p["authors"].as_str().unwrap_or("");
+    let first = authors.split([',', ';']).next().unwrap_or("").trim();
+    let name: String = first
+        .split_whitespace()
+        .last()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .take(24)
+        .collect();
+    let year: String = p["year"].as_str().unwrap_or("").chars().filter(|c| c.is_ascii_digit()).take(4).collect();
+    let mut key = format!("{}{}", if name.is_empty() { "moonlight" } else { name.as_str() }, year).to_ascii_lowercase();
+    if key.is_empty() { key = "moonlight".into(); }
+    let _ = used;
+    key
+}
+
+fn bibtex(p: &Value, key: &str) -> String {
     let title = p["title"].as_str().unwrap_or("Untitled");
     let authors = p["authors"].as_str().unwrap_or("");
-    let first = authors.split([',', ';']).next().unwrap_or("anon").trim();
-    let key: String = first.chars().filter(|c| c.is_alphanumeric()).take(20).collect::<String>() + p["year"].as_str().unwrap_or("");
     let mut fields = vec![format!("  title = {{{title}}}")];
     let joined = authors.split([',', ';']).map(|a| a.trim()).filter(|a| !a.is_empty()).collect::<Vec<_>>().join(" and ");
     if !joined.is_empty() {
@@ -2751,6 +3049,23 @@ mod gateway_tests {
             "INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,lang,created_at) VALUES(?,?,'source','sha-source','files/source.pdf',10,1,'en',?)",
             params![source_id, paper_id, now_ms()],
         ).unwrap();
+        let write_pages = |path: &Path, pages: usize| {
+            use lopdf::Object;
+            let mut doc = lopdf::Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let kids = (0..pages).map(|_| {
+                Object::Reference(doc.add_object(lopdf::dictionary! {
+                    "Type" => "Page", "Parent" => pages_id,
+                    "MediaBox" => Object::Array(vec![Object::Integer(0), Object::Integer(0), Object::Integer(612), Object::Integer(792)])
+                }))
+            }).collect::<Vec<_>>();
+            doc.objects.insert(pages_id, Object::Dictionary(lopdf::dictionary! {
+                "Type" => "Pages", "Kids" => Object::Array(kids), "Count" => Object::Integer(pages as i64)
+            }));
+            let catalog_id = doc.add_object(lopdf::dictionary! {"Type" => "Catalog", "Pages" => Object::Reference(pages_id)});
+            doc.trailer.set("Root", Object::Reference(catalog_id));
+            doc.save(path).unwrap();
+        };
         let attach = |pages: Option<&str>| {
             let job_id = Uuid::new_v4().to_string();
             lib.conn().execute(
@@ -2758,7 +3073,9 @@ mod gateway_tests {
                 params![job_id, paper_id, pages, now_ms(), now_ms()],
             ).unwrap();
             let output = root.join(format!("subset-{job_id}.pdf"));
-            fs::copy(&sample, &output).unwrap();
+            if pages.is_some() { fs::copy(&sample, &output).unwrap(); }
+            // A full translation of the 10-page source must really have 10 pages.
+            else { write_pages(&output, 10); }
             let version_id = lib.attach_translation(&paper_id, &output, &job_id, None).unwrap();
             (job_id, version_id)
         };
@@ -2791,9 +3108,11 @@ mod gateway_tests {
         assert!(full["page_map"].is_null(), "full translations keep the identity mapping");
         lib.set_blocks(&paper_id, &full_id, 0, vec![json!({"text":"全文译文","bbox":[1,1,10,10]})]).unwrap();
         assert_eq!(lib.blocks(&paper_id, &full_id, 0).unwrap().len(), 1);
-        assert!(lib.set_blocks(&paper_id, &full_id, 1, vec![json!({"text":"越界"})]).is_err());
+        // The full output really has 10 pages, so page 9 is valid and 10 is not.
+        lib.set_blocks(&paper_id, &full_id, 9, vec![json!({"text":"末页","bbox":[1,1,10,10]})]).unwrap();
+        assert!(lib.set_blocks(&paper_id, &full_id, 10, vec![json!({"text":"越界"})]).is_err());
         lib.add_annotation(&paper_id, 0, json!([]), "全文批注", "yellow", "", "translated", Some(&full_id)).unwrap();
-        assert!(lib.add_annotation(&paper_id, 1, json!([]), "越界", "yellow", "", "translated", Some(&full_id)).is_err());
+        assert!(lib.add_annotation(&paper_id, 10, json!([]), "越界", "yellow", "", "translated", Some(&full_id)).is_err());
         drop(lib);
         fs::remove_dir_all(root).unwrap();
     }
@@ -3513,5 +3832,94 @@ mod gateway_tests {
         drop(mcp);
         drop(owner);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reimport_repairs_a_missing_managed_copy_and_accepts_uppercase_extension() {
+        let root = std::env::temp_dir().join(format!("moonlight-repair-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("PAPER.PDF");
+        fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../samples/generated/narrow-column.pdf"), &source).unwrap();
+        let lib = Library::new(&root.join("lib")).unwrap();
+        let first = lib.import_paths(vec![source.to_string_lossy().to_string()]).pop().unwrap();
+        assert_eq!(first["status"], json!("imported"), "{first}");
+        let sha = first["sha256"].as_str().unwrap().to_string();
+        let managed = lib.root().join(format!("files/{sha}.pdf"));
+        fs::remove_file(&managed).unwrap();
+        let again = lib.import_paths(vec![source.to_string_lossy().to_string()]).pop().unwrap();
+        assert_eq!(again["status"], json!("imported"), "a missing managed copy must be repaired: {again}");
+        assert_eq!(again["repaired"], json!(true), "{again}");
+        assert!(managed.is_file());
+        let versions: i64 = lib.conn().query_row("SELECT COUNT(*) FROM versions", [], |r| r.get(0)).unwrap();
+        assert_eq!(versions, 1, "repair must not create a duplicate version");
+        drop(lib);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn same_doi_different_bytes_attaches_one_extra_version() {
+        use lopdf::Object;
+        let root = std::env::temp_dir().join(format!("moonlight-doi-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let first_pdf = root.join("a.pdf");
+        fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../samples/generated/narrow-column.pdf"), &first_pdf).unwrap();
+        let second_pdf = root.join("b.pdf");
+        let mut doc = lopdf::Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(lopdf::dictionary! {"Type"=>"Page","Parent"=>pages_id,"MediaBox"=>Object::Array(vec![Object::Integer(0),Object::Integer(0),Object::Integer(300),Object::Integer(400)])});
+        doc.objects.insert(pages_id, Object::Dictionary(lopdf::dictionary! {"Type"=>"Pages","Kids"=>Object::Array(vec![Object::Reference(page_id)]),"Count"=>Object::Integer(1)}));
+        let catalog_id = doc.add_object(lopdf::dictionary! {"Type"=>"Catalog","Pages"=>Object::Reference(pages_id)});
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        doc.save(&second_pdf).unwrap();
+        let lib = Library::new(&root.join("lib")).unwrap();
+        let one = lib.import_external(Some(&first_pdf), "Same DOI", "A", Some("2024"), "Venue", "10.1000/same", "", None, "").unwrap();
+        assert_eq!(one["status"], json!("imported"), "{one}");
+        let two = lib.import_external(Some(&second_pdf), "Same DOI", "A", Some("2024"), "Venue", "10.1000/same", "", None, "").unwrap();
+        assert_eq!(two["status"], json!("duplicate_doi"), "{two}");
+        assert_eq!(two["attached"], json!(true), "the second PDF must attach to the DOI record: {two}");
+        let papers: i64 = lib.conn().query_row("SELECT COUNT(*) FROM papers", [], |r| r.get(0)).unwrap();
+        assert_eq!(papers, 1);
+        let versions: i64 = lib.conn().query_row("SELECT COUNT(*) FROM versions WHERE paper_id=?", params![one["paper_id"].as_str().unwrap()], |r| r.get(0)).unwrap();
+        assert_eq!(versions, 2);
+        drop(lib);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_note_updates_are_rejected_without_overwriting_newer_text() {
+        let (lib, root) = temp_library();
+        lib.conn().execute("INSERT INTO papers(id,title,authors,imported_at,updated_at) VALUES('p','P','A',1,1)", []).unwrap();
+        let current: i64 = lib.conn().query_row("SELECT updated_at FROM papers WHERE id='p'", [], |r| r.get(0)).unwrap();
+        let error = lib.update_paper_checked("p", &json!({"notes":"stale"}), Some(current - 1)).unwrap_err().to_string();
+        assert!(error.contains("其他窗口"), "{error}");
+        lib.update_paper_checked("p", &json!({"notes":"fresh"}), Some(current)).unwrap();
+        let notes: String = lib.conn().query_row("SELECT notes FROM papers WHERE id='p'", [], |r| r.get(0)).unwrap();
+        assert_eq!(notes, "fresh");
+        drop(lib);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn translation_output_page_count_must_match_the_page_map() {
+        let (lib, root) = temp_library();
+        lib.conn().execute("INSERT INTO papers(id,title,authors,imported_at,updated_at) VALUES('p','P','A',1,1)", []).unwrap();
+        lib.conn().execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,lang,created_at) VALUES('s','p','source','sha','files/s.pdf',10,1,'en',1)", []).unwrap();
+        let job = "job-mismatch";
+        lib.conn().execute("INSERT INTO jobs(id,paper_id,status,pages,created_at,updated_at) VALUES(?,'p','translating','1-2',1,1)", params![job]).unwrap();
+        let output = root.join("out.pdf");
+        fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../samples/generated/narrow-column.pdf"), &output).unwrap();
+        let error = lib.attach_translation("p", &output, job, Some("s")).unwrap_err().to_string();
+        assert!(error.contains("页数"), "{error}");
+        let status: String = lib.conn().query_row("SELECT status FROM jobs WHERE id=?", [job], |r| r.get(0)).unwrap();
+        assert_eq!(status, "translating", "the job must not be published as completed");
+        drop(lib);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mcp_does_not_create_a_missing_library() {
+        let root = std::env::temp_dir().join(format!("moonlight-mcp-missing-{}", Uuid::new_v4()));
+        assert!(Library::open_for_mcp(&root).is_err());
+        assert!(!root.exists(), "read-only MCP must not create dirs/db/lock");
     }
 }

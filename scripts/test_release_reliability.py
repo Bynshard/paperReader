@@ -4,6 +4,30 @@ import json,sqlite3,subprocess,tempfile,unittest,time,sys
 import pymupdf
 from benchmark_library import Core,ROOT
 
+
+def is_han(char):
+ return '\u3400'<=char<='\u4dbf' or '\u4e00'<=char<='\u9fff' or '\uf900'<=char<='\ufaff'
+
+
+def han_bigrams(text):
+ # Mirrors core/src/cjk.rs: adjacent Han pairs, de-duplicated in first-seen order.
+ if text is None:return None
+ out=[];previous=None
+ for char in str(text):
+  if previous is not None and is_han(char):
+   pair=previous+char
+   if pair not in out:out.append(pair)
+   previous=char
+  else:previous=char if is_han(char) else None
+ return ' '.join(out)
+
+
+def external_sqlite(path):
+ # The Rust core registers han_bigrams() on every connection; a raw sqlite3
+ # fixture must do the same or the papers_bigram trigger aborts the INSERT.
+ db=sqlite3.connect(path);db.create_function('han_bigrams',1,han_bigrams,deterministic=True)
+ return db
+
 class Reliability(unittest.TestCase):
  def setUp(self):
   self.tmp=tempfile.TemporaryDirectory(prefix='moonlight-release-');self.base=Path(self.tmp.name);self.root=self.base/'library';self.core=Core(self.root)
@@ -51,7 +75,7 @@ class Reliability(unittest.TestCase):
   manifest['files'].append({'path':'../outside','sha256':'x'});(backup/'manifest.json').write_text(json.dumps(manifest))
   reply=self.core.send('backup_restore',source=str(backup),parent=str(self.base/'restore')).get(timeout=10);self.assertFalse(reply['ok']);self.assertFalse((self.base/'outside').exists())
  def fake_engine(self,delay):
-  script=self.base/'engine'
+  script=self.base/'fake-babeldoc'
   script.write_text(f'#!{sys.executable}\n'+f"import pathlib,sys,time,shutil\na=sys.argv;out=pathlib.Path(a[a.index('--output')+1]);out.mkdir(parents=True,exist_ok=True)\nprint('Translating',flush=True);time.sleep({delay})\nshutil.copyfile(a[a.index('--files')+1],out/'fixture.zh-CN.mono.pdf')\n")
   script.chmod(0o755);self.core.close();self.core=Core(self.root,env_overrides={'MOONLIGHT_UPSTREAM_KEY':'fixture-only','MOONLIGHT_UPSTREAM':'http://127.0.0.1:9/v1','MOONLIGHT_BABELDOC_BIN':str(script)})
  def wait_job(self,job):
@@ -80,7 +104,7 @@ class Reliability(unittest.TestCase):
   self.assertFalse(any(v['kind']=='translated' for v in self.core.call('get_paper',paper_id=self.pid)['versions']))
  def test_purge_requires_trash_and_keeps_shared_source(self):
   reply=self.core.send('purge_paper',paper_id=self.pid).get(timeout=10);self.assertFalse(reply['ok'])
-  with sqlite3.connect(self.root/'library.db') as db:
+  with external_sqlite(self.root/'library.db') as db:
    db.execute("INSERT INTO papers(id,title,authors,imported_at,updated_at) VALUES('shared','Other','',0,0)")
    db.execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,created_at) SELECT 'shared-v','shared',kind,sha256,rel_path,pages,bytes,created_at FROM versions WHERE id=?",[self.vid])
   original=Path(self.core.call('paper_pdf',paper_id=self.pid,kind='source')['path']);self.core.call('trash_paper',paper_id=self.pid);self.core.call('purge_paper',paper_id=self.pid);self.assertTrue(original.exists())

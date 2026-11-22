@@ -1,0 +1,1430 @@
+{
+  "commit": "1ea5c0e34cd10ca067348f5ec2b59b7ede5546c1",
+  "scope": [
+    "Real Linux Electron and packaged Electron, PDF.js, Rust JSONL and LAN HTTP, isolated SQLite fixtures",
+    "Offline model and registry responses, simulated Codex app-server and OAuth, loopback WebDAV and cloud transport fixtures",
+    "Real BabelDOC 0.6.2 against a real paper with a local model double",
+    "Direct SQL fixture or fault injection only for explicitly marked repros"
+  ],
+  "issues": {
+    "LOCAL-01": {
+      "priority": "P0",
+      "evidence": "已复现"
+    },
+    "LOCAL-02": {
+      "priority": "P0",
+      "evidence": "已复现"
+    },
+    "LOCAL-03": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "LOCAL-04": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "LOCAL-05": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "LOCAL-06": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "LOCAL-07": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "LOCAL-08": {
+      "priority": "P1",
+      "evidence": "故障注入"
+    },
+    "LOCAL-09": {
+      "priority": "P2",
+      "evidence": "已复现"
+    },
+    "ID-01": {
+      "priority": "P0",
+      "evidence": "已复现"
+    },
+    "ID-02": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "ID-03": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "ID-04": {
+      "priority": "P2",
+      "evidence": "已复现"
+    },
+    "BIB-01": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "BIB-02": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "BIB-03": {
+      "priority": "P2",
+      "evidence": "已复现"
+    },
+    "BIB-04": {
+      "priority": "P2",
+      "evidence": "已复现"
+    },
+    "BIB-05": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "ZOT-01": {
+      "priority": "P0",
+      "evidence": "故障注入"
+    },
+    "ZOT-02": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "ZOT-03": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "ZOT-04": {
+      "priority": "P2",
+      "evidence": "已复现"
+    },
+    "LIB-01": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "LIB-02": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "LIB-03": {
+      "priority": "P2",
+      "evidence": "已复现"
+    },
+    "LIB-04": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "READ-01": {
+      "priority": "P0",
+      "evidence": "已复现"
+    },
+    "READ-02": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "READ-03": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "READ-04": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "READ-05": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "READ-06": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "NOTE-01": {
+      "priority": "P0",
+      "evidence": "已复现"
+    },
+    "NOTE-02": {
+      "priority": "P0",
+      "evidence": "已复现"
+    },
+    "NOTE-03": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "NOTE-04": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "NOTE-05": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "NOTE-06": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "NOTE-07": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "TR-01": {
+      "priority": "P0",
+      "evidence": "已复现"
+    },
+    "TR-02": {
+      "priority": "P1",
+      "evidence": "源码确认"
+    },
+    "AI-01": {
+      "priority": "P0",
+      "evidence": "已复现"
+    },
+    "AI-02": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "AI-03": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "AI-04": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "SYNC-01": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "SYNC-02": {
+      "priority": "P2",
+      "evidence": "已复现"
+    },
+    "BACKUP-01": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "PAD-01": {
+      "priority": "P0",
+      "evidence": "已复现"
+    },
+    "PAD-02": {
+      "priority": "P2",
+      "evidence": "已复现"
+    },
+    "PAD-03": {
+      "priority": "P2",
+      "evidence": "源码确认"
+    },
+    "MCP-01": {
+      "priority": "P2",
+      "evidence": "已复现"
+    },
+    "MCP-02": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "SYN-01": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "SYN-02": {
+      "priority": "P1",
+      "evidence": "已复现"
+    },
+    "AGENT-01": {
+      "priority": "P1",
+      "evidence": "故障注入"
+    },
+    "REL-01": {
+      "priority": "P1",
+      "evidence": "源码确认"
+    },
+    "REL-02": {
+      "priority": "P2",
+      "evidence": "已复现"
+    },
+    "REL-03": {
+      "priority": "P1",
+      "evidence": "已复现"
+    }
+  },
+  "existing_tests": {
+    "frontend": 285,
+    "desktop_node": 99,
+    "rust_default": 176,
+    "rust_ignored_by_default": 4,
+    "zotero_and_cloud_integration": 15,
+    "fault_regressions": 6,
+    "ai_evidence_regressions": 3,
+    "production_build": "pass",
+    "release_archive_sha256": "pass",
+    "real_pdf_protocol_smoke": "pass",
+    "python_reads_rust_index": "pass",
+    "release_reliability": {
+      "existing_script": "3 fixture failures",
+      "temporary_fixture_corrections": "8 pass"
+    },
+    "rust_benchmarks": {
+      "result": "ok",
+      "passed": 4,
+      "failed": 0
+    }
+  },
+  "observations": {
+    "browser_review": {
+      "results": [
+        {
+          "name": "LAN HTTP library, native SQL imports and attachment merge",
+          "versions": [
+            {
+              "kind": "source",
+              "pages": 8,
+              "pageMap": null
+            },
+            {
+              "kind": "source",
+              "pages": 3,
+              "pageMap": null
+            },
+            {
+              "kind": "translated",
+              "pages": 3,
+              "pageMap": [
+                3,
+                4,
+                5
+              ]
+            }
+          ]
+        },
+        {
+          "name": "library full-text hit in supplementary attachment",
+          "total": 1,
+          "containsIndexedMarker": true,
+          "returnedSnippet": false,
+          "visibleJump": 0
+        },
+        {
+          "name": "partial translation changes source page on mode switch",
+          "before": "5",
+          "after": "1",
+          "persisted": 4
+        },
+        {
+          "name": "full-document find count",
+          "actualMatches": 30,
+          "displayed": "1/20"
+        },
+        {
+          "name": "rotated rectangular annotation is saved at different coordinates",
+          "error": "locator.click: Timeout 6500ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('.workspace-pane:not([hidden]) .reader').getByRole('button', { name: '保存批注', exact: true })\u001b[22m\n"
+        },
+        {
+          "name": "tablet portrait available controls and desktop-only actions",
+          "importVisible": true,
+          "importMessage": [
+            "导入失败：平板端无法打开本机文件选择器，请用桌面端导入 PDF"
+          ],
+          "viewport": 917,
+          "toolbarHeight": 171,
+          "sheetHeight": 665.59375,
+          "toolbarWidth": 917,
+          "toolbarScrollWidth": 917,
+          "controls": []
+        },
+        {
+          "name": "LAN HTTP at insecure origin: pressing Send in AI reader",
+          "secureContext": false,
+          "uuid": "undefined",
+          "explanationRequests": 0,
+          "error": "crypto.randomUUID is not a function"
+        },
+        {
+          "name": "out-of-order writes overwrite saved paper notes",
+          "before": "latest note",
+          "editor": "latest note",
+          "wasOverwritten": true,
+          "database": "older note"
+        },
+        {
+          "name": "keyboard Delete with selected and inspected papers",
+          "inspected": "Audit Main",
+          "selected": "Attention Is All You Need",
+          "dialogText": [
+            "将《Audit Main》移入回收站？"
+          ],
+          "trashed": [
+            "Audit Main"
+          ]
+        },
+        {
+          "name": "unpaired browser first screen",
+          "feedback": "加载失败：平板端尚未配对：请用桌面端显示的带 token 链接重新打开",
+          "buttons": [
+            "全部论文…",
+            "星标",
+            "未读",
+            "回收站",
+            "新建 / 管理",
+            "管理",
+            "任务中心",
+            "设置与状态",
+            "导入",
+            "",
+            "",
+            "显示列",
+            "全部",
+            "未读",
+            "在读",
+            "已读",
+            "已有译文",
+            "星标",
+            "",
+            "导入 PDF",
+            "上一页",
+            "下一页"
+          ]
+        },
+        {
+          "name": "real Electron preload, native chooser import and PDF protocol",
+          "topLevel": "file",
+          "pdfProtocol": "moonlight-pdf"
+        },
+        {
+          "name": "offline OCR in real Electron renderer",
+          "error": "locator.dblclick: Timeout 10000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('.paper-title').filter({ hasText: /scanned/i }).first()\u001b[22m\n"
+        }
+      ],
+      "errors": [
+        "crypto.randomUUID is not a function"
+      ]
+    },
+    "desktop_review": {
+      "results": [
+        {
+          "name": "real Electron preload, native chooser import and PDF protocol",
+          "topLevel": "file",
+          "pdfProtocol": "moonlight-pdf"
+        },
+        {
+          "name": "unrotated and rotated rectangular annotations",
+          "output": [
+            {
+              "rotation": 0,
+              "box": {
+                "x": 383.64750000000004,
+                "y": 503.0078125,
+                "w": 140.146875,
+                "h": 145.09375
+              },
+              "painted": {
+                "x": 383.640625,
+                "y": 503,
+                "width": 140.140625,
+                "height": 145.09375
+              },
+              "displacementPx": 0
+            },
+            {
+              "rotation": 90,
+              "box": {
+                "x": 383.64750000000004,
+                "y": 503.0078125,
+                "w": 140.146875,
+                "h": 145.09375
+              },
+              "painted": {
+                "x": 1000.28125,
+                "y": 575.546875,
+                "width": 112.109375,
+                "height": 181.359375
+              },
+              "displacementPx": 609
+            }
+          ]
+        },
+        {
+          "name": "offline OCR in real Electron renderer",
+          "error": "locator.dblclick: Timeout 10000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('.paper-row[data-paper-id=\"c8a51c4e-bf83-4e14-add5-3b0b79358f9e\"] .paper-title')\u001b[22m\n"
+        }
+      ],
+      "errors": []
+    },
+    "local_import_core": {
+      "mix": {
+        "mixed_result": {
+          "corrupt.pdf": {
+            "status": "failed",
+            "error": "Invalid cross-reference table (invalid start value)"
+          },
+          "中文 文件 01.pdf": {
+            "status": "imported",
+            "title": "Unicode Filename Paper",
+            "pages": 2,
+            "indexed_pages": 2,
+            "needs_pdf_password": false,
+            "sha_matches_contents": true
+          },
+          "same-content-renamed.pdf": {
+            "status": "duplicate",
+            "title": "Unicode Filename Paper"
+          },
+          "ValidUpper.PDF": {
+            "status": "failed",
+            "error": "not a PDF file"
+          },
+          "encrypted.pdf": {
+            "status": "imported",
+            "title": "Untitled",
+            "pages": 1,
+            "indexed_pages": 0,
+            "needs_pdf_password": true,
+            "sha_matches_contents": true
+          },
+          "no-pages.pdf": {
+            "status": "imported",
+            "title": "Untitled",
+            "pages": 0,
+            "indexed_pages": 0,
+            "needs_pdf_password": false,
+            "sha_matches_contents": true
+          },
+          "scanned-page.pdf": {
+            "status": "imported",
+            "title": "Untitled",
+            "pages": 1,
+            "indexed_pages": 0,
+            "needs_pdf_password": false,
+            "sha_matches_contents": true
+          },
+          "rotated-cropbox.pdf": {
+            "status": "imported",
+            "title": "Layout-preserving translation must keep the page geometry, the reading order and the",
+            "pages": 1,
+            "indexed_pages": 1,
+            "needs_pdf_password": false,
+            "sha_matches_contents": true
+          },
+          "missing.pdf": {
+            "status": "failed",
+            "error": "not a PDF file"
+          }
+        },
+        "index_pages_zero_based": {
+          "UniquePageOneMarker": 0,
+          "UniquePageTwoMarker": 1
+        },
+        "trashed_import_result": "duplicate",
+        "trashed_row_restored": true,
+        "note_retained": "retained note"
+      },
+      "source_snapshot": {
+        "saved_hash_is_first_file": true,
+        "stored_file_hash_matches_database": false,
+        "title_parsed_from": "Different Snapshot B",
+        "reimport_original": "duplicate",
+        "reimport_actual_stored_file": "imported",
+        "list_rows_while_worker_stopped": 1,
+        "backup_waited_while_worker_stopped": true,
+        "backup_finished_after_worker_resumed": true
+      },
+      "metadata": {
+        "database_metadata": {
+          "title": "The Paper Being Imported",
+          "authors": "Alice Example",
+          "year": "2024",
+          "doi": "10.5555/reference-only",
+          "arxiv": null,
+          "deleted": false,
+          "notes": ""
+        },
+        "fixture_actual_identifier": null,
+        "what_the_selected_doi_identifies": "a references entry; never looked up on the network"
+      },
+      "metadata_only_attachment": {
+        "row_count": 2,
+        "same_doi_records": [
+          {
+            "doi": "10.5555/local-fixture-attachment-match",
+            "pdf_pages": 1,
+            "kept_note": false
+          },
+          {
+            "doi": "10.5555/local-fixture-attachment-match",
+            "pdf_pages": null,
+            "kept_note": true
+          }
+        ]
+      },
+      "partial_commit": {
+        "failed_file_status": "failed",
+        "paper_rows_after_failure": 0,
+        "managed_file_still_present": true,
+        "cloud_uploaded": 1,
+        "other_device_copied_unlinked_pdf": true,
+        "other_device_paper_count": 0,
+        "retry_status": "imported"
+      }
+    },
+    "local_import_electron": {
+      "cancelled chooser": {
+        "count": 0
+      },
+      "real mixed import via chooser and list details": {
+        "titles": [
+          "Untitled",
+          "Unicode Filename Paper"
+        ],
+        "feedback": "导入 2 篇，跳过重复 1 篇，失败 2 篇"
+      },
+      "encrypted document accepted but cannot be opened": {
+        "pdf_error": "No password given",
+        "password_entry_count": 0
+      },
+      "CDP file drop uses actual Electron file paths": {
+        "drop": [
+          {
+            "name": "Drop lower.pdf",
+            "resolves": true
+          }
+        ],
+        "count": 3
+      },
+      "zero-page file is imported and then opened": {
+        "reader_message": "Invalid page request.",
+        "rendered_canvases": 0
+      },
+      "second batch timeout can still commit files": {
+        "feedback": "导入失败：Error invoking remote method 'dialog:pick-pdfs': Error: sidecar timeout: import_pdfs",
+        "first_batch_file_persisted": true,
+        "timed_out_second_batch_file_persisted": true
+      },
+      "renderer_errors": []
+    },
+    "identifier_import": {
+      "unverified_attachment": {
+        "result": {
+          "status": "imported",
+          "paper_id": "cb588311-4953-4a29-88ed-3f12c1cec210",
+          "title": "Completely Different Resolver Title",
+          "source": "doi",
+          "metadata_filled": true,
+          "doi": "10.1234/fixture"
+        },
+        "persistedTitle": "Completely Different Resolver Title",
+        "persistedDoi": "10.1234/fixture",
+        "bytesAreFixture": true
+      },
+      "same_doi_distinct_pdfs": {
+        "status": "imported",
+        "differentPapers": true,
+        "firstId": "cb588311-4953-4a29-88ed-3f12c1cec210",
+        "secondId": "357aa00d-98ff-4db0-8210-e5d2aa676155"
+      },
+      "duplicate_metadata": {
+        "status": "duplicate",
+        "originalTitle": "Different Snapshot A",
+        "doiBefore": null,
+        "doiAfter": null,
+        "responseDoi": "10.1234/fixture"
+      },
+      "no_link_fallback": {
+        "error": "PDF 下载请求失败：HTTP 403",
+        "urls": [
+          "https://api.crossref.org/works/10.1234%2Ffixture",
+          "https://publisher.invalid/first.pdf"
+        ]
+      },
+      "arxiv_two_versions": {
+        "a": {
+          "status": "imported",
+          "paper_id": "6ff44f65-2f6f-4eed-a937-e0974a598f01",
+          "title": "Same Evolving Paper",
+          "source": "arxiv",
+          "metadata_filled": true,
+          "arxiv": "2501.12345"
+        },
+        "b": {
+          "status": "imported",
+          "paper_id": "a9a33d83-f408-4c69-82ea-95b9703d4734",
+          "title": "Same Evolving Paper",
+          "source": "arxiv",
+          "metadata_filled": true,
+          "arxiv": "2501.12345"
+        },
+        "distinctRecords": true
+      }
+    },
+    "bibliography_organization_zotero_mcp": {
+      "distinct_dois_same_title": {
+        "duplicates": 1,
+        "errors": [],
+        "failed": 0,
+        "imported": 1
+      },
+      "distinct_dois_retained": [
+        "10.1000/first"
+      ],
+      "bibtex_export": "@article{AdaLovelace2024,\n  title = {Alpha on Ice},\n  author = {Ada Lovelace},\n  year = {2024}\n}\n\n@article{AdaLovelace2024,\n  title = {Beta on Ice},\n  author = {Ada Lovelace},\n  year = {2024}\n}\n\n@article{,\n  title = {An Anonymous Record}\n}",
+      "bibtex_macro_result": {
+        "duplicates": 0,
+        "errors": [],
+        "failed": 0,
+        "imported": 2
+      },
+      "bibtex_macro_venue": "demoName",
+      "bibtex_concatenation": [
+        "Concatenatedtitle"
+      ],
+      "bibtex_malformed": {
+        "duplicates": 0,
+        "errors": [
+          "第 1 条：BibTeX 条目缺少结束括号"
+        ],
+        "failed": 1,
+        "imported": 0
+      },
+      "ris_roundtrip": {
+        "import": {
+          "duplicates": 0,
+          "errors": [],
+          "failed": 0,
+          "imported": 1
+        },
+        "author": "Doe, Jane",
+        "abstract": "Head paragraph",
+        "export": "TY  - JOUR\nTI  - Continuation Demo\nAU  - Doe\nAU  - Jane\nER  - "
+      },
+      "folder_collision_rejected_by_move": "{'error': '同一目录下已有这个名称', 'id': 23, 'ok': False, 'protocol': 1}",
+      "folder_delete": {
+        "deleted": "051d8c3b-aa49-4837-8905-6426673ba813",
+        "ok": true,
+        "papers_unassigned": 0,
+        "parent_id": null,
+        "reparented": 1
+      },
+      "folders_after_delete": [
+        [
+          "Same",
+          null
+        ],
+        [
+          "Same",
+          null
+        ],
+        [
+          "实验",
+          null
+        ],
+        [
+          "已读",
+          null
+        ],
+        [
+          "待读",
+          null
+        ],
+        [
+          "方法",
+          null
+        ],
+        [
+          "精读",
+          null
+        ]
+      ],
+      "chat_saved": {
+        "id": "283a3f44-f390-42a4-bd0b-0303b3134327"
+      },
+      "chat_after_merge": [
+        {
+          "answer": "The PDF.",
+          "created_at": 1795313718875,
+          "id": "283a3f44-f390-42a4-bd0b-0303b3134327",
+          "kind": "ask",
+          "model": null,
+          "question": "Which source?",
+          "reasoning": "",
+          "sources": [
+            {
+              "id": "S1",
+              "page": 0,
+              "text": "source text",
+              "version_id": "18080c3a-eadb-4c61-9d3f-5670167ff12f"
+            }
+          ],
+          "warnings": []
+        }
+      ],
+      "remaining_version_ids": [
+        "17ca414e-1455-4be4-b5a4-3679ace16218"
+      ],
+      "mcp_missing_root": {
+        "returncode": 0,
+        "response": "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"capabilities\":{\"tools\":{\"listChanged\":false}},\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"moonlight\",\"version\":\"0.1.0\"}}}",
+        "created": [
+          ".moonlight.lock",
+          "derived",
+          "files",
+          "library.db",
+          "tmp"
+        ]
+      },
+      "zotero_shared": {
+        "errors": [
+          {
+            "error": "fixture main insert failure: Error code 1811: A RAISE function within a trigger fired",
+            "item": "PAPER001",
+            "library": 1
+          }
+        ],
+        "imported": 4,
+        "survivors": 1,
+        "versions": 1,
+        "resolved_file_exists": false
+      },
+      "zotero_malformed": {
+        "errors": [
+          {
+            "error": "invalid PDF <temporary-fixture>/Zotero/storage/ATTACH01/primary.pdf: Invalid cross-reference table (invalid start value)",
+            "item": "PAPER001",
+            "library": 1
+          }
+        ],
+        "warnings": [],
+        "orphan_files": [
+          "files/4cfc2dd58db70ab66b9d3adaadbbbc84858429a5b9f8a04d3272a40b5877bf84.pdf"
+        ],
+        "version_references": 0
+      },
+      "zotero_styles": {
+        "import_errors": [],
+        "input_styles": [
+          1,
+          5
+        ],
+        "output_styles": [
+          "highlight",
+          "highlight"
+        ]
+      }
+    },
+    "zotero_api_synthesis_mcp_python": {
+      "zotero_legacy_pdf_dropped": {
+        "bib": {
+          "duplicates": 0,
+          "errors": [],
+          "failed": 0,
+          "imported": 1
+        },
+        "report": {
+          "errors": [],
+          "imported": 1,
+          "items": 1,
+          "source": "local_api",
+          "without_pdf": 0
+        },
+        "versions": 0,
+        "requests": [
+          "/zotero/items?format=json&limit=100&start=0",
+          "/zotero/items/PAPERONLY/children?format=json",
+          "/zotero/items/CHECK311/file"
+        ],
+        "temp_copies": [
+          "moonlight-zotero-CHECK311.pdf"
+        ]
+      },
+      "matrix_contract": {
+        "expected_page": 1,
+        "response": {
+          "dimensions": [
+            "请比较这些研究在训练阶段的数据选择、标注质量、计算成本、实际显存占用、部署路径以…"
+          ],
+          "rows": [
+            {
+              "cells": {
+                "请比较这些研究在训练阶段的数据选择、标注质量、计算成本、实际显存占用、部署路径以…": {
+                  "page": 1,
+                  "text": "The benchmark improved",
+                  "version_id": "59738211-6615-4e31-a6d6-84eddc69c60c"
+                }
+              },
+              "paper_id": "bd39bb98-16dd-4bcd-baa6-9f808b2ed071",
+              "title": "Different Snapshot A"
+            },
+            {
+              "cells": {
+                "请比较这些研究在训练阶段的数据选择、标注质量、计算成本、实际显存占用、部署路径以…": {
+                  "text": "Hypothetical second answer"
+                }
+              },
+              "paper_id": "ced203b9-45e7-4b10-8605-41fe1992e5a8",
+              "title": "Different Snapshot B"
+            }
+          ]
+        },
+        "question_len": 62,
+        "full_question_sent": false,
+        "truncated_question_sent": true
+      },
+      "mcp_seeded_matches": 1,
+      "mcp_search_beyond_limit": {
+        "content": [
+          {
+            "text": "{\"items\":[],\"note\":\"未在原文中检索到包含检索词的段落；请换用更常见的英文术语。\",\"paper_id\":\"bd39bb98-16dd-4bcd-baa6-9f808b2ed071\",\"query\":\"lateronlyuniqueproof\",\"version_id\":\"59738211-6615-4e31-a6d6-84eddc69c60c\"}",
+            "type": "text"
+          }
+        ],
+        "isError": false
+      },
+      "python_backend": {
+        "returncode": 0,
+        "methods": [
+          "ping",
+          "save_paper",
+          "set_reading_position",
+          "list_jobs",
+          "synthesis_matrix"
+        ],
+        "messages": [
+          {
+            "protocol": 1,
+            "event": "ready",
+            "version": "0.1.0",
+            "root": "<temporary-fixture>/python"
+          },
+          {
+            "protocol": 1,
+            "id": 0,
+            "ok": true,
+            "result": {
+              "pong": true,
+              "version": "0.1.0"
+            }
+          },
+          {
+            "protocol": 1,
+            "id": 1,
+            "ok": false,
+            "error": "ValueError: unknown method save_paper"
+          },
+          {
+            "protocol": 1,
+            "id": 2,
+            "ok": false,
+            "error": "ValueError: unknown method set_reading_position"
+          },
+          {
+            "protocol": 1,
+            "id": 3,
+            "ok": false,
+            "error": "ValueError: unknown method list_jobs"
+          },
+          {
+            "protocol": 1,
+            "id": 4,
+            "ok": false,
+            "error": "ValueError: unknown method synthesis_matrix"
+          }
+        ]
+      }
+    },
+    "reader_current_round": [
+      {
+        "name": "partial translation visible but current-page OCR uses source numbering",
+        "sourcePageDisplayed": "5",
+        "physicalTranslationPage": 2,
+        "toast": "OCR 失败：页码无效"
+      },
+      {
+        "name": "export annotated PDF while viewing translated PDF produces source PDF",
+        "selectedMode": "translated",
+        "translationPages": 3,
+        "exported": {
+          "pages": 8,
+          "title": "Audit Main",
+          "firstLine": "Audit Main - physical page 1"
+        },
+        "toast": "带批注 PDF 已另存为：<temporary-fixture>/annotated-output.pdf（0 条批注）"
+      },
+      {
+        "name": "page thumbnail from source persists after source attachment switch",
+        "stillOldAfterSwitch": true,
+        "changedAfterReopening": true
+      },
+      {
+        "name": "dirty note when quitting the whole app",
+        "attempted": "New paragraph before immediate app close",
+        "persisted": "Known previously saved paragraph"
+      }
+    ],
+    "matrix_and_agent_components": {
+      "matrix": {
+        "core_page": 1,
+        "displayed_page": 2,
+        "open_callback_page": 2,
+        "markdown_page": 2
+      },
+      "agent_fault": {
+        "groups": 2,
+        "first_group_applied": true,
+        "second_group_rejected": true,
+        "overall_failure_message": true,
+        "refreshes": 0
+      }
+    },
+    "pdf_export_context_and_translation": {
+      "export_styles": {
+        "styles_saved": {
+          "underline": "highlight",
+          "strikeout": "highlight",
+          "highlight": "highlight"
+        },
+        "legacy_visible_in_api": true,
+        "exported_count": 3,
+        "legacy_exported": false,
+        "cropbox_expected_top_left": [
+          54.6,
+          106.0
+        ],
+        "cropbox_actual_top_left": [
+          -0.44000244140625,
+          38.4000244140625
+        ]
+      },
+      "partial_export": {
+        "stored_annotations": 3,
+        "export_ok": true,
+        "reported_count": 0,
+        "pdf_annotations_per_page": [
+          0,
+          0,
+          0
+        ]
+      },
+      "translation_accepts_wrong_pages": {
+        "status": "completed",
+        "pdf_page_count": 8,
+        "page_map": [
+          3,
+          4,
+          5
+        ],
+        "mapped_as_original_page": 4,
+        "what_the_first_view_actually_contains": "Original document marker for physical PDF page 1.",
+        "fourth_pdf_page_indexing": "page outside translated subset"
+      },
+      "stale_digest": {
+        "first_generated_from": "supplement",
+        "second_requested": "main document",
+        "second_returned": "supplement",
+        "same_exact_response": true,
+        "model_calls_total": 1
+      },
+      "missing_reimport": {
+        "reimport_status": "duplicate",
+        "still_missing": true,
+        "paper_record_still_exists": "Healthy PDF",
+        "backup_can_be_created": false
+      },
+      "translated_attachment_retrieval": {
+        "main_before_translation": {
+          "pages": [
+            1,
+            2,
+            4,
+            6,
+            8,
+            10,
+            12,
+            14
+          ],
+          "hits": 0
+        },
+        "main_after_indexing_supplement_translation": {
+          "pages": [
+            12
+          ],
+          "hits": 1,
+          "sample": "Alpine unrelated model document marker for physical PDF page 12."
+        },
+        "supplement": {
+          "pages": [
+            12
+          ],
+          "hits": 1
+        }
+      },
+      "taxonomy_sync": {
+        "source": {
+          "parent_present": false,
+          "child_parent": null,
+          "tags": [
+            "RenamedTag"
+          ],
+          "paper_tags": [
+            "RenamedTag"
+          ],
+          "paper_categories": []
+        },
+        "receiver": {
+          "parent_present": true,
+          "child_parent": null,
+          "tags": [
+            "OldTagToRename",
+            "RenamedTag"
+          ],
+          "paper_tags": [
+            "RenamedTag"
+          ],
+          "paper_categories": []
+        },
+        "push_status": "completed",
+        "pull_status": "completed"
+      }
+    },
+    "model_transport": {
+      "stream": {
+        "cancel_during_silent_upstream": {
+          "cancel_acknowledged": true,
+          "settled_within_1250ms": false,
+          "settled_after_upstream_resumed": true
+        },
+        "truncated_sse": {
+          "upstream_omitted_done_and_finish_reason": true,
+          "successful_response": true,
+          "answer_persisted": "First unfinished sentence"
+        }
+      },
+      "route": {
+        "translation_text_routed_to": "chat endpoint",
+        "question_after_reload_routed_to": "chat endpoint",
+        "question_after_restart_routed_to": "translation endpoint",
+        "qa_models_received": [
+          "qa-model",
+          "qa-model"
+        ],
+        "translation_models_received": [
+          "translation-model"
+        ]
+      }
+    },
+    "sync_backup": {
+      "file_conflict_visible_after_restore": true,
+      "resync": "completed",
+      "resync_pull_count": 0,
+      "can_resolve_remote_after_restore": false,
+      "error_kind": "ENOENT",
+      "original_library_can_select_remote": true
+    },
+    "linked_snapshot_backup": {
+      "zoteroErrors": [],
+      "sourceResourceExists": true,
+      "backupCompleted": true,
+      "restoreCompleted": true,
+      "restoredStatus": "copied",
+      "restoredHtmlExists": true,
+      "restoredHtmlReferencesResource": true,
+      "restoredResourceExists": false
+    },
+    "real_babeldoc": {
+      "job_status": "completed",
+      "error": null,
+      "local_model_calls": 17,
+      "selector": "3-4",
+      "page_map": [
+        2,
+        3
+      ],
+      "pdf_pages": 15,
+      "pages_text": [
+        "Provided proper attribution is provided, Google hereby grants permission to",
+        "1",
+        "这是用于验证页码的本地替身译文，不代表翻译质量。",
+        "这是用于验证页码的本地替身译文。",
+        "output values. These are concatenated and once again projected, resulting in the final values, as",
+        "Table 1: Maximum path lengths, per-layer complexity and minimum number of sequential operations",
+        "length n is smaller than the representation dimensionality d, which is most often the case with",
+        "Table 2: The Transformer achieves better BLEU scores than previous state-of-the-art models on the",
+        "Table 3: Variations on the Transformer architecture. Unlisted values are identical to those of the base",
+        "Table 4: The Transformer generalizes well to English constituency parsing (Results are on Section 23",
+        "[5] Kyunghyun Cho, Bart van Merrienboer, Caglar Gulcehre, Fethi Bougares, Holger Schwenk,",
+        "[25] Mitchell P Marcus, Mary Ann Marcinkiewicz, and Beatrice Santorini. Building a large annotated",
+        "Attention Visualizations",
+        "The",
+        "The"
+      ]
+    },
+    "packaged_linux": {
+      "paper": "Attention Is All You Need",
+      "pdf": "moonlight-pdf",
+      "isPackaged": true,
+      "lan": {
+        "html": 200,
+        "manifest": 200,
+        "rpc": 200,
+        "papers": 1,
+        "pdfRange": 206
+      }
+    },
+    "codex_desktop_with_test_double": {
+      "scope": "real Electron/main/preload/Rust/PDF.js; simulated Codex OAuth completion and model; no real browser authentication",
+      "steps": [
+        "settings_browser_login_and_provider",
+        "summary_stream_evidence_and_sqlite_history",
+        "cancel_stream_does_not_save_partial_reply",
+        "restart_restores_ai_history_and_provider"
+      ],
+      "page_errors": [],
+      "completed": true
+    },
+    "disk_sqlite_10k_first_round": {
+      "results": {
+        "favorite": {
+          "matching_papers": 5000,
+          "max_ms": 0.95838,
+          "median_ms": 0.892275,
+          "p95_ms": 0.914016,
+          "response_bytes": 41079,
+          "runs": 30
+        },
+        "high_hit_title": {
+          "matching_papers": 10000,
+          "max_ms": 6.722665,
+          "median_ms": 6.641251,
+          "p95_ms": 6.6655869999999995,
+          "response_bytes": 41130,
+          "runs": 30
+        },
+        "high_hit_two_char_title": {
+          "matching_papers": 10000,
+          "max_ms": 6.729658000000001,
+          "median_ms": 6.676087,
+          "p95_ms": 6.723065,
+          "response_bytes": 41130,
+          "runs": 30
+        },
+        "legacy_path_high_hit": {
+          "matching_papers": 10000,
+          "max_ms": 5.3822030000000005,
+          "median_ms": 5.329574,
+          "runs": 10
+        },
+        "recent_deep": {
+          "matching_papers": 10000,
+          "max_ms": 1.3699370000000002,
+          "median_ms": 1.256041,
+          "p95_ms": 1.290527,
+          "response_bytes": 40713,
+          "runs": 30
+        },
+        "recent_first": {
+          "matching_papers": 10000,
+          "max_ms": 2.200365,
+          "median_ms": 0.934254,
+          "p95_ms": 1.264648,
+          "response_bytes": 41130,
+          "runs": 30
+        },
+        "substring_body": {
+          "matching_papers": 10,
+          "max_ms": 1.6811040000000002,
+          "median_ms": 1.548605,
+          "p95_ms": 1.576868,
+          "response_bytes": 5001,
+          "runs": 30
+        },
+        "substring_metadata": {
+          "matching_papers": 0,
+          "max_ms": 1.009386,
+          "median_ms": 0.829877,
+          "p95_ms": 0.859964,
+          "response_bytes": 45,
+          "runs": 30
+        },
+        "title": {
+          "matching_papers": 10000,
+          "max_ms": 1.0273999999999999,
+          "median_ms": 0.926449,
+          "p95_ms": 1.02228,
+          "response_bytes": 40710,
+          "runs": 30
+        },
+        "year": {
+          "matching_papers": 10000,
+          "max_ms": 1.1212570000000002,
+          "median_ms": 0.9513870000000001,
+          "p95_ms": 0.9960310000000001,
+          "response_bytes": 41082,
+          "runs": 30
+        }
+      },
+      "rows": 10000,
+      "storage": "temporary disk-backed SQLite WAL; warm OS cache"
+    },
+    "disk_sqlite_100k": {
+      "results": {
+        "favorite": {
+          "matching_papers": 50000,
+          "max_ms": 3.4735120000000004,
+          "median_ms": 2.478479,
+          "p95_ms": 3.033318,
+          "response_bytes": 41280,
+          "runs": 30
+        },
+        "high_hit_title": {
+          "matching_papers": 100000,
+          "max_ms": 42.552423999999995,
+          "median_ms": 41.206565,
+          "p95_ms": 41.811046,
+          "response_bytes": 41331,
+          "runs": 30
+        },
+        "high_hit_two_char_title": {
+          "matching_papers": 100000,
+          "max_ms": 42.424766000000005,
+          "median_ms": 41.499755,
+          "p95_ms": 41.773497,
+          "response_bytes": 41331,
+          "runs": 30
+        },
+        "legacy_path_high_hit": {
+          "matching_papers": 100000,
+          "max_ms": 57.201357,
+          "median_ms": 55.929957,
+          "runs": 10
+        },
+        "recent_deep": {
+          "matching_papers": 100000,
+          "max_ms": 7.09439,
+          "median_ms": 6.839814,
+          "p95_ms": 7.046981,
+          "response_bytes": 40715,
+          "runs": 30
+        },
+        "recent_first": {
+          "matching_papers": 100000,
+          "max_ms": 5.415697,
+          "median_ms": 3.469354,
+          "p95_ms": 3.698673,
+          "response_bytes": 41331,
+          "runs": 30
+        },
+        "substring_body": {
+          "matching_papers": 100,
+          "max_ms": 18.654209,
+          "median_ms": 18.059205,
+          "p95_ms": 18.401435,
+          "response_bytes": 49852,
+          "runs": 30
+        },
+        "substring_metadata": {
+          "matching_papers": 1,
+          "max_ms": 10.050414,
+          "median_ms": 9.647709,
+          "p95_ms": 9.983067,
+          "response_bytes": 455,
+          "runs": 30
+        },
+        "title": {
+          "matching_papers": 100000,
+          "max_ms": 3.8377239999999997,
+          "median_ms": 3.464775,
+          "p95_ms": 3.7115970000000003,
+          "response_bytes": 40711,
+          "runs": 30
+        },
+        "year": {
+          "matching_papers": 100000,
+          "max_ms": 3.7086319999999997,
+          "median_ms": 3.571996,
+          "p95_ms": 3.65398,
+          "response_bytes": 41283,
+          "runs": 30
+        }
+      },
+      "rows": 100000,
+      "storage": "temporary disk-backed SQLite WAL; warm OS cache"
+    },
+    "disk_sqlite_10k_current_round": {
+      "results": {
+        "favorite": {
+          "matching_papers": 5000,
+          "max_ms": 1.243838,
+          "median_ms": 1.1668340000000001,
+          "p95_ms": 1.181853,
+          "response_bytes": 41079,
+          "runs": 30
+        },
+        "high_hit_title": {
+          "matching_papers": 10000,
+          "max_ms": 9.30536,
+          "median_ms": 9.196606,
+          "p95_ms": 9.249194000000001,
+          "response_bytes": 41130,
+          "runs": 30
+        },
+        "high_hit_two_char_title": {
+          "matching_papers": 10000,
+          "max_ms": 9.404325,
+          "median_ms": 9.243624,
+          "p95_ms": 9.398253,
+          "response_bytes": 41130,
+          "runs": 30
+        },
+        "legacy_path_high_hit": {
+          "matching_papers": 10000,
+          "max_ms": 7.958709,
+          "median_ms": 7.9165,
+          "runs": 10
+        },
+        "recent_deep": {
+          "matching_papers": 10000,
+          "max_ms": 1.726151,
+          "median_ms": 1.5770719999999998,
+          "p95_ms": 1.613801,
+          "response_bytes": 40713,
+          "runs": 30
+        },
+        "recent_first": {
+          "matching_papers": 10000,
+          "max_ms": 2.205639,
+          "median_ms": 1.249158,
+          "p95_ms": 1.300785,
+          "response_bytes": 41130,
+          "runs": 30
+        },
+        "substring_body": {
+          "matching_papers": 10,
+          "max_ms": 2.275038,
+          "median_ms": 2.1305780000000003,
+          "p95_ms": 2.1826760000000003,
+          "response_bytes": 5001,
+          "runs": 30
+        },
+        "substring_metadata": {
+          "matching_papers": 0,
+          "max_ms": 1.350899,
+          "median_ms": 1.153229,
+          "p95_ms": 1.1798089999999999,
+          "response_bytes": 45,
+          "runs": 30
+        },
+        "title": {
+          "matching_papers": 10000,
+          "max_ms": 1.261782,
+          "median_ms": 1.2283089999999999,
+          "p95_ms": 1.256052,
+          "response_bytes": 40710,
+          "runs": 30
+        },
+        "year": {
+          "matching_papers": 10000,
+          "max_ms": 1.481453,
+          "median_ms": 1.268053,
+          "p95_ms": 1.307908,
+          "response_bytes": 41082,
+          "runs": 30
+        }
+      },
+      "rows": 10000,
+      "storage": "temporary disk-backed SQLite WAL; warm OS cache"
+    }
+  }
+}

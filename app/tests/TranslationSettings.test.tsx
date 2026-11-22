@@ -133,3 +133,113 @@ describe('translation API configuration',()=>{
   })));
  });
 });
+/**
+ * Batch G8 Part B — the collapsible multi-model preset manager.  The 1-Key
+ * first screen must stay minimal (advanced collapsed) while the backend
+ * `presets` / role bindings round-trip through one `save`.
+ */
+const presetSettings={
+ base_url:'https://api.deepseek.com/v1',model:'deepseek-flash',babeldoc:'',qps:6,key_configured:true,pending_restart:false,
+ provider_preset:'deepseek' as const,chat_thinking:true,
+ presets:[
+  {id:'translation-default',name:'DeepSeek Flash（极速翻译）',provider_preset:'deepseek' as const,base_url:'https://api.deepseek.com/v1',model:'deepseek-flash',supports_thinking:true,key_configured:true},
+  {id:'qa-default',name:'DeepSeek V4 Pro（深度思考问答）',provider_preset:'deepseek' as const,base_url:'https://api.deepseek.com/v1',model:'deepseek-v4-pro',supports_thinking:true,key_configured:true},
+ ],
+ translation_preset_id:'translation-default',qa_preset_id:'qa-default',
+};
+const rowOf=(id:string)=>document.querySelector(`[data-preset-id="${id}"]`) as HTMLElement;
+
+describe('multi-model presets and role binding (advanced)',()=>{
+ it('keeps the 1-Key first screen minimal and hides the advanced manager behind a collapsed section',async()=>{
+  action.mockImplementation(async(name:string)=>name==='status'?presetSettings:{});
+  const {container}=render(<TranslationSettings/>);
+  await screen.findByLabelText('翻译 API 地址');
+  // 首屏仍只有 1 个 Key 的表单：三个服务商胶囊 + 主表单。
+  expect(screen.getByRole('group',{name:'服务商预设'})).toBeTruthy();
+  expect(screen.getByLabelText('翻译 API Key')).toBeTruthy();
+  const manager=container.querySelector('details.preset-manager') as HTMLDetailsElement;
+  expect(manager).toBeTruthy();
+  expect(manager.open).toBe(false);
+  expect(manager.textContent).toContain('多模型预设与分角色绑定（高级）');
+  expect(manager.getAttribute('aria-label')).toBe('多模型预设与分角色绑定（高级）');
+  // 两个预设行（含地址/模型/支持思考）与两个角色选择器都已渲染，但默认折叠。
+  expect(rowOf('translation-default')).toBeTruthy();
+  expect(rowOf('qa-default')).toBeTruthy();
+  expect(screen.getByLabelText(/文档翻译使用/)).toBeTruthy();
+  expect(screen.getByLabelText(/AI 伴读问答默认使用/)).toBeTruthy();
+ });
+
+ it('saves edited presets and both role bindings from one 1-Key save',async()=>{
+  action.mockImplementation(async(name:string,input:any)=>name==='status'?presetSettings:name==='save'?{...presetSettings,...input,pending_restart:false,key_configured:true}:{});
+  render(<TranslationSettings/>);
+  await screen.findByLabelText('翻译 API 地址');
+  fireEvent.change(screen.getByLabelText('预设模型 DeepSeek V4 Pro（深度思考问答）'),{target:{value:'deepseek-v4-pro-0712'}});
+  fireEvent.change(screen.getByLabelText('预设名称 DeepSeek Flash（极速翻译）'),{target:{value:'翻译专用 Flash'}});
+  fireEvent.click(rowOf('translation-default').querySelector('input[type="checkbox"]')!);
+  fireEvent.change(screen.getByLabelText(/文档翻译使用/),{target:{value:'qa-default'}});
+  fireEvent.change(screen.getByLabelText(/AI 伴读问答默认使用/),{target:{value:'translation-default'}});
+  fireEvent.change(screen.getByLabelText('翻译 API Key'),{target:{value:'fixture-secret'}});
+  fireEvent.click(screen.getByRole('button',{name:'保存翻译配置'}));
+  await waitFor(()=>expect(action).toHaveBeenCalledWith('save',expect.objectContaining({
+   translation_preset_id:'qa-default',qa_preset_id:'translation-default',api_key:'fixture-secret',
+   presets:expect.arrayContaining([
+    expect.objectContaining({id:'translation-default',name:'翻译专用 Flash',supports_thinking:false}),
+    expect.objectContaining({id:'qa-default',model:'deepseek-v4-pro-0712'}),
+   ]),
+  })));
+  await screen.findByText('配置已保存并即时生效（无需重启）');
+ });
+
+ it('adds and deletes preset rows and never allows deleting the last one',async()=>{
+  action.mockImplementation(async(name:string,input:any)=>name==='status'?presetSettings:name==='save'?{...presetSettings,...input}:{});
+  render(<TranslationSettings/>);
+  await screen.findByLabelText('翻译 API 地址');
+  fireEvent.click(screen.getByRole('button',{name:'新增模型预设'}));
+  expect(document.querySelectorAll('[data-preset-id]').length).toBe(3);
+  expect(screen.getByLabelText('预设名称 新模型预设')).toBeTruthy();
+  // 删除当前绑定的问答预设后，角色选择回退到剩下的第一个预设，不留下悬空绑定。
+  fireEvent.click(screen.getByRole('button',{name:'删除预设 DeepSeek V4 Pro（深度思考问答）'}));
+  expect(document.querySelectorAll('[data-preset-id]').length).toBe(2);
+  expect(rowOf('qa-default')).toBeNull();
+  fireEvent.click(screen.getByRole('button',{name:'删除预设 DeepSeek Flash（极速翻译）'}));
+  // 只剩一个预设时删除按钮禁用，后端「至少保留一个预设」的约束不会被打穿。
+  const remaining=document.querySelectorAll('[data-preset-id]');
+  expect(remaining.length).toBe(1);
+  expect((remaining[0].querySelector('button.btn.danger') as HTMLButtonElement).disabled).toBe(true);
+ });
+
+ it('tests one preset connection and pulls its own model list',async()=>{
+  action.mockImplementation(async(name:string,input:any)=>{
+   if(name==='status')return presetSettings;
+   if(name==='test')return {ok:true,model:input.model,latency_ms:42};
+   if(name==='fetchModels')return {ok:true,models:['deepseek-v4-pro','deepseek-flash-0712']};
+   return {};
+  });
+  render(<TranslationSettings/>);
+  await screen.findByLabelText('翻译 API 地址');
+  fireEvent.click(screen.getByRole('button',{name:'测试连接 DeepSeek V4 Pro（深度思考问答）'}));
+  await screen.findByText('连接成功 · deepseek-v4-pro');
+  expect(action).toHaveBeenCalledWith('test',expect.objectContaining({
+   base_url:'https://api.deepseek.com/v1',model:'deepseek-v4-pro',provider_preset:'deepseek',api_key:'',
+  }));
+  fireEvent.click(screen.getByRole('button',{name:'拉取模型列表 DeepSeek Flash（极速翻译）'}));
+  await screen.findByText(/已拉取 2 个模型/);
+  // 每行独立拉取：只发该预设的地址，绝不带 Key（同源继承由主进程完成）。
+  expect(action).toHaveBeenCalledWith('fetchModels',{base_url:'https://api.deepseek.com/v1',api_key:''});
+  const options=Array.from(rowOf('translation-default').querySelectorAll('datalist option')).map((option)=>(option as HTMLOptionElement).value);
+  expect(options).toEqual(['deepseek-v4-pro','deepseek-flash-0712']);
+ });
+
+ it('surfaces a per-preset model list failure as a readable alert',async()=>{
+  action.mockImplementation(async(name:string)=>{
+   if(name==='status')return presetSettings;
+   if(name==='fetchModels')return {ok:false,error:'401 Key 无效'};
+   return {};
+  });
+  render(<TranslationSettings/>);
+  await screen.findByLabelText('翻译 API 地址');
+  fireEvent.click(screen.getByRole('button',{name:'拉取模型列表 DeepSeek V4 Pro（深度思考问答）'}));
+  const alert=await screen.findByText('拉取模型失败：401 Key 无效');
+  expect(alert.getAttribute('role')).toBe('alert');
+ });
+});

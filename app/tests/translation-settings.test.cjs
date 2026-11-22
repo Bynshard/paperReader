@@ -501,3 +501,45 @@ test('customised presets survive a later 1-Key save and keep their own key', () 
  assert.equal(saved.qa_preset_id, 'relay', '角色绑定仍指向用户选的中转预设');
  assert.equal(calls.at(-1).params.chat_upstream, 'https://relay.example/v1');
 }));
+
+test('AI-01: two endpoints — environment carries only the translation endpoint and chat_* stays a separate override',()=>fixture(async file=>{
+ const {call,calls}=recorder();
+ const store=createTranslationSettings({file,safeStorage,env:{},call});await store.load();
+ const input={
+  base_url:'https://translate.example/v1',model:'translate-model',api_key:'translate-key',babeldoc:'',qps:3,
+  presets:[
+   {id:'tr',name:'翻译端点',provider_preset:'custom',base_url:'https://translate.example/v1',model:'translate-model'},
+   {id:'qa',name:'问答端点',provider_preset:'custom',base_url:'https://qa.example/v1',model:'qa-model',api_key:'qa-key'},
+  ],
+  translation_preset_id:'tr',qa_preset_id:'qa',
+ };
+ const saved=await store.save(input);
+ assert.equal(saved.translation_preset_id,'tr');
+ assert.equal(saved.qa_preset_id,'qa');
+ // 子进程环境只描述翻译端点；问答覆盖绝不能混进 MOONLIGHT_UPSTREAM。
+ const env=store.environment();
+ assert.equal(env.MOONLIGHT_UPSTREAM,'https://translate.example/v1');
+ assert.equal(env.MOONLIGHT_MODEL,'translate-model');
+ assert.equal(env.MOONLIGHT_UPSTREAM_KEY,'translate-key');
+ assert.equal(Object.keys(env).some(key=>/chat/i.test(key)),false,'environment 不得携带任何 chat_* 变量');
+ assert.equal(JSON.stringify(env).includes('qa-key'),false,'问答端点的 Key 不得进入子进程环境');
+ // reload_gateway 把翻译端点作为主上游，问答端点只走 chat_*。
+ assert.equal(calls.at(-1).method,'reload_gateway');
+ const params=store.gatewayParams();
+ assert.equal(params.base_url,'https://translate.example/v1');
+ assert.equal(params.model,'translate-model');
+ assert.equal(params.api_key,'translate-key');
+ assert.equal(params.provider_preset,'custom');
+ assert.equal(params.chat_upstream,'https://qa.example/v1');
+ assert.equal(params.chat_model,'qa-model');
+ assert.equal(params.chat_api_key,'qa-key');
+ assert.equal(calls.at(-1).params.chat_upstream,'https://qa.example/v1');
+ // 冷启动从加密文件恢复后仍是同一套划分，不会互换。
+ const restored=createTranslationSettings({file,safeStorage,env:{}});await restored.load();
+ assert.equal(restored.environment().MOONLIGHT_UPSTREAM,'https://translate.example/v1');
+ assert.equal(restored.environment().MOONLIGHT_MODEL,'translate-model');
+ assert.equal(restored.environment().MOONLIGHT_UPSTREAM_KEY,'translate-key');
+ assert.equal(restored.gatewayParams().base_url,'https://translate.example/v1');
+ assert.equal(restored.gatewayParams().chat_upstream,'https://qa.example/v1');
+ assert.equal(restored.gatewayParams().chat_api_key,'qa-key');
+}));

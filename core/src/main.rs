@@ -532,7 +532,13 @@ fn dispatch(lib: &Arc<Library>, method: &str, params: &Value) -> Result<Value> {
         "get_paper" => lib.get_paper(&param_str(params, "paper_id")?),
         "update_paper" => {
             let fields = params.get("fields").cloned().unwrap_or(json!({}));
-            lib.update_paper(&param_str(params, "paper_id")?, &fields)
+            // NOTE-01: the renderer may pin the revision it edited.  A stale
+            // autosave is rejected instead of overwriting a newer note.
+            lib.update_paper_checked(
+                &param_str(params, "paper_id")?,
+                &fields,
+                params.get("expected_updated_at").and_then(Value::as_i64),
+            )
         }
         // Reading progress is a tiny synchronous write on purpose: it must not
         // queue behind an import, and it does not touch `papers.updated_at`.
@@ -590,13 +596,15 @@ fn dispatch(lib: &Arc<Library>, method: &str, params: &Value) -> Result<Value> {
         "refresh_metadata" => lib.refresh_metadata(params),
         "add_category" => lib.add_category(&param_str(params, "name")?),
         "list_annotations" => Ok(Value::Array(lib.list_annotations(&param_str(params, "paper_id")?)?)),
-        "add_annotation" => lib.add_annotation(
+        "add_annotation" => lib.add_annotation_with_style(
             &param_str(params, "paper_id")?,
             params.get("page").and_then(|v| v.as_i64()).unwrap_or(0),
             params.get("rects").cloned().unwrap_or(json!([])),
             params.get("quote").and_then(|v| v.as_str()).unwrap_or(""),
             params.get("color").and_then(|v| v.as_str()).unwrap_or("yellow"),
             params.get("comment").and_then(|v| v.as_str()).unwrap_or(""),
+            // NOTE-03: the style the renderer picked must survive the RPC.
+            params.get("style").and_then(|v| v.as_str()).unwrap_or("highlight"),
             params.get("version_kind").and_then(|v| v.as_str()).unwrap_or("source"),
             params.get("version_id").and_then(|v| v.as_str()),
         ),

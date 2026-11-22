@@ -1,5 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createHttpBridge } from '../src/api';
+import { createHttpBridge, newRequestId } from '../src/api';
+
+/** jsdom's Blob has no #text(); read it through FileReader like the api fallback. */
+function readBlob(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ''));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsText(blob);
+  });
+}
 
 type Call = { url: string; init: RequestInit };
 let calls: Call[] = [];
@@ -159,5 +169,81 @@ describe('LAN / PWA bridge', () => {
     const bridge = createHttpBridge();
     await expect(bridge.call('ping')).rejects.toThrow(/HTTP 503/);
     expect(fn).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('repository review contracts (PAD-01 / PAD-03 / NOTE-01)', () => {
+  it('PAD-01: newRequestId falls back to random hex when crypto.randomUUID is missing', () => {
+    vi.stubGlobal('crypto', { getRandomValues: (bytes: Uint8Array) => { bytes.fill(0x7b); return bytes; } });
+    expect(newRequestId()).toBe('7b'.repeat(16));
+    vi.stubGlobal('crypto', {});
+    expect(newRequestId()).toMatch(/^req-[0-9a-f]+-[0-9a-f]{24}$/);
+    vi.stubGlobal('crypto', { randomUUID: () => 'uuid-abc' });
+    expect(newRequestId()).toBe('uuid-abc');
+  });
+
+  it('NOTE-01: updatePaper forwards the optimistic revision when one is given', async () => {
+    const call = vi.fn(async () => ({ ...({ id: 'p', notes: 'n' } as object) }));
+    (window as any).moonlight = { call, onEvent: () => () => undefined, appInfo: async () => ({}), pickPdfs: async () => [], readPdf: async () => ({}), pickDirectory: async () => null, revealAttachment: async () => undefined, syncSettings: async () => ({}), configureSync: async () => ({}), saveText: async () => ({ saved: true }) };
+    try {
+      const { api } = await import('../src/api');
+      await api.updatePaper('p', { notes: 'n' }, 42);
+      expect(call.mock.calls[0]).toEqual(['update_paper', { paper_id: 'p', fields: { notes: 'n' }, expected_updated_at: 42 }]);
+      await api.updatePaper('p', { notes: 'n' });
+      expect(call.mock.calls[1][1]).toEqual({ paper_id: 'p', fields: { notes: 'n' } });
+    } finally {
+      delete (window as any).moonlight;
+    }
+  });
+
+  it('PAD-03: browser saveText verifies the Blob and reports a download only after delivery', async () => {
+    const bridge = createHttpBridge();
+    const blobs: Blob[] = [];
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    const create = vi.fn((blob: Blob) => { blobs.push(blob); return 'blob:review'; });
+    const revoke = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', { value: create, configurable: true, writable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: revoke, configurable: true, writable: true });
+    try {
+      await expect(bridge.saveText('notes.md', '导出内容')).resolves.toEqual({ saved: true, download: true });
+      expect(blobs).toHaveLength(1);
+      await expect(readBlob(blobs[0]!)).resolves.toBe('导出内容');
+      expect(click).toHaveBeenCalledTimes(1);
+      expect(revoke).not.toHaveBeenCalled();
+    } finally {
+      delete (URL as any).createObjectURL;
+      delete (URL as any).revokeObjectURL;
+      click.mockRestore();
+    }
+  });
+
+  it('PAD-03: browser saveText rejects instead of reporting success when the Blob content is missing', async () => {
+    const bridge = createHttpBridge();
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    // jsdom has no Blob#text, so expose a failing one for this url/revoke-free path.
+    Object.defineProperty(Blob.prototype, 'text', { value: vi.fn().mockRejectedValueOnce(new Error('blob unavailable')), configurable: true });
+    try {
+      await expect(bridge.saveText('notes.md', '内容')).rejects.toThrow(/blob unavailable/);
+      expect(click).not.toHaveBeenCalled();
+    } finally {
+      delete (Blob.prototype as any).text;
+      click.mockRestore();
+    }
+  });
+
+  it('PAD-03: browser saveText writes the real file when the File System Access API exists', async () => {
+    const bridge = createHttpBridge();
+    let written: Blob | null = null;
+    const close = vi.fn(async () => undefined);
+    const write = vi.fn(async (blob: Blob) => { written = blob; });
+    (window as any).showSaveFilePicker = vi.fn(async () => ({ name: 'notes.md', createWritable: async () => ({ write, close }) }));
+    try {
+      await expect(bridge.saveText('notes.md', '本地文件内容')).resolves.toMatchObject({ saved: true, path: 'notes.md' });
+      expect(write).toHaveBeenCalledTimes(1);
+      await expect(readBlob(written as unknown as Blob)).resolves.toBe('本地文件内容');
+      expect(close).toHaveBeenCalled();
+    } finally {
+      delete (window as any).showSaveFilePicker;
+    }
   });
 });

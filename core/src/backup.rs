@@ -41,9 +41,13 @@ pub fn create(lib:&Library,parent:&Path)->Result<Value>{
             let new_rel=if Path::new(&rel).is_absolute(){format!("files/linked-{}.{}",sha256_file(&source)?,source.extension().and_then(|e|e.to_str()).filter(|e|e.len()<=12&&e.chars().all(|c|c.is_ascii_alphanumeric())).unwrap_or("bin"))}else{rel.clone()};
             let target=temp.join(&new_rel);fs::create_dir_all(target.parent().unwrap())?;
             // HTML snapshots include sibling resources. Copy the entire managed snapshot directory.
-            if rel.starts_with("files/")&&source.extension().is_some_and(|e|e=="html"){
-                copy_tree(source.parent().unwrap(),target.parent().unwrap())?;
+            // BACKUP-01: HTML snapshots (including linked Zotero snapshots whose
+            // rel_path is absolute) reference sibling image/JS assets.  Copy the
+            // whole source directory, then the main file to its manifest path.
+            if source.extension().is_some_and(|e|e.eq_ignore_ascii_case("html")){
+                if let Some(parent)=source.parent(){copy_tree(parent,target.parent().unwrap())?;}
             }else{fs::copy(&source,&target)?;}
+            if source.extension().is_some_and(|e|e.eq_ignore_ascii_case("html"))&&!target.exists(){fs::copy(&source,&target)?;}
             if new_rel!=rel{
                 snapshot.execute("UPDATE versions SET rel_path=? WHERE rel_path=?",params![new_rel,rel])?;
                 snapshot.execute("UPDATE zotero_files SET rel_path=?,status='copied' WHERE rel_path=?",params![new_rel,rel])?;
@@ -74,6 +78,10 @@ pub fn restore(source:&Path,parent:&Path)->Result<Value>{
         }
         let conn=Connection::open(temp.join("library.db"))?;
         let check:String=conn.query_row("PRAGMA integrity_check",[],|r|r.get(0))?;ensure!(check=="ok","数据库完整性校验失败");
+        // SYNC-01: a restore must not inherit the old device's "already seen"
+        // cursors: otherwise conflicts reference blobs that were never backed
+        // up and a normal sync refuses to re-download them.
+        conn.execute_batch("DELETE FROM sync_seen; DELETE FROM sync_blob_base; DELETE FROM sync_export_revision;")?;
         let fk=conn.prepare("PRAGMA foreign_key_check")?.exists([])?;ensure!(!fk,"数据库关系校验失败");
         {let mut st=conn.prepare("SELECT rel_path FROM versions UNION SELECT rel_path FROM zotero_files WHERE rel_path IS NOT NULL AND status IN ('copied','linked')")?;
         let paths=st.query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;

@@ -64,7 +64,7 @@ export default function ReaderNav({ pane, pages, current, versionKey, onJump, on
           {outline && <OutlineRows items={outline} depth={0} current={current} onJump={onJump} />}
         </div>
       )}
-      {tab === "pages" && <PageStrip pane={pane} pages={pages} current={current} onJump={onJump} />}
+      {tab === "pages" && <PageStrip pane={pane} pages={pages} current={current} versionKey={versionKey} onJump={onJump} />}
       {tab === "figures" && <FigureGallery pane={pane} versionKey={versionKey} onJump={onJump} onPin={onPin} />}
       {tab === "annotations" && <AnnotationList annotations={annotations ?? []} onJump={onJump} onInsertNote={onInsertNote} />}
     </aside>
@@ -117,25 +117,29 @@ function OutlineRows({ items, depth, current, onJump }: { items: OutlineItem[]; 
   })}</>;
 }
 
-function PageStrip({ pane, pages, current, onJump }: { pane: RefObject<PaneApi | null>; pages: number; current: number; onJump: (page: number, fraction: number) => void }) {
+/** READ-06: `versionKey` participates in both the React key and the effect deps,
+ * so switching the source attachment remounts/reloads every visible thumbnail
+ * instead of keeping the previous version's bitmap. */
+export function PageStrip({ pane, pages, current, versionKey, onJump }: { pane: RefObject<PaneApi | null>; pages: number; current: number; versionKey?: string; onJump: (page: number, fraction: number) => void }) {
   const scroll = useRef<HTMLDivElement>(null);
   const virtual = useVirtualizer({ count: pages, getScrollElement: () => scroll.current, estimateSize: () => 178, overscan: 2 });
   useEffect(() => { if (current >= 1) virtual.scrollToIndex(current - 1, { align: "start" }); }, [current, virtual]);
   return <div className="page-strip" ref={scroll} aria-label="页面缩略图">
     <div style={{ height: virtual.getTotalSize(), position: "relative" }}>
-      {virtual.getVirtualItems().map((row) => <div key={row.key} style={{ position: "absolute", top: 0, left: 0, width: "100%", transform: `translateY(${row.start}px)` }}>
-        <Thumbnail pane={pane} page={row.index + 1} active={row.index + 1 === current} onClick={() => onJump(row.index + 1, 0)} />
+      {virtual.getVirtualItems().map((row) => <div key={`${versionKey ?? ""}:${row.key}`} style={{ position: "absolute", top: 0, left: 0, width: "100%", transform: `translateY(${row.start}px)` }}>
+        <Thumbnail pane={pane} page={row.index + 1} active={row.index + 1 === current} versionKey={versionKey} onClick={() => onJump(row.index + 1, 0)} />
       </div>)}
     </div>
   </div>;
 }
 
-function Thumbnail({ pane, page, active, onClick }: { pane: RefObject<PaneApi | null>; page: number; active: boolean; onClick: () => void }) {
+export function Thumbnail({ pane, page, active, versionKey, onClick }: { pane: RefObject<PaneApi | null>; page: number; active: boolean; versionKey?: string; onClick: () => void }) {
   const [src, setSrc] = useState("");
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     let alive = true;
     let tries = 0;
+    setSrc(""); setFailed(false);
     const load = () => {
       const api = pane.current;
       if (!api) { if (++tries < 30) setTimeout(load, 150); return; }
@@ -143,7 +147,7 @@ function Thumbnail({ pane, page, active, onClick }: { pane: RefObject<PaneApi | 
     };
     load();
     return () => { alive = false; };
-  }, [pane, page]);
+  }, [pane, page, versionKey]);
   return <button className={`thumb ${active ? "on" : ""}`} onClick={onClick} aria-label={`跳转到第 ${page} 页`}>
     {src ? <img src={src} alt={`第 ${page} 页缩略图`} loading="lazy" /> : <span className="thumb-placeholder">{failed ? <FileText size={18} /> : <Loader2 className="spin" size={16} />}</span>}
     <span className="thumb-page">{page}</span>

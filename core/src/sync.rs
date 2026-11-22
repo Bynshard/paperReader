@@ -285,7 +285,7 @@ fn run(lib:&Library,p:&Profile)->Result<Value> {
         let mut stmt=source.prepare("SELECT DISTINCT key FROM sync_conflicts WHERE target=?")?;
         let blocked=stmt.query_map([&target],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
         let keys=if incremental {docs.keys().cloned().collect::<BTreeSet<_>>()}else{baseline.keys().cloned().chain(docs.keys().cloned()).collect()};
-        for key in keys {let value=docs.get(&key).cloned().unwrap_or(Value::Null);if value.is_null() && !key.starts_with("paper:"){continue;}if blocked.contains(&key){continue;}
+        for key in keys {let value=docs.get(&key).cloned().unwrap_or(Value::Null);if blocked.contains(&key){continue;}
             let text=value.to_string();if baseline.get(&key).map(String::as_str).unwrap_or("null")!=text {let base=baseline.get(&key).map(|s|serde_json::from_str(s)).transpose()?.unwrap_or(Value::Null);model::validate(&key,&value)?;changes.push(Change{key,base,value});}}
     }
     let mut local_paths=vec![];for directory in ["files","derived","imports"] {paths(lib.root(),&lib.root().join(directory),&mut local_paths)?;}

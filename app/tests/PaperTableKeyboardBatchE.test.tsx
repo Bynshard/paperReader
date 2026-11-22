@@ -90,6 +90,26 @@ describe('Batch E desktop keyboard flow (FEAT-UX-05)', () => {
     expect(p.onTrashMany).not.toHaveBeenCalled();
   });
 
+  it('LIB-01: Delete targets the checked row even when a different row is inspected', async () => {
+    const p = { ...baseProps([paper(1), paper(2)]), inspectedId: '2' };
+    const table = await mountTable(p);
+    fireEvent.click(screen.getByLabelText('选择论文 Paper 1'));
+    await screen.findByRole('toolbar', { name: '批量操作' });
+    fireEvent.keyDown(table, { key: 'Delete' });
+    const dialog = await waitFor(() => {
+      const card = document.querySelector('.confirm-card');
+      expect(card).not.toBeNull();
+      return card as HTMLElement;
+    });
+    // The dialog must name the checked row, not the inspected one.
+    expect(dialog.textContent).toContain('Paper 1');
+    expect(dialog.textContent).not.toContain('Paper 2');
+    fireEvent.click(within(dialog).getByRole('button', { name: '移到回收站' }));
+    await waitFor(() => expect(p.onTrash).toHaveBeenCalledWith(expect.objectContaining({ id: '1' })));
+    expect(p.onTrash).not.toHaveBeenCalledWith(expect.objectContaining({ id: '2' }));
+    expect(p.onTrashMany).not.toHaveBeenCalled();
+  });
+
   it('Escape clears the selection first, then closes the Inspector', async () => {
     const p = { ...baseProps([paper(1), paper(2)]), inspectedId: '2' };
     const table = await mountTable(p);

@@ -97,4 +97,40 @@ describe('LibraryAgentModal plan/apply (FEAT-AI-04)', () => {
       { kind: 'categorize', ids: ['c'], value: 'c1' },
     ]);
   });
+
+  it('AGENT-01: keeps applied groups, refreshes the library and retries only failures', async () => {
+    mocks.organizePlan.mockResolvedValue({
+      plan: [
+        { paper_id: 'p1', title: 'Paper 1', before: null, after: { category_id: 'c2' }, reason: '视觉' },
+        { paper_id: 'p2', title: 'Paper 2', before: null, after: { category_id: 'c1' }, reason: '强化学习' },
+      ],
+    });
+    // Group 1 succeeds, group 2 fails.
+    mocks.bulkAssign.mockResolvedValueOnce({ updated: 1 }).mockRejectedValueOnce(new Error('写入冲突'));
+    const { onApplied, onClose } = mount();
+    fireEvent.click(screen.getByRole('button', { name: '生成整理计划' }));
+    await screen.findByRole('list', { name: '整理变更预览' });
+    fireEvent.click(screen.getByRole('button', { name: '应用已选变更' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('部分应用失败');
+    expect(alert.textContent).toContain('已成功 1 篇');
+    expect(alert.textContent).toContain('Paper 2');
+    expect(alert.textContent).toContain('写入冲突');
+    // The successful group is still applied, marked and not silently retried.
+    expect(onApplied).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getAllByText('已应用')).toHaveLength(1);
+    expect((screen.getByLabelText('应用 Paper 1 的变更') as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByLabelText('应用 Paper 1 的变更') as HTMLInputElement).checked).toBe(true);
+
+    // Retry submits only the failed group.
+    mocks.bulkAssign.mockClear();
+    mocks.bulkAssign.mockResolvedValue({ updated: 1 });
+    fireEvent.click(screen.getByRole('button', { name: /重试失败分组（1 篇）/ }));
+    await waitFor(() => expect(mocks.bulkAssign).toHaveBeenCalledTimes(1));
+    expect(mocks.bulkAssign).toHaveBeenCalledWith({ paper_ids: ['p2'], category_id: 'c1', tags: [] });
+    await waitFor(() => expect(onApplied).toHaveBeenCalledTimes(2));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });

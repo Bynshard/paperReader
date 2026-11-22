@@ -57,8 +57,8 @@ describe('Batch F library batch bar wiring', () => {
     await waitFor(() => expect(mocks.synthesisMatrix).toHaveBeenCalledWith(['A', 'B'], undefined));
     await within(modal).findByRole('table', { name: '文献对比矩阵' });
 
-    fireEvent.click(within(modal).getByRole('button', { name: '打开 Paper A 第 5 页' }));
-    expect(await screen.findByText('Reading Paper A page 5')).toBeTruthy();
+    fireEvent.click(within(modal).getByRole('button', { name: '打开 Paper A 第 4 页' }));
+    expect(await screen.findByText('Reading Paper A page 4')).toBeTruthy();
     expect(mocks.getPaper).toHaveBeenCalledWith('A');
     expect(screen.queryByRole('dialog', { name: '生成对比矩阵' })).toBeNull();
   });

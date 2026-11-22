@@ -1059,7 +1059,9 @@ export default function PdfPane(props: Props) {
     if (!document || !rawNeedle) return [];
     const needle = options.caseSensitive ? rawNeedle : rawNeedle.toLowerCase();
     const matches: FindMatch[] = [];
-    for (let pageNumber = 1; pageNumber <= document.numPages && matches.length < 300; pageNumber++) {
+    // READ-03: no silent 20/page or 300/document cap — every hit is returned so
+    // the bar's "n/total" is truthful and 下一页 can reach the last one.
+    for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber++) {
       const page = await document.getPage(pageNumber);
       const natural = page.getViewport({ scale: 1 });
       const content = await page.getTextContent();
@@ -1073,15 +1075,32 @@ export default function PdfPane(props: Props) {
         if (bbox) spans.push({ start, end: start + item.str.length, bbox });
       }
       const haystack = options.caseSensitive ? text : text.toLowerCase();
-      let from = 0, pageHits = 0;
-      while (pageHits < 20) {
-        const hit = haystack.indexOf(needle, from);
-        if (hit < 0) break;
-        const span = spans.find((value) => hit >= value.start && hit < value.end);
-        if (span) matches.push({ page: pageNumber, bbox: span.bbox });
-        from = hit + needle.length;
-        pageHits++;
-        if (matches.length >= 300) break;
+      if (text.trim().length > 0) {
+        let from = 0;
+        while (true) {
+          const hit = haystack.indexOf(needle, from);
+          if (hit < 0) break;
+          const span = spans.find((value) => hit >= value.start && hit < value.end);
+          if (span) matches.push({ page: pageNumber, bbox: span.bbox });
+          from = hit + Math.max(1, needle.length);
+        }
+      }
+      // READ-04: a scanned page has (almost) no native text, but its indexed
+      // OCR blocks are the text layer the user can select.  Search those too.
+      if (text.trim().length < 20) {
+        const saved = await latest.current.loadOcr?.(pageNumber - 1) ?? [];
+        for (const block of saved) {
+          const blockText = String(block?.text ?? "");
+          if (!blockText) continue;
+          const blockHaystack = options.caseSensitive ? blockText : blockText.toLowerCase();
+          let from = 0;
+          while (true) {
+            const hit = blockHaystack.indexOf(needle, from);
+            if (hit < 0) break;
+            if (Array.isArray(block.bbox) && block.bbox.length === 4) matches.push({ page: pageNumber, bbox: block.bbox });
+            from = hit + Math.max(1, needle.length);
+          }
+        }
       }
       page.cleanup();
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -1112,11 +1131,13 @@ export default function PdfPane(props: Props) {
     return size ? { w: size.w, h: size.h } : { w: state.current.natural.w, h: state.current.natural.h };
   }, []);
   const thumbnails = useRef(new Map<string, string>());
-  useEffect(() => { thumbnails.current.clear(); }, [bytes, url]);
+  /** READ-06: cache entries belong to one document/version only. */
+  const thumbnailEpoch = useRef(0);
+  useEffect(() => { thumbnails.current.clear(); thumbnailEpoch.current += 1; }, [bytes, url]);
   const thumbnail = useCallback(async (pageNumber: number, width = 148) => {
     const document = state.current.doc;
     if (!document) return "";
-    const cacheKey = `${pageNumber}:${width}`;
+    const cacheKey = `${thumbnailEpoch.current}:${pageNumber}:${width}`;
     const cached = thumbnails.current.get(cacheKey);
     if (cached) return cached;
     const page = await document.getPage(pageNumber);
@@ -1477,6 +1498,11 @@ export default function PdfPane(props: Props) {
     if (width < 6 || height < 6) return;
     const box = { left, top, right, bottom };
     const quote = areaTextInside(current.holder, box);
+    // NOTE-02: marquee rects are displayed coordinates; store unrotated.
+    const areaRect = clampRect(rotateRectFromDisplay({
+      x: (left - current.bounds.left) / current.bounds.width, y: (top - current.bounds.top) / current.bounds.height,
+      w: width / current.bounds.width, h: height / current.bounds.height,
+    }, normalizeRotation(rotation)));
     latest.current.onAreaSelect?.({
       page: current.page,
       quote,
@@ -1484,7 +1510,7 @@ export default function PdfPane(props: Props) {
       side,
       area: true,
       imageDataUrl: cropAreaImage(current.holder, box),
-      rects: [{ x: (left - current.bounds.left) / current.bounds.width, y: (top - current.bounds.top) / current.bounds.height, w: width / current.bounds.width, h: height / current.bounds.height }],
+      rects: [areaRect],
       anchor: { x: left + width / 2, y: top },
       anchorRect: { left, top, width, height },
     });
@@ -1609,6 +1635,11 @@ export default function PdfPane(props: Props) {
     if (!startHolder || !endHolder || !scroll.current?.contains(startHolder) || !scroll.current?.contains(endHolder)) return;
     const quote = selected.toString().trim();
     if (!quote) return;
+    // NOTE-02: the text layer is rendered with the reading rotation baked into
+    // the viewport, so getClientRects() are *displayed* coordinates.  Stored
+    // annotations live in unrotated page space: inverse-rotate before emitting,
+    // otherwise a 90° page paints the highlight ~600 px away.
+    const readingRotation = normalizeRotation(rotation);
     const rectsFor = (holder: HTMLElement) => {
       // The un-cropped page layer, so 0-1 rects never shift when auto-crop is on.
       const bounds = pageRect(holder);
@@ -1619,7 +1650,7 @@ export default function PdfPane(props: Props) {
       }).map((r) => ({
         x: Math.max(0, (r.left - bounds.left) / bounds.width), y: Math.max(0, (r.top - bounds.top) / bounds.height),
         w: Math.min(r.width, bounds.right - r.left) / bounds.width, h: Math.min(r.height, bounds.bottom - r.top) / bounds.height,
-      })).filter((r) => r.w > 0 && r.h > 0);
+      })).filter((r) => r.w > 0 && r.h > 0).map((r) => clampRect(rotateRectFromDisplay(r, readingRotation)));
     };
     const rects = rectsFor(startHolder);
     if (!rects.length) return;

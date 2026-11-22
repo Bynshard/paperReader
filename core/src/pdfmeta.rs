@@ -69,19 +69,37 @@ fn clean(text: &str) -> String {
 #[cfg(not(test))]
 pub fn inspect(path: &Path) -> Result<(PdfMeta, String)> {
     use std::io::{BufRead, Write};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::Duration;
     static WORKER: OnceLock<Mutex<Option<Inspector>>> = OnceLock::new();
+    // LOCAL-08: a paused/crashed inspector must never block the single writer
+    // forever.  Each request gets a deadline that kills the child pipe.
+    const INSPECT_TIMEOUT: Duration = Duration::from_secs(20);
     let mut slot = WORKER.get_or_init(|| Mutex::new(None)).lock()
         .map_err(|_| anyhow::anyhow!("PDF inspector lock poisoned"))?;
     if slot.is_none() { *slot = Some(Inspector::start()?); }
     let worker = slot.as_mut().unwrap();
+    serde_json::to_writer(&mut worker.input, &path.to_string_lossy())?;
+    worker.input.write_all(b"\n")?;
+    worker.input.flush()?;
+    let finished = Arc::new(AtomicBool::new(false));
+    let child = Arc::clone(&worker.child);
+    let done = Arc::clone(&finished);
+    std::thread::spawn(move || {
+        std::thread::sleep(INSPECT_TIMEOUT);
+        if !done.load(Ordering::SeqCst) {
+            if let Ok(mut child) = child.lock() {
+                let _ = child.kill();
+            }
+        }
+    });
+    let mut line = String::new();
+    let read = worker.output.read_line(&mut line);
+    finished.store(true, Ordering::SeqCst);
     let result = (|| {
-        serde_json::to_writer(&mut worker.input, &path.to_string_lossy())?;
-        worker.input.write_all(b"\n")?;
-        worker.input.flush()?;
-        let mut line = String::new();
-        if worker.output.read_line(&mut line)? == 0 {
-            return Err(anyhow::anyhow!("PDF inspector exited"));
+        if read? == 0 {
+            return Err(anyhow::anyhow!("PDF 元数据进程无响应（超过 20 秒），已跳过该文件"));
         }
         let value: serde_json::Value = serde_json::from_str(&line)?;
         if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
@@ -95,7 +113,8 @@ pub fn inspect(path: &Path) -> Result<(PdfMeta, String)> {
 
 #[cfg(not(test))]
 struct Inspector {
-    child: std::process::Child,
+    /// Shared so the per-request watchdog can kill a wedged child.
+    child: std::sync::Arc<std::sync::Mutex<std::process::Child>>,
     input: std::process::ChildStdin,
     output: std::io::BufReader<std::process::ChildStdout>,
 }
@@ -110,12 +129,17 @@ impl Inspector {
         let mut child=command.spawn()?;
         let input = child.stdin.take().unwrap();
         let output = std::io::BufReader::new(child.stdout.take().unwrap());
-        Ok(Self { child, input, output })
+        Ok(Self { child: std::sync::Arc::new(std::sync::Mutex::new(child)), input, output })
     }
 }
 #[cfg(not(test))]
 impl Drop for Inspector {
-    fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); }
+    fn drop(&mut self) {
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 pub fn worker_main() -> Result<()> {
@@ -138,9 +162,47 @@ pub fn worker_main() -> Result<()> {
 #[cfg(test)]
 pub fn inspect(path: &Path) -> Result<(PdfMeta, String)> { inspect_local(path) }
 
+/// Title-page/header slice, cut before a references/bibliography heading.
+fn header_excerpt(text: &str) -> String {
+    let head: String = text.chars().take(3500).collect();
+    if let Ok(re) = Regex::new(r"(?im)^\s*(references|bibliography|参考文献)\s*$") {
+        if let Some(found) = re.find(&head) {
+            return head[..found.start()].to_string();
+        }
+    }
+    head
+}
+
+/// LOCAL-03: identifiers come only from the header region.  A labelled DOI wins;
+/// otherwise only an early (title-page) DOI is accepted, so a references-only
+/// DOI can never become the paper's identity.
+fn doi_from_header(header: &str) -> Option<String> {
+    Regex::new(r"(?i)\bdoi\s*[:：]?\s*(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)")
+        .ok()
+        .and_then(|re| re.captures(header))
+        .and_then(|caps| caps.get(1).map(|m| m.as_str().trim_end_matches(['.', ',', ';', ')']).to_string()))
+        .or_else(|| {
+            let early: String = header.chars().take(1200).collect();
+            Regex::new(r"\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+\b")
+                .ok()
+                .and_then(|re| re.find(&early).map(|m| m.as_str().trim_end_matches(['.', ',', ';', ')']).to_string()))
+        })
+}
+
 fn inspect_local(path: &Path) -> Result<(PdfMeta, String)> {
-    let doc = Document::load(path)?;
+    let doc = Document::load(path).map_err(|error| anyhow!("无法读取 PDF：{error}"))?;
+    // LOCAL-06: encrypted files and zero-page files are not importable.  They
+    // used to count as successful imports and then failed in the reader.
+    // Some producers put `/Encrypt` in an object rather than the trailer; the
+    // reader still refuses the file, so reject it here too.
+    let raw_encrypted = std::fs::read(path).map(|bytes| bytes.windows(8).any(|window| window == b"/Encrypt")).unwrap_or(false);
+    if doc.is_encrypted() || raw_encrypted {
+        return Err(anyhow!("PDF 已加密或需要密码，请先解密并另存为普通 PDF 再导入"));
+    }
     let pages = doc.get_pages().len() as i64;
+    if pages <= 0 {
+        return Err(anyhow!("PDF 没有任何可读取的页面"));
+    }
     let title_meta = info_string(&doc, b"Title");
     let author_meta = info_string(&doc, b"Author");
     let created = info_string(&doc, b"CreationDate").unwrap_or_default();
@@ -157,11 +219,13 @@ fn inspect_local(path: &Path) -> Result<(PdfMeta, String)> {
     };
     let head: String = text.chars().take(6000).collect();
     let head_clean = clean(&head);
+    // LOCAL-03: only the title-page/header region may identify the paper.  A
+    // DOI that appears exclusively in the references must never be stored as
+    // this paper's DOI (it would also poison auto metadata completion).
+    let header = header_excerpt(&text);
 
-    let arxiv = regex_capture(&[(r"(?i)arXiv:\s*(\d{4}\.\d{4,5})", "")], &head);
-    let doi = Regex::new(r"\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+\b")
-        .ok()
-        .and_then(|re| re.find(&head).map(|m| m.as_str().trim_end_matches(['.', ',', ';', ')']).to_string()));
+    let arxiv = regex_capture(&[(r"(?i)arXiv:\s*(\d{4}\.\d{4,5})(v\d+)?", "")], &header);
+    let doi = doi_from_header(&header);
 
     let mut year = arxiv.as_ref().and_then(|id| {
         if id.len() >= 4 {
@@ -847,6 +911,33 @@ mod tests {
         let error = refresh_metadata_with(&lib, &json!({"paper_id": "titled2"}), &miss).unwrap_err().to_string();
         assert!(error.contains("未找到与该标题完全一致的条目"), "{error}");
         drop(lib);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn references_only_doi_is_not_the_paper_identifier() {
+        let text = "A Paper Without Its Own DOI\nAlice\nAbstract text.\n\nReferences\n[1] Some work. doi:10.1000/reference.only\n";
+        assert_eq!(header_excerpt(text), "A Paper Without Its Own DOI\nAlice\nAbstract text.\n");
+        assert_eq!(doi_from_header(&header_excerpt(text)), None);
+        assert_eq!(doi_from_header("Title\nDOI: 10.1000/real"), Some("10.1000/real".into()));
+    }
+
+    #[test]
+    fn encrypted_and_zero_page_pdfs_are_rejected_by_import_inspection() {
+        let encrypted = Path::new(env!("CARGO_MANIFEST_DIR")).join("../samples/generated/encrypted.pdf");
+        let error = inspect_local(&encrypted).unwrap_err().to_string();
+        assert!(error.contains("加密") || error.contains("密码"), "{error}");
+        let root = std::env::temp_dir().join(format!("moonlight-empty-pdf-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("empty.pdf");
+        let mut doc = lopdf::Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        doc.objects.insert(pages_id, lopdf::Object::Dictionary(lopdf::dictionary! {"Type"=>"Pages","Kids"=>lopdf::Object::Array(vec![]),"Count"=>lopdf::Object::Integer(0)}));
+        let catalog = doc.add_object(lopdf::dictionary! {"Type"=>"Catalog","Pages"=>lopdf::Object::Reference(pages_id)});
+        doc.trailer.set("Root", lopdf::Object::Reference(catalog));
+        doc.save(&path).unwrap();
+        let error = inspect_local(&path).unwrap_err().to_string();
+        assert!(error.contains("页面"), "{error}");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

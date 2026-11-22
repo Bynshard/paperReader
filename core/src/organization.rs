@@ -41,7 +41,7 @@ pub fn folder_delete(lib:&Library,p:&Value)->Result<Value> {
     let children=tx.execute("UPDATE categories SET parent_id=? WHERE parent_id=?",params![parent,id])?;
     let papers=tx.execute("DELETE FROM paper_categories WHERE category_id=?",[&id])?;
     tx.execute("DELETE FROM categories WHERE id=?",[&id])?;
-    validate_tree(&tx)?;tx.commit()?;
+    validate_tree(&tx)?;ensure_siblings_unique(&tx)?;tx.commit()?;
     Ok(json!({"ok":true,"deleted":id,"parent_id":parent,"reparented":children,"papers_unassigned":papers}))
 }
 pub fn folder_move(lib:&Library,p:&Value)->Result<Value> {
@@ -63,7 +63,7 @@ pub fn folder_merge(lib:&Library,p:&Value)->Result<Value> {
     let children=tx.execute("UPDATE categories SET parent_id=? WHERE parent_id=?",params![parent,source])?;
     tx.execute("DELETE FROM paper_categories WHERE category_id=?",[source])?;
     tx.execute("DELETE FROM categories WHERE id=?",[source])?;
-    validate_tree(&tx)?;tx.commit()?;
+    validate_tree(&tx)?;ensure_siblings_unique(&tx)?;tx.commit()?;
     Ok(json!({"ok":true,"merged":source,"into":target,"papers_moved":papers,"reparented":children}))
 }
 fn category_param(p:&Value,missing:&str)->Result<String> {
@@ -166,6 +166,19 @@ pub fn validate_tree(conn:&rusqlite::Connection)->Result<()> {
     let mut stmt=conn.prepare("SELECT id,parent_id FROM categories")?;
     let parents=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?)))?.collect::<rusqlite::Result<HashMap<_,_>>>()?;
     for start in parents.keys(){let mut cursor=Some(start.clone());let mut seen=HashSet::new();while let Some(id)=cursor{ensure!(seen.insert(id.clone()),"目录同步产生循环，请先调整目录层级");ensure!(seen.len()<=32,"目录层级超过限制");cursor=parents.get(&id).cloned().flatten();}}
+    Ok(())
+}
+
+/// LIB-03: organization operations that lift children must not create two
+/// siblings with the same name.  (Global imports/sync may legitimately have
+/// same-named roots from different sources, so this is not in `validate_tree`.)
+fn ensure_siblings_unique(conn:&rusqlite::Connection)->Result<()> {
+    let mut names=conn.prepare("SELECT parent_id,name FROM categories")?;
+    let rows=names.query_map([],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut seen=HashSet::new();
+    for (parent,name) in rows {
+        ensure!(seen.insert((parent,name.clone())),"同级目录不能重名：{name}（请先重命名冲突目录）");
+    }
     Ok(())
 }
 // On-demand duplicate view (module 二.4): identical DOI, identical arXiv id
@@ -359,6 +372,29 @@ pub fn merge_papers(lib: &Library, p: &Value) -> Result<Value> {
             for (skipped_id, _) in &skipped_versions {
                 tx.execute("DELETE FROM blocks WHERE paper_id=? AND version_id=?", params![primary_id, skipped_id])?;
             }
+            // LIB-04: chat citations embed version ids in their `sources` JSON;
+            // remap them before the secondary paper (and its version rows) is deleted.
+            let mut chat_stmt = tx.prepare("SELECT id,sources FROM chats WHERE paper_id=?")?;
+            let chats = chat_stmt.query_map([secondary_id], |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(chat_stmt);
+            for (chat_id, sources) in chats {
+                let mut parsed: Value = serde_json::from_str(&sources).unwrap_or(Value::Array(vec![]));
+                if let Some(rows) = parsed.as_array_mut() {
+                    for row in rows {
+                        if let Some(version) = row.get("version_id").and_then(Value::as_str).map(str::to_string) {
+                            if let Some((_, replacement)) = skipped_versions.iter().find(|(old, _)| old == &version) {
+                                row["version_id"] = json!(replacement);
+                            }
+                        }
+                        if let Some(version) = row.get("source_version_id").and_then(Value::as_str).map(str::to_string) {
+                            if let Some((_, replacement)) = skipped_versions.iter().find(|(old, _)| old == &version) {
+                                row["source_version_id"] = json!(replacement);
+                            }
+                        }
+                    }
+                }
+                tx.execute("UPDATE chats SET sources=? WHERE id=?", params![serde_json::to_string(&parsed)?, chat_id])?;
+            }
             for (skipped_id, existing_id) in &skipped_versions {
                 tx.execute(
                     "UPDATE annotations SET version_id=? WHERE paper_id=? AND version_id=?",
@@ -551,7 +587,7 @@ mod tests {
         conn.execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,created_at) VALUES('vp-t','p','translated','hash-t','derived/t.pdf',1,1,0)",[]).unwrap();
         conn.execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,created_at) VALUES('vs-shared','s','source','shared','files/shared.pdf',1,1,0)",[]).unwrap();
         conn.execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,created_at) VALUES('vs-other','s','source','hash-other','files/other.pdf',2,1,0)",[]).unwrap();
-        conn.execute("INSERT INTO chats(id,paper_id,kind,question,answer,sources,model,created_at) VALUES('c1','s','ask','q','a','[]','m',0)",[]).unwrap();
+        conn.execute("INSERT INTO chats(id,paper_id,kind,question,answer,sources,model,created_at) VALUES('c1','s','ask','q','a','[{\"n\":1,\"version_id\":\"vs-shared\",\"source_version_id\":\"vs-shared\"}]','m',0)",[]).unwrap();
         conn.execute("INSERT INTO jobs(id,paper_id,status,created_at,updated_at) VALUES('j1','s','completed',0,0)",[]).unwrap();
         conn.execute("INSERT INTO zotero_files(id,paper_id,attachment_key,title,content_type,rel_path,status) VALUES('zf1','s','att','PDF','application/pdf','files/other.pdf','copied')",[]).unwrap();
         conn.execute("INSERT INTO zotero_items(source_id,library_id,item_key,paper_id,metadata,notes_html) VALUES('zot',1,'K1','s','{}','[]')",[]).unwrap();
@@ -582,6 +618,11 @@ mod tests {
         assert_eq!(merged["primary"]["short_note"],json!("快速笔记"));
         assert_eq!(merged["primary"]["favorite"],json!(true));
         assert_eq!(merged["primary"]["read_status"],json!("read"),"read > reading > unread");
+        // LIB-04: citations embedded in chat sources follow the retained version.
+        let sources:String=lib.conn().query_row("SELECT sources FROM chats WHERE id='c1'",[],|r|r.get(0)).unwrap();
+        let sources:Value=serde_json::from_str(&sources).unwrap();
+        assert_eq!(sources[0]["version_id"],json!("vp-src"),"chat citation must not dangle after merge");
+        assert_eq!(sources[0]["source_version_id"],json!("vp-src"));
         let notes=merged["primary"]["notes"].as_str().unwrap();
         assert_eq!(notes,"primary note\n\nshared\n\nsecondary note","notes are appended and deduplicated: {notes:?}");
         assert_eq!(notes.matches("shared").count(),1);
@@ -616,5 +657,21 @@ mod tests {
         assert!(lib.get_paper("x").is_err());
 
         drop(lib);std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lifting_children_never_creates_duplicate_sibling_names() {
+        let root=std::env::temp_dir().join(format!("moonlight-folders-{}",uuid::Uuid::new_v4()));
+        let lib=Library::new(&root).unwrap();
+        let same_a=folder_save(&lib,&json!({"name":"Same"})).unwrap()["id"].as_str().unwrap().to_string();
+        let parent=folder_save(&lib,&json!({"name":"Parent"})).unwrap()["id"].as_str().unwrap().to_string();
+        folder_save(&lib,&json!({"name":"Same","parent_id":parent})).unwrap();
+        let error=folder_delete(&lib,&json!({"category_id":parent})).unwrap_err().to_string();
+        assert!(error.contains("重名"),"{error}");
+        let roots:i64=lib.conn().query_row("SELECT COUNT(*) FROM categories WHERE parent_id IS NULL AND name='Same'",[],|r|r.get(0)).unwrap();
+        assert_eq!(roots,1,"no duplicate root may appear");
+        assert!(lib.conn().query_row("SELECT EXISTS(SELECT 1 FROM categories WHERE id=?)",[&same_a],|r|r.get::<_,bool>(0)).unwrap());
+        drop(lib);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

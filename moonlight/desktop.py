@@ -30,6 +30,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -50,6 +51,68 @@ DOI_RE = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+\b")
 YEAR_RE = re.compile(r"\b(19|20)\d{2}\b")
 ARXIV_RE = re.compile(r"arXiv:\s*(\d{4}\.\d{4,5})(v\d+)?", re.I)
 
+
+class UnsupportedBackendError(RuntimeError):
+    """A Rust-core capability the Python development fallback cannot serve.
+
+    The message is intentionally actionable: the Electron shell only chooses
+    this backend when the native core binary is missing (``MOONLIGHT_BACKEND``
+    or a development checkout), so the user needs a way back to the full build
+    instead of a bare ``unknown method``.
+    """
+
+
+# RPCs the Electron app calls that only the Rust core implements.  Keeping the
+# list explicit lets `ping` report a capability probe the renderer/logs can read
+# and turns every one of them into a clear "unsupported" answer rather than an
+# opaque unknown-method error.
+RUST_ONLY_METHODS = (
+    "ai_cancel",
+    "ai_clear",
+    "ai_delete",
+    "ai_digest",
+    "ai_history",
+    "ai_preview",
+    "ai_save",
+    "append_note",
+    "bulk_assign",
+    "bulk_purge",
+    "bulk_restore",
+    "bulk_set_status",
+    "bulk_trash",
+    "bulk_unassign",
+    "claim_verify",
+    "document_text_status",
+    "empty_trash",
+    "folder_delete",
+    "folder_merge",
+    "folder_move",
+    "import_bibliography",
+    "list_duplicates",
+    "list_glossary",
+    "merge_papers",
+    "organize_plan",
+    "refresh_citations",
+    "refresh_metadata",
+    "save_category",
+    "save_glossary",
+    "set_short_note",
+    "sync_cancel",
+    "sync_conflicts",
+    "sync_resolve",
+    "sync_start",
+    "sync_status",
+    "sync_test",
+    "synthesis_matrix",
+    "tag_delete",
+    "tag_rename",
+    "tag_set_color",
+    "zotero_api_import",
+    "zotero_files",
+    "zotero_import",
+    "zotero_probe",
+)
+
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
@@ -68,7 +131,12 @@ CREATE TABLE IF NOT EXISTS papers (
     favorite INTEGER NOT NULL DEFAULT 0,
     read_status TEXT NOT NULL DEFAULT 'unread',
     deleted_at INTEGER,
-    notes TEXT NOT NULL DEFAULT ''
+    notes TEXT NOT NULL DEFAULT '',
+    short_note TEXT NOT NULL DEFAULT '',
+    last_read_page INTEGER,
+    last_read_fraction REAL,
+    last_read_mode TEXT,
+    last_read_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_papers_deleted ON papers(deleted_at);
 CREATE INDEX IF NOT EXISTS idx_papers_doi ON papers(doi);
@@ -179,6 +247,36 @@ def json_dumps(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False)
 
 
+def _is_han(char: str) -> bool:
+    """Han code points, matching ``core/src/cjk.rs`` (incl. extension A/compat)."""
+    code = ord(char)
+    return 0x3400 <= code <= 0x4DBF or 0x4E00 <= code <= 0x9FFF or 0xF900 <= code <= 0xFAFF
+
+
+def han_bigrams(text: Any) -> str | None:
+    """Adjacent Han pairs, de-duplicated in first-seen order.
+
+    The Rust core registers this exact scalar function on every SQLite
+    connection because the bigram search triggers call it.  When the fallback
+    opens a Rust-created library, its triggers still reference the function, so
+    the Python connection must register an equivalent one or every metadata
+    edit fails with ``no such function: han_bigrams``.
+    """
+    if text is None:
+        return None
+    pairs: list[str] = []
+    previous: str | None = None
+    for char in str(text):
+        if previous is not None and _is_han(char):
+            pair = previous + char
+            if pair not in pairs:
+                pairs.append(pair)
+            previous = char
+        else:
+            previous = char if _is_han(char) else None
+    return " ".join(pairs)
+
+
 class Library:
     def __init__(self, root: str | Path):
         self.root = Path(root).resolve()
@@ -188,17 +286,41 @@ class Library:
         (self.root / "tmp").mkdir(exist_ok=True)
         self.db = sqlite3.connect(self.root / "library.db", check_same_thread=False)
         self.db.row_factory = sqlite3.Row
+        # Rust-created libraries keep bigram FTS triggers that call
+        # han_bigrams(); register the same scalar function before any write.
+        self.db.create_function("han_bigrams", 1, han_bigrams, deterministic=True)
         self.db.executescript(SCHEMA)
         if not self.db.execute("SELECT 1 FROM sqlite_master WHERE name='blocks_fts_insert_v2'").fetchone():
             self.db.executescript(Path(__file__).with_name('block_fts.sql').read_text())
         if 'version_id' not in {row[1] for row in self.db.execute('PRAGMA table_info(annotations)')}:
             self.db.execute('ALTER TABLE annotations ADD COLUMN version_id TEXT')
+        self._ensure_paper_columns()
         self.lock = threading.RLock()
         self.jobs: dict[str, dict[str, Any]] = {}
         self.emit = lambda obj: None
         self._seed_categories()
 
     # -- helpers ----------------------------------------------------------
+    def _ensure_paper_columns(self) -> None:
+        """Add the Schema v3+ reading-progress and short-note columns.
+
+        The same database can be opened by the Rust core and by this fallback;
+        adding columns here keeps both payload shapes identical and never
+        rewrites an existing row.  ``ALTER TABLE`` is idempotent guarded by a
+        PRAGMA check so an up-to-date Rust-created library is untouched.
+        """
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(papers)")}
+        for name, definition in (
+            ("short_note", "TEXT NOT NULL DEFAULT ''"),
+            ("last_read_page", "INTEGER"),
+            ("last_read_fraction", "REAL"),
+            ("last_read_mode", "TEXT"),
+            ("last_read_at", "INTEGER"),
+        ):
+            if name not in columns:
+                self.db.execute(f"ALTER TABLE papers ADD COLUMN {name} {definition}")
+        self.db.commit()
+
     def _seed_categories(self) -> None:
         with self.lock, self.db:
             if self.db.execute("SELECT COUNT(*) FROM categories").fetchone()[0] == 0:
@@ -472,22 +594,128 @@ class Library:
             raise KeyError("paper not found")
         return self._row_paper(row)
 
-    def update_paper(self, paper_id: str, fields: dict[str, Any]) -> dict[str, Any]:
-        allowed = {"title", "authors", "year", "venue", "doi", "arxiv", "abstract", "read_status", "favorite", "notes"}
+    def update_paper(self, paper_id: str, fields: dict[str, Any], expected_updated_at: int | None = None) -> dict[str, Any]:
+        allowed = {"title", "authors", "year", "venue", "doi", "arxiv", "abstract", "read_status", "favorite", "notes", "short_note"}
         sets = []
         args: list[Any] = []
         for k, v in fields.items():
             if k not in allowed:
                 continue
             sets.append(f"{k}=?")
-            args.append(int(v) if k == "favorite" else v)
+            args.append(int(bool(v)) if k == "favorite" else v)
         if sets:
+            if expected_updated_at is not None:
+                row = self.db.execute("SELECT updated_at FROM papers WHERE id=?", (paper_id,)).fetchone()
+                if not row:
+                    raise KeyError("paper not found")
+                if int(expected_updated_at) != row["updated_at"]:
+                    raise RuntimeError("内容已在其他窗口更新，已保留最新版本，请重新编辑")
             sets.append("updated_at=?")
             args.append(now_ms())
             args.append(paper_id)
             with self.lock, self.db:
                 self.db.execute(f"UPDATE papers SET {', '.join(sets)} WHERE id=?", args)
         return self.get_paper(paper_id)
+
+    def save_paper(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Edit-dialog RPC: text fields plus optional tags/categories atomically.
+
+        Mirrors the Rust core contract the renderer relies on: a non-empty
+        title, a valid reading status, an optional optimistic revision lock and
+        a returned paper payload with the fresh taxonomy.
+        """
+        paper_id = params.get("paper_id")
+        if not isinstance(paper_id, str) or not paper_id:
+            raise ValueError("paper_id required")
+        fields = params.get("fields") or {}
+        if not isinstance(fields, dict):
+            raise ValueError("fields must be an object")
+        title = fields.get("title")
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("标题不能为空")
+        status = fields.get("read_status", "unread")
+        if status not in ("read", "reading", "unread"):
+            raise ValueError("无效阅读状态")
+        names = ("title", "authors", "year", "venue", "doi", "arxiv", "abstract", "notes", "read_status", "short_note")
+        with self.lock, self.db:
+            row = self.db.execute("SELECT updated_at FROM papers WHERE id=?", (paper_id,)).fetchone()
+            if not row:
+                raise KeyError("paper not found")
+            expected = params.get("expected_updated_at")
+            if expected is not None and int(expected) != row["updated_at"]:
+                raise RuntimeError("资料已在其他位置修改，请重新打开编辑窗口")
+            sets: list[str] = []
+            args: list[Any] = []
+            for key in names:
+                if key not in fields:
+                    continue
+                value = fields[key]
+                if not isinstance(value, str):
+                    raise ValueError("字段必须是文本")
+                if key == "short_note" and len(value) > 300:
+                    raise ValueError("一句话速记最多 300 字")
+                if len(value.encode("utf-8")) > 1_000_000:
+                    raise ValueError("字段过长")
+                sets.append(f"{key}=?")
+                args.append(value)
+            if "favorite" in fields:
+                sets.append("favorite=?")
+                args.append(1 if fields["favorite"] else 0)
+            sets.append("updated_at=?")
+            args.append(max(now_ms(), int(row["updated_at"]) + 1))
+            args.append(paper_id)
+            self.db.execute(f"UPDATE papers SET {', '.join(sets)} WHERE id=?", args)
+            if isinstance(params.get("category_ids"), list):
+                category_ids = params["category_ids"]
+                self.db.execute("DELETE FROM paper_categories WHERE paper_id=?", (paper_id,))
+                for cid in category_ids:
+                    if not isinstance(cid, str):
+                        raise ValueError("无效分类")
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO paper_categories(paper_id,category_id) VALUES(?,?)", (paper_id, cid)
+                    )
+            if isinstance(params.get("tags"), list):
+                names_in = params["tags"]
+                if len(names_in) > 200:
+                    raise ValueError("标签过多")
+                self.db.execute("DELETE FROM paper_tags WHERE paper_id=?", (paper_id,))
+                for raw_name in names_in:
+                    if not isinstance(raw_name, str):
+                        raise ValueError("无效标签")
+                    name = raw_name.strip()
+                    if not name:
+                        continue
+                    if len(name.encode("utf-8")) > 200:
+                        raise ValueError("标签过长")
+                    self.db.execute("INSERT OR IGNORE INTO tags(id,name) VALUES(?,?)", (uuid.uuid4().hex, name))
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO paper_tags(paper_id,tag_id) SELECT ?,id FROM tags WHERE name=?", (paper_id, name)
+                    )
+        return self.get_paper(paper_id)
+
+    def set_reading_position(self, paper_id: str, page: int, fraction: float, mode: str = "source") -> dict[str, Any]:
+        """Persist cross-device reading progress without touching updated_at."""
+        if mode not in ("source", "translated", "dual", "paper-code"):
+            mode = "source"
+        try:
+            fraction = float(fraction)
+        except (TypeError, ValueError):
+            fraction = 0.0
+        if not math.isfinite(fraction):
+            fraction = 0.0
+        fraction = min(1.0, max(0.0, fraction))
+        if not self.db.execute("SELECT 1 FROM papers WHERE id=?", (paper_id,)).fetchone():
+            raise KeyError("论文不存在")
+        row = self.db.execute("SELECT MAX(pages) FROM versions WHERE paper_id=? AND pages>0", (paper_id,)).fetchone()
+        page = max(0, int(page or 0))
+        if row and row[0]:
+            page = min(page, int(row[0]) - 1)
+        with self.lock, self.db:
+            self.db.execute(
+                "UPDATE papers SET last_read_page=?,last_read_fraction=?,last_read_mode=?,last_read_at=? WHERE id=?",
+                (page, fraction, mode, now_ms(), paper_id),
+            )
+        return {"ok": True}
 
     def trash_paper(self, paper_id: str) -> None:
         with self.lock, self.db:
@@ -821,6 +1049,26 @@ class Library:
             job["cancel"].set()
             self._job_event(job_id, status="cancelling")
 
+    def list_jobs(self) -> list[dict[str, Any]]:
+        """Recent translation jobs, newest first — mirrors the core's 100-row cap."""
+        rows = self.db.execute("SELECT id FROM jobs ORDER BY created_at DESC,id DESC LIMIT 100").fetchall()
+        return [job for job in (self.get_job(row["id"]) for row in rows) if job is not None]
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        row = self.db.execute(
+            "SELECT j.id,j.paper_id,j.status,j.pages,j.created_at,j.updated_at,j.error,j.output_version_id,p.title "
+            "FROM jobs j LEFT JOIN papers p ON p.id=j.paper_id WHERE j.id=?",
+            (job_id,),
+        ).fetchone()
+        if not row:
+            return None
+        job = dict(row)
+        # Columns the core reports but this fallback never records: keep the
+        # payload shape stable for the renderer instead of omitting keys.
+        job.setdefault("source_version_id", None)
+        job.setdefault("thinking", False)
+        return job
+
     # -- files ------------------------------------------------------------
     def version_path(self, version_id: str) -> Path:
         row = self.db.execute("SELECT rel_path FROM versions WHERE id=?", (version_id,)).fetchone()
@@ -884,7 +1132,14 @@ class Server:
     def dispatch(self, method: str, p: dict[str, Any]) -> Any:
         lib = self.lib
         if method == "ping":
-            return {"pong": True, "version": __version__}
+            # The capability probe must make the fallback explicit: `pong` alone
+            # says nothing about which RPCs the Rust-only build would answer.
+            return {
+                "pong": True,
+                "version": __version__,
+                "backend": "python",
+                "unsupported": list(RUST_ONLY_METHODS),
+            }
         if method == "import_pdfs":
             return lib.import_paths(p["paths"], copy=p.get("copy", True))
         if method == "list_papers_page":
@@ -900,7 +1155,18 @@ class Server:
         if method == "get_paper":
             return lib.get_paper(p["paper_id"])
         if method == "update_paper":
-            return lib.update_paper(p["paper_id"], p.get("fields") or {})
+            return lib.update_paper(
+                p["paper_id"], p.get("fields") or {}, p.get("expected_updated_at")
+            )
+        if method == "save_paper":
+            return lib.save_paper(p)
+        if method == "set_reading_position":
+            return lib.set_reading_position(
+                p["paper_id"],
+                int(p.get("page") or 0),
+                p.get("fraction", 0.0),
+                p.get("mode", "source"),
+            )
         if method == "trash_paper":
             return lib.trash_paper(p["paper_id"]) or {"ok": True}
         if method == "restore_paper":
@@ -931,9 +1197,10 @@ class Server:
             return lib.start_translation(p["paper_id"], p.get("pages"))
         if method == "cancel_job":
             return lib.cancel_job(p["job_id"]) or {"ok": True}
+        if method == "list_jobs":
+            return lib.list_jobs()
         if method == "get_job":
-            row = lib.db.execute("SELECT * FROM jobs WHERE id=?", (p["job_id"],)).fetchone()
-            return dict(row) if row else None
+            return lib.get_job(p["job_id"])
         if method == "paper_pdf":
             return lib.paper_pdf(p["paper_id"], p.get("kind", "source"))
         if method == "version_path":
@@ -954,6 +1221,11 @@ class Server:
             return lib.explain(p["paper_id"], p.get("question", ""), p.get("block_ids"), p.get("page"), p.get("kind", "explain"))
         if method == "search_blocks":
             return lib.search_blocks(p["paper_id"], p["query"], int(p.get("limit", 20)))
+        if method in RUST_ONLY_METHODS:
+            raise UnsupportedBackendError(
+                f"{method} 仅由 Rust 核心后端提供，当前 Python 回退后端不支持；"
+                "请使用完整安装包，或恢复 core/target/release/moonlight-core 后重启"
+            )
         raise ValueError(f"unknown method {method}")
 
 

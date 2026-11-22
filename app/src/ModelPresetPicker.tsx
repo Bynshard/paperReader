@@ -84,6 +84,7 @@ export default function ModelPresetPicker({ presets, value, onChange, onManage, 
               key={preset.id}
               className={preset.id === current?.id ? "model-option on" : "model-option"}
               aria-pressed={preset.id === current?.id}
+              title={`${preset.name} · ${preset.model}`}
               onClick={() => {
                 setOpen(false);
                 if (preset.id !== current?.id) onChange(preset.id);
@@ -104,12 +105,13 @@ export default function ModelPresetPicker({ presets, value, onChange, onManage, 
               <div className="menu-sep" />
               <button
                 className="model-manage"
+                title="打开设置 → 多模型预设与分角色绑定"
                 onClick={() => {
                   setOpen(false);
                   onManage();
                 }}
               >
-                <Settings2 size={13} />管理模型预设…
+                <Settings2 size={13} />管理预设…
               </button>
             </>
           )}

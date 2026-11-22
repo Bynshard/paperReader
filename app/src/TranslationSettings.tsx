@@ -54,6 +54,7 @@ export default function TranslationSettings({ onChanged }: { onChanged?: () => v
   const [saved, setSaved] = useState("");
   const [checking, setChecking] = useState<string>("");
   const [presetNote, setPresetNote] = useState<Record<string, string>>({});
+  const [presetModels, setPresetModels] = useState<Record<string, string[]>>({});
   const [diagnostic, setDiagnostic] = useState<Diagnostic>(null);
   const [models, setModels] = useState<string[]>([]);
   const [fetching, setFetching] = useState(false);
@@ -160,6 +161,28 @@ export default function TranslationSettings({ onChanged }: { onChanged?: () => v
       setPresetNote((current) => ({ ...current, [preset.id]: `失败：${(e as Error).message}` }));
     } finally { setChecking(""); }
   };
+  /**
+   * 每行独立的 `/v1/models` 探测：同源预设继承主 Key，独立中转站保存后
+   * 复用该预设自己的 Key；Key 只在主进程使用，绝不回传渲染进程。
+   */
+  const fetchPresetModels = async (preset: ModelPresetSetting) => {
+    setChecking(`models:${preset.id}`);
+    setPresetNote((current) => ({ ...current, [preset.id]: "正在拉取模型列表…" }));
+    try {
+      const result = await api.translationAction("fetchModels", { base_url: preset.base_url, api_key: "" }) as { ok?: boolean; models?: string[]; error?: string };
+      const list = result && Array.isArray(result.models) ? result.models.filter((entry) => typeof entry === "string" && entry.trim()) : [];
+      if (result?.ok && list.length) {
+        setPresetModels((current) => ({ ...current, [preset.id]: list }));
+        setPresetNote((current) => ({ ...current, [preset.id]: `已拉取 ${list.length} 个模型，可从模型输入框下拉选择` }));
+      } else {
+        setPresetNote((current) => ({ ...current, [preset.id]: `拉取模型失败：${result?.error || "接口没有返回可用模型，请手动填写模型 ID"}` }));
+      }
+    } catch (e) {
+      setPresetNote((current) => ({ ...current, [preset.id]: `拉取模型失败：${(e as Error).message}` }));
+    } finally { setChecking(""); }
+  };
+  /** 每行诊断信息：成功的连接/列表是 status，失败是 alert。 */
+  const presetNoteOk = (note: string) => /^(连接成功|已拉取)/.test(note);
 
   return <section className="ai-settings translation-settings"><h3>模型与 API（DeepSeek）</h3>
     <p className="small muted">支持 DeepSeek 官方与任意 OpenAI 兼容的 Chat Completions 接口，用于选区翻译和 API 问答；整篇 PDF 原位翻译另外需要 BabelDOC。首次使用只需填写 1 个 API Key。</p>
@@ -204,7 +227,7 @@ export default function TranslationSettings({ onChanged }: { onChanged?: () => v
           : `检查失败：${diagnostic.error || "未知错误"}`}
       </p>}
       {/* Batch G8 · C10: multi-model presets while the 1-Key first screen stays minimal. */}
-      <details className="settings-section preset-manager">
+      <details className="settings-section preset-manager" aria-label="多模型预设与分角色绑定（高级）">
         <summary><span>多模型预设与分角色绑定（高级）</span><ChevronDown size={14} /></summary>
         <p className="small muted" style={{ margin: "6px 0 8px" }}>同源预设自动继承主 API Key，无需重复输入；可让文档翻译与 AI 伴读各自使用不同服务或模型。</p>
         {presets.map((preset) => (
@@ -215,14 +238,16 @@ export default function TranslationSettings({ onChanged }: { onChanged?: () => v
                 <option value="deepseek">DeepSeek</option><option value="openai">OpenAI</option><option value="custom">自定义</option>
               </select>
               <input aria-label={`预设地址 ${preset.name}`} value={preset.base_url || ""} placeholder="https://…/v1" onChange={(event) => updatePreset(preset.id, "base_url", event.target.value)} />
-              <input aria-label={`预设模型 ${preset.name}`} value={preset.model} placeholder="模型 ID" onChange={(event) => updatePreset(preset.id, "model", event.target.value)} />
+              <input aria-label={`预设模型 ${preset.name}`} list={`preset-model-options-${preset.id}`} value={preset.model} placeholder="模型 ID" onChange={(event) => updatePreset(preset.id, "model", event.target.value)} />
+              <datalist id={`preset-model-options-${preset.id}`}>{(presetModels[preset.id] || []).map((id) => <option key={id} value={id} />)}</datalist>
             </div>
             <div className="preset-row-actions">
               <label className="preset-check"><input type="checkbox" checked={preset.supports_thinking !== false} onChange={(event) => updatePreset(preset.id, "supports_thinking", event.target.checked)} />支持思考</label>
-              <button type="button" className="btn tiny" disabled={busy || checking === `preset:${preset.id}`} onClick={() => void testPreset(preset)}>{checking === `preset:${preset.id}` ? <Loader2 className="spin" size={12} /> : <PlugZap size={12} />}测试连接</button>
-              <button type="button" className="btn tiny danger" disabled={busy || presets.length <= 1} onClick={() => removePreset(preset.id)}><Trash2 size={12} />删除</button>
+              <button type="button" className="btn tiny" aria-label={`测试连接 ${preset.name}`} disabled={busy || checking === `preset:${preset.id}`} onClick={() => void testPreset(preset)}>{checking === `preset:${preset.id}` ? <Loader2 className="spin" size={12} /> : <PlugZap size={12} />}测试连接</button>
+              <button type="button" className="btn tiny" aria-label={`拉取模型列表 ${preset.name}`} disabled={busy || fetching || checking === `models:${preset.id}`} onClick={() => void fetchPresetModels(preset)}>{checking === `models:${preset.id}` ? <Loader2 className="spin" size={12} /> : <RefreshCw size={12} />}拉取模型列表</button>
+              <button type="button" className="btn tiny danger" aria-label={`删除预设 ${preset.name}`} disabled={busy || presets.length <= 1} onClick={() => removePreset(preset.id)}><Trash2 size={12} />删除</button>
             </div>
-            {presetNote[preset.id] && <p className={presetNote[preset.id].startsWith("连接成功") ? "small report-box" : "small error-box"} role="status">{presetNote[preset.id]}</p>}
+            {presetNote[preset.id] && <p className={presetNoteOk(presetNote[preset.id]) ? "small report-box" : "small error-box"} role={presetNoteOk(presetNote[preset.id]) ? "status" : "alert"}>{presetNote[preset.id]}</p>}
           </div>
         ))}
         <div className="preset-roles">
@@ -232,7 +257,7 @@ export default function TranslationSettings({ onChanged }: { onChanged?: () => v
           <label>AI 伴读问答默认使用<select aria-label="AI 伴读问答默认使用预设" value={settings.qa_preset_id || presets[0]?.id || ""} onChange={(event) => change("qa_preset_id", event.target.value)}>
             {presets.map((preset) => <option key={preset.id} value={preset.id}>{preset.name}</option>)}
           </select></label>
-          <button type="button" className="btn tiny" disabled={busy} onClick={addPreset}><Plus size={12} />新增预设</button>
+          <button type="button" className="btn tiny" aria-label="新增模型预设" disabled={busy} onClick={addPreset}><Plus size={12} />新增预设</button>
         </div>
       </details>
       <section className="settings-section thinking-policy" aria-label="思考模式路由策略">

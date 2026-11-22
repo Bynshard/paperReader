@@ -401,7 +401,7 @@ fn tool_search_paper_evidence(lib: &Arc<Library>, args: &Value) -> Result<Value>
     let mut stmt = conn.prepare(
         "SELECT id,page,block_index,bbox,text FROM blocks \
          WHERE paper_id=? AND version_id=? AND length(trim(text))>0 \
-         ORDER BY page,block_index LIMIT 20000",
+         ORDER BY page,block_index",
     )?;
     let mapped = stmt.query_map(params![paper_id, version], |row| {
         Ok((

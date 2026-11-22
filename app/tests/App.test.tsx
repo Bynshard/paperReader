@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
 
-const mocks = vi.hoisted(() => ({paperPage:vi.fn(),taxonomy:vi.fn(),appInfo:vi.fn(),getPaper:vi.fn(),zoteroProbe:vi.fn(),zoteroImport:vi.fn(),pickDirectory:vi.fn(),saveText:vi.fn(),syncStatus:vi.fn(),listJobs:vi.fn(),onEvent:vi.fn(()=>()=>{})}));
+const mocks = vi.hoisted(() => ({paperPage:vi.fn(),taxonomy:vi.fn(),appInfo:vi.fn(),getPaper:vi.fn(),zoteroProbe:vi.fn(),zoteroImport:vi.fn(),pickDirectory:vi.fn(),saveText:vi.fn(),syncStatus:vi.fn(),listJobs:vi.fn(),onEvent:vi.fn(()=>()=>{}),pickPdfs:vi.fn(),refreshMetadata:vi.fn()}));
 vi.mock('../src/api', () => ({api:mocks}));
 vi.mock('../src/Reader', () => ({default:({paper,active}:any) => <div data-active={active !== false}><span>Reading {paper.title}</span><span data-versions={paper.versions?.length ?? 0} /></div>}));
 vi.mock('../src/SettingsModal', () => ({default:(props:any) => <div data-testid="settings-modal" data-tab={props.initialTab}>settings:{props.initialTab}</div>}));
@@ -167,5 +167,65 @@ describe('Batch G6 job progress badges (library-ui)', () => {
     // A terminal event clears the badge again.
     await act(async()=>{listener({event:'job',jobId:'j1',status:'completed'});});
     await waitFor(()=>expect(screen.queryByLabelText('翻译进度 57%')).toBeNull());
+  });
+});
+
+describe('Batch H review fixes (library/app)', () => {
+  it('TR-02: wires task-center human errors to the AI settings pane', async () => {
+    mocks.paperPage.mockResolvedValue({items:[],total:0,offset:0,limit:100});
+    mocks.listJobs.mockResolvedValue([{id:'j1',paper_id:'A',status:'failed',error:'401 Unauthorized: invalid api key',created_at:1,title:'Paper A'}]);
+    mount();
+    fireEvent.click(await screen.findByRole('button',{name:/任务中心/}));
+    fireEvent.click(await screen.findByRole('button',{name:'前往设置填写 Key'}));
+    expect((await screen.findByTestId('settings-modal')).getAttribute('data-tab')).toBe('ai');
+  });
+
+  it('TR-02: wires the BabelDOC check action to the translation settings pane', async () => {
+    mocks.paperPage.mockResolvedValue({items:[],total:0,offset:0,limit:100});
+    mocks.listJobs.mockResolvedValue([{id:'j1',paper_id:'A',status:'failed',error:'babeldoc binary not found',created_at:1,title:'Paper A'}]);
+    mount();
+    fireEvent.click(await screen.findByRole('button',{name:/任务中心/}));
+    fireEvent.click(await screen.findByRole('button',{name:'检查翻译引擎'}));
+    expect((await screen.findByTestId('settings-modal')).getAttribute('data-tab')).toBe('translation');
+  });
+
+  it('PAD-02: hides the desktop-only import entry in the browser/LAN (headless) client', async () => {
+    mocks.appInfo.mockResolvedValue({version:'0.1.0',library:'/srv/lib',headless:true,model:'deepseek-flash',credentialConfigured:true});
+    mocks.paperPage.mockResolvedValue({items:[paper('A')],total:1,offset:0,limit:100});
+    mount();
+    await screen.findByText('Paper A');
+    await waitFor(()=>expect(screen.queryByRole('button',{name:'导入论文'})).toBeNull());
+  });
+
+  it('PAD-02: hides the desktop-only import entry on an unpaired browser view', async () => {
+    const pairingError = new Error('平板端尚未配对：请用桌面端显示的带 token 链接重新打开');
+    mocks.appInfo.mockRejectedValue(pairingError);
+    mocks.paperPage.mockRejectedValue(pairingError);
+    mount();
+    await screen.findByText(/加载失败：平板端尚未配对/);
+    expect(screen.queryByRole('button',{name:'导入论文'})).toBeNull();
+    expect(screen.queryByRole('button',{name:'导入 PDF'})).toBeNull();
+    expect(screen.queryByRole('button',{name:'拖入或选择 PDF'})).toBeNull();
+  });
+
+  it('LOCAL-03: does not send a references-only DOI to the online registry', async () => {
+    mocks.paperPage.mockResolvedValue({items:[],total:0,offset:0,limit:100});
+    mocks.pickPdfs.mockResolvedValue([
+      {status:'imported',paper_id:'A'},
+      {status:'imported',paper_id:'B'},
+      {status:'imported',paper_id:'C'},
+    ]);
+    mocks.refreshMetadata.mockResolvedValue({metadata_source:'Crossref',updated_fields:['venue']});
+    const base = {...paper('x'),venue:null,year:null,abstract:null};
+    mocks.getPaper.mockImplementation(async (id:string) => {
+      if (id === 'A') return {...base,id:'A',doi:'10.1000/trusted',is_doi_verified:true};
+      if (id === 'B') return {...base,id:'B',doi:'10.1000/references-only',is_doi_verified:false};
+      return {...base,id:'C',doi:'10.1000/scraped',doi_source:'references'};
+    });
+    mount();
+    fireEvent.click(screen.getByRole('button',{name:'导入论文'}));
+    fireEvent.click(await screen.findByRole('button',{name:'导入本地 PDF'}));
+    await waitFor(()=>expect(mocks.refreshMetadata).toHaveBeenCalledTimes(1));
+    expect(mocks.refreshMetadata).toHaveBeenCalledWith('A', false);
   });
 });

@@ -15,7 +15,7 @@ import ReaderNav from "./ReaderNav";
 import FindBar from "./FindBar";
 import ShortcutsModal from "./ShortcutsModal";
 import { THEME_MODE_HINTS, THEME_MODE_LABELS, useTheme } from "./theme";
-import { api, type ChatMessage } from "./api";
+import { api, newRequestId, type ChatMessage } from "./api";
 import { useConfirm } from "./ConfirmDialog";
 import ModelPresetPicker, { type PresetSummary } from "./ModelPresetPicker";
 import { annotationsOnTranslatedPages, sourcePageForTranslated, translatedPageNumber } from "./pageMap";
@@ -486,6 +486,10 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const noteDraftRef = useRef(noteDraft); noteDraftRef.current = noteDraft;
   const savedNote = useRef(paper.notes || "");
   const noteTimer = useRef<ReturnType<typeof setTimeout>>();
+  /** NOTE-01: revision this editor last loaded/saved (`papers.updated_at`). */
+  const noteRevision = useRef(Number(paper.updated_at) || 0);
+  /** Serialises autosaves so a slow older request can never land after a newer one. */
+  const noteSaveChain = useRef<Promise<unknown>>(Promise.resolve());
   const noteArea = useRef<HTMLTextAreaElement>(null);
   const [noteState, setNoteState] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [notePreview, setNotePreview] = useState(false);
@@ -532,7 +536,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     // A different paper means a different note document. Re-running for a
     // changed `paper.id` keeps multi-document switching (Multi-Tab) correct.
     setNoteDraft(paper.notes || ""); noteDraftRef.current = paper.notes || "";
-    savedNote.current = paper.notes || ""; setNoteState("idle");
+    savedNote.current = paper.notes || ""; noteRevision.current = Number(paper.updated_at) || 0; setNoteState("idle");
   }, [paper.id]);
   useEffect(() => {
     // External edits (AI answer "保存到笔记" → append_note, PaperEditor) arrive
@@ -545,12 +549,15 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       savedNote.current = incoming;
       setNoteState("idle");
     }
-  }, [paper.notes, paper.id]);
+    // NOTE-01: adopt the new revision whenever the library row moved (our own
+    // save, an append or another window) so the optimistic lock stays current.
+    if (Number.isFinite(Number(paper.updated_at))) noteRevision.current = Number(paper.updated_at);
+  }, [paper.notes, paper.id, paper.updated_at]);
   useEffect(() => () => {
     // Leaving the reader must not lose the last 600 ms of typing.
     clearTimeout(noteTimer.current);
     const draft = noteDraftRef.current;
-    if (draft !== savedNote.current) void api.updatePaper(paper.id, { notes: draft }).catch(() => undefined);
+    if (draft !== savedNote.current) void api.updatePaper(paper.id, { notes: draft }, noteRevision.current).catch(() => undefined);
   }, [paper.id]);
 
   useEffect(() => {
@@ -765,6 +772,9 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     if (!preferred) { setTranslated(null); setMode((current) => current === "source" ? current : "source"); }
   }, [source?.versionId, translatedForSource, initialVersionIsTranslated, initialVersionId]);
   const loadOcr = useCallback(async (pageNumber: number) => source ? (await api.blocks(paper.id, source.versionId, pageNumber)).filter((block) => block.kind === "ocr") : [], [paper.id, source?.versionId]);
+  // READ-04: the translated pane needs its own OCR loader, otherwise Ctrl+F on
+  // a translated scan reports no hits even though the OCR text layer is drawn.
+  const loadTranslatedOcr = useCallback(async (pageNumber: number) => translated ? (await api.blocks(paper.id, translated.versionId, pageNumber)).filter((block) => block.kind === "ocr") : [], [paper.id, translated?.versionId]);
   const sourceAnnotations = useMemo(() => annotations.filter((annotation) => annotation.version_kind === "source" && (!annotation.version_id || annotation.version_id === source?.versionId)), [annotations, source?.versionId]);
   const translatedAnnotations = useMemo(() => annotationsOnTranslatedPages(
     annotations.filter((annotation) => annotation.version_kind === "translated" && (!annotation.version_id || annotation.version_id === translated?.versionId)),
@@ -1147,8 +1157,17 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   }, [page, source?.pages, source?.versionId, scale, active]);
 
   const savePosition = () => {
-    const pane = activePane.current === "translated" ? transApi.current : sourceApi.current;
-    if (pane) { const position = pane.getPosition(); remember(position.page, position.fraction); return position; }
+    // READ-02: a translated pane reports *subset* pages; the reader cursor,
+    // history and database always live in source-page space.  Converting here
+    // stops "原文第 5 页 → 切回原文跳到第 1 页" on partial translations.
+    const side = activePane.current;
+    const pane = side === "translated" ? transApi.current : sourceApi.current;
+    if (pane) {
+      const position = pane.getPosition();
+      const sourcePage = side === "translated" ? sourcePageForTranslated(pageMapRef.current, position.page - 1) + 1 : position.page;
+      remember(sourcePage, position.fraction);
+      return { page: sourcePage, fraction: position.fraction };
+    }
     return positionRef.current;
   };
 
@@ -1274,9 +1293,16 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     const run = exportAnnotatedPdfRpc();
     if (!run) { onToast("当前版本不支持导出带批注 PDF，请在桌面端使用"); return; }
     try {
+      // NOTE-06: export the version the user is actually reading.  In
+      // translated/dual-with-translated-active mode that is the translated PDF
+      // (its annotations are stored in source-page space and the backend maps
+      // them), not always the source attachment.
+      const useTranslated = activeSide === "translated" && !!translated?.versionId;
+      const kind = useTranslated ? "translated" as const : "source" as const;
+      const versionId = useTranslated ? translated?.versionId : source?.versionId;
       const result = await run({
-        paperId: paper.id, kind: "source", versionId: source?.versionId,
-        defaultName: `${safeFileName(paper.title)}-带批注.pdf`,
+        paperId: paper.id, kind, versionId,
+        defaultName: `${safeFileName(paper.title)}${useTranslated ? "-译文" : ""}-带批注.pdf`,
       });
       if (result?.canceled || result?.cancelled) return;
       if (result?.saved) {
@@ -1288,37 +1314,101 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   /** `⋯ 更多` → 强制 OCR 当前页: re-parse the visible page with OCR and index it. */
   const ocrCurrentPage = async () => {
     setMoreOpen(false);
-    const pane = activeSide === "translated" ? transApi.current : sourceApi.current;
+    const side = activeSide;
+    const pane = side === "translated" ? transApi.current : sourceApi.current;
     if (!pane) { onToast("原文 PDF 尚未加载"); return; }
-    const versionId = activeSide === "translated" ? translated?.versionId : source?.versionId;
+    const versionId = side === "translated" ? translated?.versionId : source?.versionId;
     if (!versionId) { onToast("当前 PDF 尚未加载"); return; }
-    onToast(`正在 OCR 第 ${page} 页…`);
+    // READ-05: the translated pane's page numbers are subset indexes.  Never
+    // feed the source page straight into parsePage/setBlocks — on a 3-page
+    // translation of source page 5 that either says 页码无效 or OCRs page 5.
+    const panePage = side === "translated"
+      ? toTranslatedPage(page)
+      : page;
+    if (panePage == null) { onToast(`第 ${page} 页尚未翻译，无法 OCR 当前译文页`); return; }
+    onToast(side === "translated" ? `正在 OCR 原文第 ${page} 页（译文第 ${panePage} 页）…` : `正在 OCR 第 ${panePage} 页…`);
     try {
-      const blocks = await pane.parsePage(page, { forceOcr: true });
-      if (blocks.length) await api.setBlocks(paper.id, versionId, page - 1, blocks);
+      const blocks = await pane.parsePage(panePage, { forceOcr: true });
+      if (blocks.length) await api.setBlocks(paper.id, versionId, panePage - 1, blocks);
       setTextRevision((value) => value + 1);
-      onToast(blocks.length ? `第 ${page} 页 OCR 已完成` : `第 ${page} 页没有识别到文字`);
+      onToast(blocks.length ? (side === "translated" ? `原文第 ${page} 页 OCR 已完成` : `第 ${panePage} 页 OCR 已完成`) : `第 ${panePage} 页没有识别到文字`);
     } catch (e) { onToast(`OCR 失败：${(e as Error).message}`); }
   };
 
-  const scheduleNoteSave = (text: string) => {
+  /**
+   * NOTE-01: a conflicting autosave (another window bumped `updated_at`) must
+   * reload the newer row instead of silently keeping the stale editor state.
+   * Returns true when the conflict was resolved, false for a real error.
+   */
+  const resolveNoteConflict = async (error: unknown, attempted: string) => {
+    const message = String((error as Error)?.message ?? error ?? "");
+    if (!/其他窗口|已保留最新版本|内容已在|conflict/i.test(message)) { setNoteState("error"); return false; }
+    try {
+      const fresh = await api.getPaper(paper.id);
+      noteRevision.current = Number(fresh.updated_at) || noteRevision.current;
+      onChanged(fresh);
+      // Only replace the editor when the user has not typed anything newer: a
+      // newer local draft must never be overwritten by the reload.
+      if (noteDraftRef.current === attempted) {
+        const latest = fresh.notes ?? "";
+        setNoteDraft(latest); noteDraftRef.current = latest; savedNote.current = latest; setNoteState("idle");
+      }
+      onToast("笔记已在其他窗口更新，已重新载入最新版本");
+      return true;
+    } catch {
+      setNoteState("error");
+      return false;
+    }
+  };
+  /**
+   * Persist the current note draft immediately. Autosaves are serialised
+   * through `noteSaveChain` and always carry the revision they edited, so an
+   * out-of-order response can neither overwrite a newer note nor leave the
+   * editor showing "已保存" after a rejected stale write.
+   */
+  const flushNoteDraft = (): Promise<boolean> => {
     clearTimeout(noteTimer.current);
-    setNoteState("saving");
-    noteTimer.current = setTimeout(async () => {
+    const task = noteSaveChain.current.catch(() => undefined).then(async () => {
+      const text = noteDraftRef.current;
+      if (text === savedNote.current) return true;
+      setNoteState("saving");
       try {
-        const fresh = await api.updatePaper(paper.id, { notes: text });
-        // A newer keystroke already scheduled another save; let that one win so
-        // an out-of-order response can never roll the editor back.
+        const fresh = await api.updatePaper(paper.id, { notes: text }, noteRevision.current);
+        noteRevision.current = Number(fresh.updated_at) || noteRevision.current;
         if (noteDraftRef.current === text) {
           savedNote.current = text;
           onChanged(fresh);
           setNoteState("saved");
         }
-      } catch {
-        setNoteState("error");
+        return true;
+      } catch (e) {
+        const resolved = await resolveNoteConflict(e, text);
+        if (!resolved) {
+          setNoteState("error");
+          onToast(`笔记保存失败：${(e as Error).message || e}`);
+        }
+        return false;
       }
-    }, 600);
+    });
+    noteSaveChain.current = task;
+    return task;
   };
+  const scheduleNoteSave = (text: string) => {
+    clearTimeout(noteTimer.current);
+    setNoteState("saving");
+    noteTimer.current = setTimeout(() => { void flushNoteDraft(); }, 600);
+  };
+  // NOTE-07: the desktop shell asks for live drafts before quitting. Flush the
+  // note immediately, then acknowledge so shutdown can proceed in order.
+  useEffect(() => {
+    const dispose = api.onFlushDrafts?.(() => {
+      void (async () => {
+        clearTimeout(noteTimer.current);
+        try { await flushNoteDraft(); } finally { api.draftsFlushed?.(); }
+      })();
+    });
+    return () => { dispose?.(); };
+  }, [paper.id]);
   const insertNoteText = (text: string) => {
     const area = noteArea.current;
     const start = area?.selectionStart ?? noteDraft.length;
@@ -1389,7 +1479,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       }
       return;
     }
-    const requestId = crypto.randomUUID();
+    const requestId = newRequestId();
     quickRequest.current = requestId;
     try {
       const result = await api.quickExplain({
@@ -1423,7 +1513,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     const claim = selection.quote.replace(/\s+/g, " ").trim();
     if (!claim) { onToast("选区内没有可识别的文字"); return; }
     const anchor = selection.anchor ?? { x: window.innerWidth / 2, y: window.innerHeight * 0.35 };
-    const requestId = crypto.randomUUID();
+    const requestId = newRequestId();
     quickRequest.current = requestId;
     setQuickResult({ kind: "claim", quote: claim, answer: "", loading: true, x: anchor.x, y: anchor.y, anchorRect: selection.anchorRect });
     try {
@@ -1605,13 +1695,9 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     const comment = annotation.comment.trim();
     const block = `\n> ${quote} [p.${page}](#p-${page})\n${comment ? `- 批注：${comment}\n` : ""}`;
     try {
-      clearTimeout(noteTimer.current);
-      if (noteDraftRef.current !== savedNote.current) {
-        const flushed = await api.updatePaper(paper.id, { notes: noteDraftRef.current });
-        savedNote.current = noteDraftRef.current;
-        onChanged(flushed);
-      }
+      await flushNoteDraft();
       const fresh = await api.appendNote(paper.id, block);
+      noteRevision.current = Number(fresh.updated_at) || noteRevision.current;
       const notes = fresh.notes ?? "";
       setNoteDraft(notes); noteDraftRef.current = notes; savedNote.current = notes; setNoteState("saved");
       onChanged(fresh);
@@ -1632,7 +1718,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       question = selection.quote;
     }
     setTab("ai");
-    aiRequest.current = crypto.randomUUID();
+    aiRequest.current = newRequestId();
     setLive({ question, answer: "", sources: [] });
     setAiBusy(true);
     setAiError(null);
@@ -1709,15 +1795,11 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   };
   const saveAnswer = async (text: string, sources: Source[]) => {
     try {
-      // Flush an in-flight note draft first; otherwise append_note lands in the
-      // DB and the next 600 ms autosave would overwrite it with the old draft.
-      clearTimeout(noteTimer.current);
-      if (noteDraftRef.current !== savedNote.current) {
-        const flushed = await api.updatePaper(paper.id, { notes: noteDraftRef.current });
-        savedNote.current = noteDraftRef.current;
-        onChanged(flushed);
-      }
+      // NOTE-01/07: revision-checked flush before append_note so the appended
+      // content cannot be overwritten by a later stale autosave.
+      await flushNoteDraft();
       const fresh = await api.appendNote(paper.id, `AI 阅读记录\n${text}\n\n原文依据：${sources.map((item) => `[${item.n}] 第 ${item.page + 1} 页 ${item.text}`).join("\n")}`);
+      noteRevision.current = Number(fresh.updated_at) || noteRevision.current;
       const notes = fresh.notes || "";
       setNoteDraft(notes); noteDraftRef.current = notes; savedNote.current = notes; setNoteState("saved");
       onChanged(fresh); onToast("回答已保存到笔记");
@@ -2011,7 +2093,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
           {(mode === "translated" || mode === "dual") && translated && (
             <div className="pane-slot" style={mode === "dual" ? { flex: "1 1 auto" } : undefined}>
             <PaneWithTools key="translated" bytes={translated.bytes} url={translated.url} scale={scale} annotations={translatedAnnotations}
-              initialPage={toTranslatedPage(page) ?? 1} initialFraction={positionRef.current.fraction} side="translated" registerApi={registerTranslated}
+              initialPage={toTranslatedPage(page) ?? 1} initialFraction={positionRef.current.fraction} side="translated" loadOcr={loadTranslatedOcr} textRevision={textRevision} registerApi={registerTranslated}
               rotation={rotation} handMode={handMode} annotationStyle={annotationStyle}
               autoCrop={autoCrop} areaMode={tool === "area"} onPinchScale={pinchScale} onCropChange={noteCrop}
               findMatches={activeSide === "translated" ? findMatches : undefined} activeMatchIndex={activeSide === "translated" ? findIndex : undefined}

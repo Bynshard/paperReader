@@ -167,8 +167,11 @@ fn split_concatenation(raw: &str) -> Vec<String> {
     parts
 }
 
-fn decode_bib_value(raw: &str) -> String {
-    split_concatenation(raw)
+fn decode_bib_value(raw: &str, macros: &HashMap<String, String>) -> String {
+    // BIB-03: concatenate the *raw* segment contents before flattening so a
+    // separator space (`"Concatenated" # " title"`) is not trimmed away, and
+    // resolve bare `@string` identifiers.
+    let joined = split_concatenation(raw)
         .into_iter()
         .map(|segment| {
             let segment = segment.trim();
@@ -179,14 +182,19 @@ fn decode_bib_value(raw: &str) -> String {
             } else {
                 segment
             };
-            flatten_tex(inner)
+            if !inner.starts_with(['{', '"']) && !inner.contains(' ') {
+                if let Some(value) = macros.get(&inner.to_ascii_lowercase()) {
+                    return value.clone();
+                }
+            }
+            inner.to_string()
         })
-        .collect::<Vec<_>>()
-        .join("")
+        .collect::<String>();
+    flatten_tex(&joined)
 }
 
 /// Split the inside of an `@article{…}` body into `(lowercase name, decoded value)`.
-fn split_bib_fields(body: &str) -> Vec<(String, String)> {
+fn split_bib_fields(body: &str, macros: &HashMap<String, String>) -> Vec<(String, String)> {
     let mut parts: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut braces = 0i32;
@@ -256,7 +264,7 @@ fn split_bib_fields(body: &str) -> Vec<(String, String)> {
         if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
             continue;
         }
-        fields.push((name, decode_bib_value(&part[split_at + 1..])));
+        fields.push((name, decode_bib_value(&part[split_at + 1..], macros)));
     }
     fields
 }
@@ -320,6 +328,7 @@ fn entry_from_bib_fields(fields: &[(String, String)]) -> Result<BibEntry, String
 pub fn parse_bibtex(text: &str) -> Vec<Result<BibEntry, String>> {
     let chars: Vec<char> = text.chars().collect();
     let mut entries = Vec::new();
+    let mut macros: HashMap<String, String> = HashMap::new();
     let mut index = 0;
     while index < chars.len() {
         if chars[index] != '@' {
@@ -399,14 +408,24 @@ pub fn parse_bibtex(text: &str) -> Vec<Result<BibEntry, String>> {
         }
         let Some(end) = body_end else {
             entries.push(Err("BibTeX 条目缺少结束括号".into()));
-            break;
+            // BIB-04: recover at the next `@entry` instead of dropping the rest
+            // of the file because one entry is malformed.
+            let Some(next) = chars[body_start..].iter().position(|c| *c == '@') else { break };
+            index = body_start + next;
+            continue;
         };
         let body: String = chars[body_start..end].iter().collect();
         index = end + 1;
-        if matches!(kind.as_str(), "comment" | "preamble" | "string") {
+        if matches!(kind.as_str(), "comment" | "preamble") {
             continue;
         }
-        entries.push(entry_from_bib_fields(&split_bib_fields(&body)));
+        if kind == "string" {
+            for (name, value) in split_bib_fields(&body, &macros) {
+                macros.insert(name, value);
+            }
+            continue;
+        }
+        entries.push(entry_from_bib_fields(&split_bib_fields(&body, &macros)));
         if entries.len() > MAX_BIBLIOGRAPHY_ENTRIES {
             break;
         }
@@ -481,6 +500,7 @@ pub fn parse_ris(text: &str) -> Vec<Result<BibEntry, String>> {
                 .to_string(),
         }));
     };
+    let mut last_tag = String::new();
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
         if line.trim().is_empty() {
@@ -489,8 +509,18 @@ pub fn parse_ris(text: &str) -> Vec<Result<BibEntry, String>> {
         let mut chars = line.chars();
         let tag: String = chars.by_ref().take(2).collect::<String>().trim().to_ascii_uppercase();
         if tag.len() != 2 || !tag.chars().all(|c| c.is_ascii_alphanumeric()) {
+            // BIB-05: RIS wraps long abstracts on indented continuation lines.
+            if line.starts_with(' ') && matches!(last_tag.as_str(), "AB" | "N2") {
+                if let Some(existing) = fields.get_mut("abstract") {
+                    if !existing.is_empty() {
+                        existing.push(' ');
+                    }
+                    existing.push_str(line.trim());
+                }
+            }
             continue;
         }
+        last_tag = tag.clone();
         let rest: String = chars.collect();
         let value = rest.trim_start().trim_start_matches('-').trim().to_string();
         match tag.as_str() {
@@ -505,7 +535,16 @@ pub fn parse_ris(text: &str) -> Vec<Result<BibEntry, String>> {
             }
             "AU" | "A1" => {
                 if !value.is_empty() {
-                    authors.push(value);
+                    // `Doe, Jane` is ONE author ("Family, Given"), not two.
+                    // Canonicalise to "Jane Doe" so the CSV-style author string
+                    // and the RIS writer keep it as a single name.
+                    let author = match value.split_once(',') {
+                        Some((family, given)) if !family.trim().is_empty() && !given.trim().is_empty() && !given.contains(',') => {
+                            format!("{} {}", given.trim(), family.trim())
+                        }
+                        _ => value,
+                    };
+                    authors.push(author);
                 }
             }
             "PY" | "Y1" => {
@@ -582,15 +621,14 @@ impl ExistingIndex {
     }
 
     fn duplicate_of(&self, doi: Option<&str>, arxiv: Option<&str>, title: &str) -> Option<&String> {
+        // BIB-01: two same-title records with *different valid* DOIs are
+        // different papers.  An identifier is authoritative: only fall through
+        // to title matching when neither identifier is present/valid.
         if let Some(key) = doi.and_then(doi_key) {
-            if let Some(id) = self.doi.get(&key) {
-                return Some(id);
-            }
+            return self.doi.get(&key);
         }
         if let Some(key) = arxiv.and_then(arxiv_key) {
-            if let Some(id) = self.arxiv.get(&key) {
-                return Some(id);
-            }
+            return self.arxiv.get(&key);
         }
         let normalized = crate::pdfmeta::normalize_title(title);
         if normalized.chars().count() >= 10 {
@@ -912,6 +950,75 @@ ER  -
         assert!(import_bibliography(&lib, &json!({})).is_err());
         assert_eq!(paper_count(&lib), 0);
 
+        drop(lib);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bibtex_string_macros_and_concatenation_keep_spacing() {
+        let text = r#"@string{conf = "NeurIPS"}
+@article{concat, title = {A} # " Concatenated" # " Title", journal = conf, year = 2024}"#;
+        let entries = parse_bibtex(text);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        let entry = entries[0].as_ref().unwrap();
+        assert_eq!(entry.title, "A Concatenated Title");
+        assert_eq!(entry.venue, "NeurIPS");
+        assert_eq!(entry.year, "2024");
+    }
+
+    #[test]
+    fn a_broken_entry_does_not_swallow_later_entries() {
+        let text = r#"@article{broken, title = {unterminated
+@article{ok, title = {Recovered Paper}, author = {Ada Lovelace}, year = {2024}}"#;
+        let entries = parse_bibtex(text);
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert!(entries[0].is_err());
+        assert_eq!(entries[1].as_ref().unwrap().title, "Recovered Paper");
+    }
+
+    #[test]
+    fn ris_family_given_author_is_one_person_and_abstract_continuations_survive() {
+        let text = "TY  - JOUR\nTI  - Round Trip\nAU  - Doe, Jane\nPY  - 2024\nAB  - First line.\n      Second line.\nER  - \n";
+        let entries = parse_ris(text);
+        let entry = entries[0].as_ref().unwrap();
+        assert_eq!(entry.authors, "Jane Doe", "a comma is Family, Given, not two authors");
+        assert!(entry.abstract_text.contains("First line. Second line."), "{}", entry.abstract_text);
+    }
+
+    #[test]
+    fn same_title_with_different_dois_are_two_papers() {
+        let (lib, root) = temp_lib();
+        let text = r#"@article{a, title={Identical Title}, author={Ada Lovelace}, year={2024}, doi={10.1000/one}}
+@article{b, title={Identical Title}, author={Ada Lovelace}, year={2024}, doi={10.1000/two}}"#;
+        let report = import_bibliography(&lib, &json!({"format":"bibtex","text":text})).unwrap();
+        assert_eq!(report["imported"], json!(2), "{report}");
+        assert_eq!(report["duplicates"], json!(0), "{report}");
+        assert_eq!(paper_count(&lib), 2);
+        drop(lib);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exported_bibtex_keys_are_unique_and_never_empty() {
+        let (lib, root) = temp_lib();
+        for (index, title) in ["First Paper", "Second Paper", "Third Paper"].iter().enumerate() {
+            lib.conn().execute(
+                "INSERT INTO papers(id,title,authors,year,imported_at,updated_at) VALUES(?,?,?,?,?,?)",
+                rusqlite::params![format!("p{index}"), title, if index == 2 { "" } else { "Ada Lovelace" }, if index == 2 { None } else { Some("2024") }, 1i64, 1i64],
+            ).unwrap();
+        }
+        let text = lib.export(vec!["p0".into(), "p1".into(), "p2".into()], "bibtex").unwrap();
+        let keys: Vec<&str> = text.lines().filter(|line| line.starts_with("@article{")).collect();
+        assert_eq!(keys.len(), 3, "{text}");
+        let mut names: Vec<String> = Vec::new();
+        for line in keys {
+            let key = line.trim_start_matches("@article{").trim_end_matches(',');
+            assert!(!key.is_empty(), "empty citation key: {text}");
+            names.push(key.to_string());
+        }
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 3, "citation keys must be unique: {text}");
         drop(lib);
         std::fs::remove_dir_all(root).unwrap();
     }

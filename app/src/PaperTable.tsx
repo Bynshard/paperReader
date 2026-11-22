@@ -251,11 +251,15 @@ export default function PaperTable(props: Props) {
       return;
     }
     // FEAT-UX-05: Delete/Backspace moves the selection (or focused row) to trash.
+    // LIB-01: when rows are checked they are the only targets — an inspected row
+    // that is not part of the selection must never leak into the dialog or trash.
     if (event.key === "Delete" || event.key === "Backspace") {
       const ids = props.selected.size ? [...props.selected] : inspected ? [inspected.id] : [];
       if (!ids.length) return;
       event.preventDefault();
-      const row = inspected ?? props.papers.find((row) => row.id === ids[0]);
+      // Resolve every target from the selected ids, not from `inspected`.
+      const rows = ids.map((id) => props.papers.find((paper) => paper.id === id));
+      const row = rows[0];
       const question = ids.length > 1
         ? `将所选的 ${ids.length} 篇论文移入回收站？`
         : `将《${row?.title || ids[0]}》移入回收站？`;
@@ -264,6 +268,8 @@ export default function PaperTable(props: Props) {
         if (!ok) return;
         if (ids.length > 1) latest.current.onTrashMany?.(ids);
         else if (row) latest.current.onTrash(row);
+        // A row outside the current page (rare) still has a batch fallback.
+        else latest.current.onTrashMany?.(ids);
       });
       return;
     }

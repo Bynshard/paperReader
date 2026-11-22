@@ -1,6 +1,6 @@
 import { act, fireEvent, render, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import PdfPane, {extractFiguresFromPage, getEffectiveViewport, matchTextReference, rotateRectToDisplay, type PaneApi, pixelBudget} from '../src/PdfPane';
+import PdfPane, {extractFiguresFromPage, getEffectiveViewport, matchTextReference, rotateRectFromDisplay, rotateRectToDisplay, type PaneApi, pixelBudget} from '../src/PdfPane';
 const {pdf}=vi.hoisted(()=>({pdf:{getPage:vi.fn(),destroy:vi.fn(),cancel:vi.fn(),cleanup:vi.fn(),textCancel:vi.fn(),getDocument:vi.fn(),numPages:500}}));
 vi.mock('pdfjs-dist',()=>({
   GlobalWorkerOptions:{},Util:{transform:(_a:any,b:any)=>b},
@@ -359,6 +359,97 @@ describe('rotation, annotation styles and hand tool',()=>{
       expect(scroll.scrollTop).toBe(140);
       act(()=>{scroll.dispatchEvent(pointerEvent('pointerup',{clientX:260,clientY:280,pointerId:1,pointerType:'mouse'}));});
       expect(scroll.className).not.toContain('grabbing');
+    } finally { view.unmount(); }
+  });
+});
+
+describe('repository review fixes: find all hits / OCR / rotated annotation space',()=>{
+  it('READ-03: returns every hit on a page instead of silently capping at 20',async()=>{
+    pdf.numPages=1;
+    pdf.getPage.mockImplementation(async()=>({
+      getViewport:({scale}:any)=>({width:600*scale,height:800*scale,transform:[scale,0,0,-scale,0,800*scale]}),
+      render:()=>({promise:Promise.resolve(),cancel:pdf.cancel}),
+      getTextContent:async()=>({items:Array.from({length:35},(_,index)=>({str:'needle',transform:[1,0,0,10,10,760-index*20],width:80}))}),
+      cleanup:pdf.cleanup,
+    }));
+    let api:PaneApi|null=null;
+    const view=render(<PdfPane bytes={new Uint8Array([1])} scale={1} annotations={[]} side="source" registerApi={(value)=>{api=value;}}/>);
+    try {
+      await waitFor(()=>expect(view.container.querySelector('canvas')).not.toBeNull());
+      const rows=await api!.find('needle');
+      expect(rows).toHaveLength(35);
+      expect(rows.every((row)=>row.page===1)).toBe(true);
+    } finally { view.unmount(); }
+  });
+
+  it('READ-04: searches indexed OCR blocks when the scanned page has no native text',async()=>{
+    pdf.numPages=1;
+    pdf.getPage.mockImplementation(async()=>({
+      getViewport:({scale}:any)=>({width:600*scale,height:800*scale,transform:[scale,0,0,-scale,0,800*scale]}),
+      render:()=>({promise:Promise.resolve(),cancel:pdf.cancel}),
+      getTextContent:async()=>({items:[]}),
+      cleanup:pdf.cleanup,
+    }));
+    const loadOcr=vi.fn().mockResolvedValue([{bbox:[10,20,300,40],text:'扫描件 显存瓶颈 显存瓶颈',kind:'ocr'}]);
+    // OCR text-layer spans measure their text through a 2D context.
+    vi.spyOn(HTMLCanvasElement.prototype,'getContext').mockReturnValue({measureText:()=>({width:10})} as unknown as CanvasRenderingContext2D);
+    let api:PaneApi|null=null;
+    const view=render(<PdfPane bytes={new Uint8Array([1])} scale={1} annotations={[]} side="source" loadOcr={loadOcr} registerApi={(value)=>{api=value;}}/>);
+    try {
+      await waitFor(()=>expect(view.container.querySelector('canvas')).not.toBeNull());
+      const rows=await api!.find('显存瓶颈');
+      expect(loadOcr).toHaveBeenCalledWith(0);
+      expect(rows).toHaveLength(2);
+      expect(rows[0]).toEqual({page:1,bbox:[10,20,300,40]});
+    } finally { view.unmount(); }
+  });
+
+  it('NOTE-02: inverse-rotates a text selection rect before it is saved',async()=>{
+    const onSelect=vi.fn();
+    let api:PaneApi|null=null;
+    const view=render(<PdfPane bytes={new Uint8Array([1])} scale={1} rotation={90} annotations={[]} side="source" onSelect={onSelect} registerApi={(value)=>{api=value;}}/>);
+    try {
+      await waitFor(()=>expect(view.container.querySelector('.textLayer span')).not.toBeNull());
+      const span=view.container.querySelector<HTMLElement>('.textLayer span')!;
+      const rect={left:100,top:120,right:300,bottom:160,width:200,height:40,x:100,y:120,toJSON:()=>({})};
+      const range={startContainer:span,endContainer:span,getClientRects:()=>[rect],getBoundingClientRect:()=>({...rect,left:100,top:120,right:300,bottom:160,width:200,height:40})};
+      const selection=vi.spyOn(window,'getSelection').mockReturnValue({isCollapsed:false,rangeCount:1,getRangeAt:()=>range,toString:()=> 'rotated words'} as unknown as ReturnType<typeof window.getSelection>);
+      fireEvent.mouseUp(view.container.querySelector('.pane-scroll')!);
+      selection.mockRestore();
+      expect(onSelect).toHaveBeenCalledTimes(1);
+      const display={x:100/900,y:120/600,w:200/900,h:40/600};
+      const saved=onSelect.mock.calls[0][0].rects[0];
+      expect(saved.x).toBeCloseTo(rotateRectFromDisplay(display,90).x,5);
+      expect(saved.y).toBeCloseTo(rotateRectFromDisplay(display,90).y,5);
+      expect(saved.w).toBeCloseTo(rotateRectFromDisplay(display,90).w,5);
+      expect(saved.h).toBeCloseTo(rotateRectFromDisplay(display,90).h,5);
+      // Round-trip restores the painted position (0 displacement at 90°).
+      const painted=rotateRectToDisplay(saved,90);
+      expect(painted.x).toBeCloseTo(display.x,5);
+      expect(painted.y).toBeCloseTo(display.y,5);
+      expect(painted.w).toBeCloseTo(display.w,5);
+      expect(painted.h).toBeCloseTo(display.h,5);
+    } finally { view.unmount(); }
+  });
+
+  it('NOTE-02: inverse-rotates a marquee rectangle before it is saved',async()=>{
+    const onArea=vi.fn();
+    const view=render(<PdfPane bytes={new Uint8Array([1])} scale={1} rotation={90} annotations={[]} side="source" areaMode onAreaSelect={onArea}/>);
+    try {
+      await waitFor(()=>expect(view.container.querySelector('.page-holder')).not.toBeNull());
+      const holder=view.container.querySelector<HTMLElement>('.page-holder')!;
+      const send=(type:string,x:number,y:number)=>act(()=>{holder.dispatchEvent(pointerEvent(type,{clientX:x,clientY:y,pointerId:9}));});
+      send('pointerdown',100,100);
+      send('pointermove',220,240);
+      send('pointerup',220,240);
+      expect(onArea).toHaveBeenCalledTimes(1);
+      const display={x:100/900,y:100/600,w:120/900,h:140/600};
+      const expected=rotateRectFromDisplay(display,90);
+      const saved=onArea.mock.calls[0][0].rects[0];
+      expect(saved.x).toBeCloseTo(expected.x,5);
+      expect(saved.y).toBeCloseTo(expected.y,5);
+      expect(saved.w).toBeCloseTo(expected.w,5);
+      expect(saved.h).toBeCloseTo(expected.h,5);
     } finally { view.unmount(); }
   });
 });

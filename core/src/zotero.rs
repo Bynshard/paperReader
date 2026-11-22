@@ -77,7 +77,7 @@ pub fn api_import(lib: &Library, opts: &Value) -> Result<Value> {
             .unwrap_or_default();
         let pdf = api_item_pdf(key);
         let venue = data["publicationTitle"].as_str().or_else(|| data["conferenceName"].as_str()).unwrap_or("");
-        match lib.import_external(
+        let result = lib.import_external(
             pdf.as_deref(),
             title,
             &authors,
@@ -87,7 +87,10 @@ pub fn api_import(lib: &Library, opts: &Value) -> Result<Value> {
             "",
             data["abstractNote"].as_str(),
             "",
-        ) {
+        );
+        // ZOT-04: the downloaded copy must never linger in the temp directory.
+        if let Some(path) = pdf.as_deref() { let _ = std::fs::remove_file(path); }
+        match result {
             Ok(v) => {
                 report["items"] = json!(report["items"].as_i64().unwrap_or(0) + 1);
                 report["imported"] = json!(report["imported"].as_i64().unwrap_or(0) + 1);

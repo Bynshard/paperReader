@@ -1,16 +1,24 @@
 package io.moonlight.pad;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
+import android.provider.MediaStore;
 import android.text.InputType;
+import android.util.Base64;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.JsPromptResult;
 import android.webkit.JsResult;
 import android.webkit.WebChromeClient;
@@ -22,6 +30,14 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
 /**
  * Thin, offline-built WebView shell for the LAN/PWA reader.
  *
@@ -29,12 +45,66 @@ import android.widget.Toast;
  * `http://<pc>:8765/?token=...`.  This shell only remembers that pairing URL and
  * renders it full-screen with JavaScript, DOM storage, local file downloads and
  * the JS alert/confirm dialogs the reader relies on.
+ *
+ * Two compatibility layers are injected into every page because the pairing
+ * origin is plain HTTP (not a secure context):
+ *
+ *  - `crypto.randomUUID()` is missing there, while the reader uses it to tag AI
+ *    requests.  A `crypto.getRandomValues()` based polyfill restores it.
+ *  - `blob:` exports (text/CSV/Markdown downloads) cannot be opened by an
+ *    external app URL handler, so the download listener fetches the Blob,
+ *    base64-encodes it through a small JS bridge and writes it to Downloads,
+ *    reporting success only after the bytes are on disk.
  */
 public class MainActivity extends Activity {
     private static final String PREFS = "moonlight";
     private static final String KEY_URL = "pairing_url";
+    private static final String DOWNLOAD_BRIDGE = "MoonlightBlobDownload";
+    private static final int REQUEST_STORAGE = 41;
+    private static final Pattern FILENAME_STAR =
+            Pattern.compile("filename\\*\\s*=\\s*(?:UTF-8|utf-8)?''([^;]+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern FILENAME =
+            Pattern.compile("filename\\s*=\\s*\"?([^\";]+)\"?", Pattern.CASE_INSENSITIVE);
+
+    /**
+     * Runs before the React bundle on every page start.  The randomUUID
+     * fallback only depends on `getRandomValues`, which is available on
+     * insecure origins, so AI request ids keep working over plain HTTP.
+     */
+    private static final String POLYFILL_JS =
+            "(function(){" +
+            "var c=window.crypto||(window.crypto={});" +
+            "if(typeof c.randomUUID!=='function'){" +
+            "var makeId=function(){" +
+            "var b=new Uint8Array(16);" +
+            "if(typeof c.getRandomValues==='function'){c.getRandomValues(b);}" +
+            "else{for(var i=0;i<16;i++){b[i]=Math.floor(Math.random()*256);}}" +
+            "b[6]=(b[6]&15)|64;b[8]=(b[8]&63)|128;" +
+            "var h=[];for(var i=0;i<16;i++){h.push((b[i]+256).toString(16).slice(1));}" +
+            "return h[0]+h[1]+h[2]+h[3]+'-'+h[4]+h[5]+'-'+h[6]+h[7]+'-'+h[8]+h[9]+'-'+h[10]+h[11]+h[12]+h[13]+h[14]+h[15];" +
+            "};" +
+            "try{Object.defineProperty(c,'randomUUID',{value:makeId,configurable:true,writable:true});}catch(e){try{c.randomUUID=makeId;}catch(ignored){}}" +
+            "}" +
+            // The download listener cannot see the anchor's `download` attribute,
+            // so remember blob URL -> filename while the page still has it.
+            "try{" +
+            "var proto=window.HTMLAnchorElement&&HTMLAnchorElement.prototype;" +
+            "if(proto&&!proto.__moonlightBlobClick){" +
+            "var original=proto.click;" +
+            "proto.click=function(){" +
+            "try{if(this.href&&this.href.indexOf('blob:')===0&&this.download){window.__moonlightBlobNames=window.__moonlightBlobNames||{};window.__moonlightBlobNames[this.href]=this.download;}}" +
+            "catch(e){}" +
+            "return original.apply(this,arguments);" +
+            "};proto.__moonlightBlobClick=true;}" +
+            "}catch(e){}" +
+            "})();";
+
     private SharedPreferences prefs;
     private WebView web;
+    /** One outstanding blob write; the token keeps stale/foreign pages out. */
+    private volatile String blobToken;
+    private String pendingBlobName = "";
+    private String pendingBlobMime = "application/octet-stream";
 
     @Override
     protected void onCreate(Bundle state) {
@@ -59,7 +129,23 @@ public class MainActivity extends Activity {
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         CookieManager.getInstance().setAcceptCookie(true);
 
+        web.addJavascriptInterface(new BlobDownloadBridge(), DOWNLOAD_BRIDGE);
+
         web.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                super.onPageStarted(view, url, favicon);
+                // Inject into the new document before its own scripts execute.
+                injectPolyfills(view);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                // Safety net for WebViews that ignore evaluation during start.
+                injectPolyfills(view);
+            }
+
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 return openOrKeep(request.getUrl());
@@ -131,6 +217,10 @@ public class MainActivity extends Activity {
         });
 
         web.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
+            if (url != null && url.startsWith("blob:")) {
+                downloadBlob(url, contentDisposition, mimeType);
+                return;
+            }
             try {
                 startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
             } catch (Exception ignored) {
@@ -138,12 +228,183 @@ public class MainActivity extends Activity {
             }
         });
 
+        injectPolyfills(web);
         if (state != null) {
             web.restoreState(state);
         } else {
             String saved = prefs.getString(KEY_URL, "");
             if (saved.isEmpty()) askForUrl();
             else web.loadUrl(saved);
+        }
+    }
+
+    /** Restore crypto.randomUUID and blob-filename capture on a page. */
+    private void injectPolyfills(WebView view) {
+        if (view != null) view.evaluateJavascript(POLYFILL_JS, null);
+    }
+
+    /**
+     * Write a `blob:` download the same way the browser would: fetch the Blob
+     * in page context, send it back base64, and store it under Downloads.  The
+     * existing file-sharing intent cannot handle blob URLs (there is no file
+     * behind them), which is why the browser reported success while nothing
+     * landed on disk.
+     */
+    private void downloadBlob(String url, String contentDisposition, String mimeType) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
+                && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            toast("导出文件需要存储权限，请允许后重试");
+            requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQUEST_STORAGE);
+            return;
+        }
+        pendingBlobMime = normalizeMime(mimeType);
+        pendingBlobName = filenameFromDisposition(contentDisposition);
+        String token = UUID.randomUUID().toString();
+        blobToken = token;
+        String script = "(function(){var url=" + jsString(url) + ";var token=" + jsString(token) + ";" +
+                "function anchorName(){try{var map=window.__moonlightBlobNames||{};var name=map[url];return name||'';}catch(e){return '';}}" +
+                "function send(name){fetch(url).then(function(response){return response.arrayBuffer();}).then(function(buffer){" +
+                "var bytes=new Uint8Array(buffer),binary='',chunk=0x8000;" +
+                "for(var i=0;i<bytes.length;i+=chunk){binary+=String.fromCharCode.apply(null,bytes.subarray(i,i+chunk));}" +
+                "window." + DOWNLOAD_BRIDGE + ".deliver(token,btoa(binary),name);" +
+                "}).catch(function(error){try{window." + DOWNLOAD_BRIDGE + ".fail(token,String(error&&error.message||error));}catch(e){}});}" +
+                "send(anchorName());})()";
+        web.evaluateJavascript(script, null);
+        toast("正在准备导出文件…");
+    }
+
+    /** JS bridge: runs on the WebView's JavaBridge thread, so file IO is safe. */
+    private final class BlobDownloadBridge {
+        @JavascriptInterface
+        public void deliver(String token, String base64, String name) {
+            if (token == null || !token.equals(blobToken)) return;
+            blobToken = null;
+            String suggested = (name == null || name.trim().isEmpty()) ? pendingBlobName : name;
+            String safeName = sanitizeName(suggested, pendingBlobMime);
+            try {
+                byte[] bytes = Base64.decode(base64, Base64.DEFAULT);
+                writeBlob(safeName, pendingBlobMime, bytes);
+                runOnUiThread(() -> toast("导出完成：已保存到下载目录（" + safeName + "）"));
+            } catch (Exception error) {
+                String message = error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage();
+                runOnUiThread(() -> toast("保存导出文件失败：" + message));
+            }
+        }
+
+        @JavascriptInterface
+        public void fail(String token, String message) {
+            if (token == null || !token.equals(blobToken)) return;
+            blobToken = null;
+            String detail = message == null || message.isEmpty() ? "未知错误" : message;
+            runOnUiThread(() -> toast("读取导出内容失败：" + detail));
+        }
+    }
+
+    /** Persist the bytes and only return after they are written. */
+    private void writeBlob(String name, String mime, byte[] bytes) throws IOException {
+        if (bytes == null || bytes.length == 0) throw new IOException("导出内容为空");
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+            values.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+            values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+            Uri target = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (target == null) throw new IOException("系统未能创建下载文件");
+            try (OutputStream out = getContentResolver().openOutputStream(target)) {
+                if (out == null) throw new IOException("无法打开下载文件");
+                out.write(bytes);
+                out.flush();
+            } catch (IOException error) {
+                // A failed write must not leave a 0-byte "export" in Downloads.
+                try { getContentResolver().delete(target, null, null); } catch (Exception ignored) { }
+                throw error;
+            } catch (RuntimeException error) {
+                try { getContentResolver().delete(target, null, null); } catch (Exception ignored) { }
+                throw error;
+            }
+            return;
+        }
+        File downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+        if (!downloads.exists() && !downloads.mkdirs()) throw new IOException("无法创建下载目录");
+        File target = new File(downloads, name);
+        try (FileOutputStream out = new FileOutputStream(target)) {
+            out.write(bytes);
+            out.flush();
+        }
+    }
+
+    private static String normalizeMime(String mimeType) {
+        if (mimeType == null || mimeType.trim().isEmpty()) return "application/octet-stream";
+        String mime = mimeType.trim();
+        int semicolon = mime.indexOf(';');
+        return semicolon > 0 ? mime.substring(0, semicolon).trim() : mime;
+    }
+
+    private static String filenameFromDisposition(String contentDisposition) {
+        if (contentDisposition == null) return "";
+        Matcher star = FILENAME_STAR.matcher(contentDisposition);
+        if (star.find()) {
+            try {
+                return Uri.decode(star.group(1).trim());
+            } catch (Exception ignored) {
+                return star.group(1).trim();
+            }
+        }
+        Matcher plain = FILENAME.matcher(contentDisposition);
+        if (plain.find()) return plain.group(1).trim();
+        return "";
+    }
+
+    private static String sanitizeName(String raw, String mime) {
+        String name = raw == null ? "" : raw.trim();
+        name = name.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_");
+        while (name.startsWith(".")) name = name.substring(1);
+        if (name.isEmpty()) name = "moonlight-export";
+        String lower = name.toLowerCase();
+        int dot = lower.lastIndexOf('.');
+        if (dot < 0 || dot < lower.length() - 8) name = name + extensionFor(mime);
+        if (name.length() > 120) {
+            int ext = name.lastIndexOf('.');
+            String suffix = ext > 0 && name.length() - ext <= 8 ? name.substring(ext) : "";
+            name = name.substring(0, 120 - suffix.length()) + suffix;
+        }
+        return name;
+    }
+
+    private static String extensionFor(String mime) {
+        String value = mime == null ? "" : mime.toLowerCase();
+        if (value.contains("pdf")) return ".pdf";
+        if (value.contains("json")) return ".json";
+        if (value.contains("csv")) return ".csv";
+        if (value.contains("markdown")) return ".md";
+        if (value.contains("zip")) return ".zip";
+        return ".txt";
+    }
+
+    private static String jsString(String value) {
+        StringBuilder builder = new StringBuilder("\"");
+        for (char c : value.toCharArray()) {
+            switch (c) {
+                case '\\': builder.append("\\\\"); break;
+                case '"': builder.append("\\\""); break;
+                case '\n': builder.append("\\n"); break;
+                case '\r': builder.append("\\r"); break;
+                case '\t': builder.append("\\t"); break;
+                case '<': builder.append("\\u003c"); break;
+                default:
+                    if (c < 0x20) builder.append(String.format("\\u%04x", (int) c));
+                    else builder.append(c);
+            }
+        }
+        return builder.append('"').toString();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_STORAGE) {
+            boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            toast(granted ? "存储权限已授予，请重新导出" : "未授予存储权限，无法保存到下载目录");
         }
     }
 

@@ -1,9 +1,13 @@
-name: Tests (manual)
+name: Tests
 
-# Tests were removed from the installer workflow to conserve GitHub Actions
-# minutes. Run this workflow manually (Actions → Tests (manual) → Run workflow)
-# or execute the same commands locally before a release.
+# Runs automatically on pushes and pull requests; the release installer job
+# still gates packaging, but unit/integration tests no longer wait for a manual
+# dispatch.
 on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -55,6 +59,8 @@ jobs:
         run: cargo test --manifest-path core/Cargo.toml --release --locked --target x86_64-pc-windows-msvc
       - name: Frontend and protocol tests
         run: npm --prefix app test
+      - name: Python sidecar syntax
+        run: python -m py_compile moonlight/desktop.py
       - name: Upload test diagnostics
         if: always()
         uses: actions/upload-artifact@v7.0.2

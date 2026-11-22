@@ -324,16 +324,32 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .translate-wrap { position: relative; display: flex; align-items: center; gap: 3px; }
 
 /* ---------- Batch G3 · single-line three-zone reader header ---------- */
+/* READ-01: the centre zoom/page zone is a grid *area* with a real column, and
+   the right tool zone wraps onto its own row as soon as the three zones cannot
+   share one line.  Grid/flex rows cannot overlap, so no absolutely-positioned
+   right-hand button can ever cover 放大 / 适配页宽 again. */
 .reader-head.head-3 {
   display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-  align-items: center; gap: 10px; flex-wrap: nowrap;
+  grid-template-areas: "left center right";
+  align-items: center; gap: 6px 10px; flex-wrap: nowrap;
 }
 .head-zone { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.head-left { overflow: hidden; }
-.head-center { justify-self: center; white-space: nowrap; }
-.head-right { justify-content: flex-end; }
+.head-left { grid-area: left; overflow: hidden; }
+.head-center { grid-area: center; justify-self: center; white-space: nowrap; position: relative; z-index: 2; background: inherit; }
+.head-right { grid-area: right; justify-content: flex-end; min-width: 0; flex-wrap: wrap; }
 .head-zone .reader-title { flex: 1 1 auto; min-width: 0; }
 .head-left .select.compact { max-width: 132px; }
+/* Squeezed desktop (1051–1660px): the centre stays on the first row next to the
+   title, the tool zone gets the full second row.  Both 1100/1280/1440/1600
+   stop clipping the zoom controls and clicking them can never hit 翻译全文. */
+@media (min-width: 1051px) and (max-width: 1660px) {
+  .reader-head.head-3 {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "left center" "right right";
+  }
+  .head-center { justify-self: start; }
+  .head-right { justify-content: flex-end; }
+}
 /* Zoom pill group: - | % | + | 适配页宽 */
 .zoom-group { display: inline-flex; align-items: center; gap: 1px; padding: 2px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); }
 .zoom-group .icon-btn { width: 26px; height: 26px; border-radius: 50%; }

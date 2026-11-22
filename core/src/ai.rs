@@ -7,11 +7,11 @@
 //! 3. 用词频 + IDF + 文档长度归一（BM25 风格）给块打分，再按页聚合。
 
 use crate::cjk;
-use crate::engine::{chat, chat_stream, Gateway, ThinkingMode};
+use crate::engine::{chat, chat_with_role, chat_stream, Gateway, ThinkingMode};
 use crate::library::{now_ms, Library};
 use anyhow::Result;
 use std::sync::{atomic::AtomicBool, Arc};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -353,13 +353,19 @@ fn translated_source_page(page_map: Option<&str>, page: i64) -> i64 {
 /// 命中页统一是 0-based 原文页：部分页译文在入库时已按 `page_map` 映射到
 /// 原文页，这里不能再映射一次。掩码的槽位对应该函数自己的 `terms`（cjk），
 /// 与英文原文块掩码分开统计，仅用于判断“是否只有单一弱命中”。
-fn translation_hits(conn: &Connection, paper_id: &str, terms: &[Term]) -> Result<Vec<(i64, String, i64, f64, u64)>> {
+fn translation_hits(conn: &Connection, paper_id: &str, source_version: &str, terms: &[Term]) -> Result<Vec<(i64, String, i64, f64, u64)>> {
     if terms.is_empty() {
         return Ok(vec![]);
     }
+    // AI-02: only translations *of this source attachment* may contribute
+    // evidence.  Supplementary translations must never retrieve the main PDF
+    // by the same page number.
+    let primary: Option<String> = conn
+        .query_row("SELECT id FROM versions WHERE paper_id=? AND kind='source' ORDER BY created_at,id LIMIT 1", [paper_id], |r| r.get(0))
+        .ok();
     let versions: Vec<String> = conn
-        .prepare("SELECT id FROM versions WHERE paper_id=? AND kind='translated' ORDER BY created_at,id LIMIT 4")?
-        .query_map([paper_id], |r| r.get(0))?
+        .prepare("SELECT id FROM versions WHERE paper_id=? AND kind='translated' AND (source_version_id=? OR (source_version_id IS NULL AND ?)) ORDER BY created_at,id LIMIT 8")?
+        .query_map(params![paper_id, source_version, primary.as_deref() == Some(source_version)], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut hits = Vec::new();
     for version in versions {
@@ -561,7 +567,7 @@ fn load_evidence_detailed(
         *english_terms.entry(hit.page).or_insert(0) |= hit.terms;
     }
     // 2) 中文译文块/批注命中：映射回原文同页，并把命中的原文块加为锚点。
-    for (translated_page, translated_version, translated_index, score, terms) in translation_hits(&conn, paper_id, &terms.cjk)? {
+    for (translated_page, translated_version, translated_index, score, terms) in translation_hits(&conn, paper_id, &version, &terms.cjk)? {
         if !all_pages.contains(&translated_page) {
             continue;
         }
@@ -1465,8 +1471,19 @@ const DIGEST_SECTIONS: &str = "① 研究痛点（要解决什么问题、为什
 pub fn digest(lib: &Library, p: &Value) -> Result<Value> {
     let paper_id = p["paper_id"].as_str().ok_or_else(|| anyhow::anyhow!("paper_id required"))?;
     let force = p["force"].as_bool().unwrap_or(false);
+    // AI-03: resolve the source attachment first; a supplement's digest must
+    // not satisfy a request for the main document.
+    let requested_version = p["version_id"].as_str().map(str::trim).filter(|value| !value.is_empty());
+    let source_version: Option<String> = if let Some(version) = requested_version {
+        Some(version.to_string())
+    } else {
+        lib.conn().query_row(
+            "SELECT id FROM versions WHERE paper_id=? AND kind='source' ORDER BY created_at,id LIMIT 1",
+            [paper_id], |r| r.get(0),
+        ).optional()?
+    };
     if !force {
-        if let Some(cached) = lib.digest_json(paper_id)? {
+        if let Some(cached) = lib.digest_json_for(paper_id, source_version.as_deref())? {
             return Ok(cached);
         }
     }
@@ -1516,7 +1533,7 @@ pub fn digest(lib: &Library, p: &Value) -> Result<Value> {
     if let Some(version_id) = context["context_info"]["version_id"].as_str() {
         digest["version_id"] = json!(version_id);
     }
-    lib.save_digest(paper_id, &digest)?;
+    lib.save_digest_for(paper_id, &digest, source_version.as_deref())?;
     Ok(digest)
 }
 
@@ -1743,7 +1760,9 @@ pub fn translate_text(lib: &Library, gateway: &Gateway, text: &str) -> Result<Va
     }
     // Selection translation / 划词即译: thinking off for a millisecond-scale
     // first character (the reader paints the bubble immediately).
-    let answer = chat(
+    // AI-01: selection translation is explicitly the translation role; without
+    // this header the gateway would treat it as Q&A and use the chat endpoint.
+    let answer = chat_with_role(
         gateway,
         vec![
             json!({"role": "system", "content": system_prompt}),
@@ -1751,6 +1770,7 @@ pub fn translate_text(lib: &Library, gateway: &Gateway, text: &str) -> Result<Va
         ],
         0.1,
         ThinkingMode::Disabled,
+        "translate",
     )?;
     Ok(json!({"text": answer.trim()}))
 }
@@ -1861,4 +1881,27 @@ pub fn citation_warnings(answer:&str,count:usize,translation:bool)->Vec<String>{
     let re=regex::Regex::new(r"\[(\d+)\]").unwrap();
     let invalid=re.captures_iter(answer).any(|c|c[1].parse::<usize>().map_or(true,|n|n==0||n>count));
     if invalid{vec!["回答含无法对应当前原文片段的引用，请核对原文".into()]}else{vec![]}
+}
+
+#[cfg(test)]
+mod source_version_cache_tests {
+    use super::*;
+
+    #[test]
+    fn digest_cache_is_keyed_by_source_attachment() {
+        let root = std::env::temp_dir().join(format!("moonlight-digest-version-{}", uuid::Uuid::new_v4()));
+        let lib = Library::new(&root).unwrap();
+        lib.conn().execute("INSERT INTO papers(id,title,authors,imported_at,updated_at) VALUES('p','Paper','',0,0)", []).unwrap();
+        lib.conn().execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,created_at) VALUES('v1','p','source','s1','files/a.pdf',1,1,0)", []).unwrap();
+        lib.conn().execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,created_at) VALUES('v2','p','source','s2','files/b.pdf',1,1,1)", []).unwrap();
+        lib.save_digest_for("p", &json!({"markdown":"supplement digest","generated_at":1i64,"model":"m"}), Some("v2")).unwrap();
+        // The main attachment has no cache: without a gateway this must fail
+        // instead of returning the supplement's cached markdown.
+        let error = digest(&lib, &json!({"paper_id":"p","version_id":"v1"})).unwrap_err().to_string();
+        assert!(error.contains("凭据") || error.contains("模型"), "{error}");
+        let cached = digest(&lib, &json!({"paper_id":"p","version_id":"v2"})).unwrap();
+        assert_eq!(cached["markdown"], json!("supplement digest"));
+        drop(lib);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

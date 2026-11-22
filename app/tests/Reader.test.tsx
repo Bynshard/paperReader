@@ -2,10 +2,12 @@ import { useEffect } from 'react';
 import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import Reader, {claimVerdictLabel, pickReferenceBlock} from '../src/Reader';
+import ReaderNav from '../src/ReaderNav';
 import { getRectOverlapArea } from '../src/popoverPosition';
 import type { Paper } from '../src/types';
-const {mocks, panes}=vi.hoisted(()=>({mocks:{pdf:vi.fn(),annotations:vi.fn(),zoteroFiles:vi.fn(),addAnnotation:vi.fn(),setBlocks:vi.fn(),textStatus:vi.fn(),blocks:vi.fn(),aiRun:vi.fn(),aiHistory:vi.fn(),listJobs:vi.fn(),aiPreferences:vi.fn(),aiAction:vi.fn(),startTranslate:vi.fn(),onEvent:vi.fn(),setReadingPosition:vi.fn(),translateText:vi.fn(),quickExplain:vi.fn(),updatePaper:vi.fn(),updateAnnotation:vi.fn(),saveText:vi.fn(),deleteAnnotation:vi.fn(),aiDigest:vi.fn(),searchBlocks:vi.fn(),claimVerify:vi.fn(),exportPdf:vi.fn(),revealVersion:vi.fn(),appendNote:vi.fn(),exportAnnotatedPdf:vi.fn(),translationAction:vi.fn()},panes:{current:{} as Record<string,any>}}));
-vi.mock('../src/api',()=>({api:mocks}));
+const {mocks, panes}=vi.hoisted(()=>({mocks:{pdf:vi.fn(),annotations:vi.fn(),zoteroFiles:vi.fn(),addAnnotation:vi.fn(),setBlocks:vi.fn(),textStatus:vi.fn(),blocks:vi.fn(),aiRun:vi.fn(),aiHistory:vi.fn(),listJobs:vi.fn(),aiPreferences:vi.fn(),aiAction:vi.fn(),startTranslate:vi.fn(),onEvent:vi.fn(),setReadingPosition:vi.fn(),translateText:vi.fn(),quickExplain:vi.fn(),updatePaper:vi.fn(),updateAnnotation:vi.fn(),saveText:vi.fn(),deleteAnnotation:vi.fn(),aiDigest:vi.fn(),searchBlocks:vi.fn(),claimVerify:vi.fn(),exportPdf:vi.fn(),revealVersion:vi.fn(),appendNote:vi.fn(),exportAnnotatedPdf:vi.fn(),translationAction:vi.fn(),getPaper:vi.fn(),onFlushDrafts:vi.fn(),draftsFlushed:vi.fn()},panes:{current:{} as Record<string,any>}}));
+const {ids}=vi.hoisted(()=>({ids:{n:0}}));
+vi.mock('../src/api',()=>({api:mocks,newRequestId:()=>`req-test-${++ids.n}`}));
 vi.mock('../src/PdfPane',()=>({default:(props:any)=>{
   panes.current[props.side]=props;
   useEffect(()=>{const a={goTo:vi.fn(),parsePage:vi.fn().mockResolvedValue([{bbox:[1,2,3,4],text:'Page source text for summary',kind:'text'}]),getPosition:()=>({page:3,fraction:0.2}),find:vi.fn().mockResolvedValue([{page:2,bbox:[1,2,3,4]}]),getOutline:vi.fn().mockResolvedValue([{title:'Introduction',page:1,fraction:0,children:[{title:'Motivation',page:2,fraction:.1,children:[]}]}]),fit:vi.fn(()=>1.2),thumbnail:vi.fn().mockResolvedValue(''),renderRegion:vi.fn().mockResolvedValue('data:image/png;base64,AAAA'),pageSize:vi.fn(()=>({w:600,h:800})),prepareZoom:vi.fn(),extractFigures:vi.fn().mockResolvedValue([{label:'Figure 1',caption:'Figure 1: Overview of the pipeline',page:4,fraction:.5},{label:'Table 2',caption:'Table 2: Ablation results',page:6,fraction:.25}])};panes.current[`${props.side}Api`]=a;props.registerApi(a);return()=>props.registerApi(null);},[props.registerApi]);
@@ -21,7 +23,9 @@ beforeEach(()=>{
   mocks.annotations.mockResolvedValue([]);mocks.addAnnotation.mockResolvedValue({id:'a'});mocks.setBlocks.mockResolvedValue({});mocks.aiRun.mockResolvedValue({answer:'answer',sources:[]});mocks.onEvent.mockReturnValue(()=>{});
   mocks.setReadingPosition.mockResolvedValue({ok:true});
   mocks.translateText.mockResolvedValue({text:'译文内容'});mocks.quickExplain.mockResolvedValue({answer:'释义内容',sources:[]});
-  mocks.updatePaper.mockImplementation(async(_id:string,fields:Record<string,unknown>)=>({...paper,notes:String(fields.notes??paper.notes)}));
+  mocks.updatePaper.mockImplementation(async(_id:string,fields:Record<string,unknown>)=>({...paper,notes:String(fields.notes??paper.notes),updated_at:paper.updated_at+1}));
+  mocks.getPaper.mockImplementation(async()=>({...paper,updated_at:paper.updated_at+1}));
+  mocks.onFlushDrafts.mockReturnValue(()=>undefined);mocks.draftsFlushed.mockImplementation(()=>undefined);
   mocks.updateAnnotation.mockResolvedValue({});mocks.saveText.mockResolvedValue({saved:true});mocks.deleteAnnotation.mockResolvedValue({});
   mocks.aiDigest.mockResolvedValue({markdown:'## 一句话总结\n用缓存层解决显存瓶颈 [p.2]',generated_at:1,model:'test'});
   mocks.searchBlocks.mockResolvedValue([]);mocks.claimVerify.mockResolvedValue({verdict:'supported',answer:'原文支持该说法 [1]。',sources:[]});
@@ -279,7 +283,7 @@ describe('reader regression',()=>{
       fireEvent.change(editor,{target:{value:'# 结论\n值得复现'}});
       expect(mocks.updatePaper).not.toHaveBeenCalled();
       await act(async()=>{await vi.advanceTimersByTimeAsync(650);});
-      expect(mocks.updatePaper).toHaveBeenCalledWith('paper',{notes:'# 结论\n值得复现'});
+      expect(mocks.updatePaper).toHaveBeenCalledWith('paper',{notes:'# 结论\n值得复现'},0);
     } finally { vi.useRealTimers(); }
     expect(await screen.findByText('已保存')).toBeTruthy();
   });
@@ -690,5 +694,122 @@ describe('reader regression',()=>{
     fireEvent.click(screen.getByLabelText('更多工具'));
     fireEvent.click(await screen.findByText('导出带批注 PDF…'));
     await waitFor(()=>expect(mocks.exportAnnotatedPdf).toHaveBeenCalledWith(expect.objectContaining({paperId:'paper',kind:'source',versionId:'src'})));
+  });
+});
+
+describe('repository review fixes: reader / notes / tablet',()=>{
+  const partialPaper=()=>({...paper,versions:[paper.versions[0],{...paper.versions[1],pages:3,page_map:[3,4,5]}]});
+
+  it('READ-01: gives the zoom zone its own header area so zoom clicks never hit 翻译全文',async()=>{
+    const view=mount();
+    await screen.findByText('select source');
+    const head=view.container.querySelector('.reader-head.head-3') as HTMLElement;
+    expect(head).toBeTruthy();
+    const zones=Array.from(head.children).filter((child)=>(child as HTMLElement).classList.contains('head-zone')) as HTMLElement[];
+    expect(zones.map((zone)=>zone.className)).toEqual([
+      'head-zone head-left','head-zone head-center','head-zone head-right',
+    ]);
+    const center=head.querySelector('.head-center') as HTMLElement;
+    const right=head.querySelector('.head-right') as HTMLElement;
+    expect(center.querySelector('.zoom-group')).not.toBeNull();
+    expect(right.querySelector('.zoom-group')).toBeNull();
+    // The centre zone must not be an absolute overlay painted below the tools.
+    expect(center.style.position).not.toBe('absolute');
+    expect(right.style.position).not.toBe('absolute');
+    expect(center.contains(screen.getByText(/重新翻译|翻译全文/))).toBe(false);
+    await waitFor(()=>expect(panes.current.source.scale).toBe(1.2));
+    fireEvent.click(screen.getByRole('button',{name:'放大'}));
+    await waitFor(()=>expect(panes.current.source.scale).toBeCloseTo(1.44,5));
+    expect(mocks.startTranslate).not.toHaveBeenCalled();
+  });
+
+  it('READ-02: keeps the source page when switching back from a partial translated pane',async()=>{
+    render(<Reader paper={partialPaper()} initialPage={5} onBack={vi.fn()} onChanged={vi.fn()} onToast={vi.fn()}/>);
+    await screen.findByText('select translated');
+    fireEvent.click(screen.getByText('select translated'));
+    // This pane reports translated-subset page 2, which is source page 5.
+    panes.current.translatedApi.getPosition=vi.fn(()=>({page:2,fraction:0.1}));
+    fireEvent.click(screen.getAllByRole('button',{name:'原文'})[0]);
+    await waitFor(()=>expect(panes.current.sourceApi.goTo).toHaveBeenLastCalledWith(5,0.1));
+    // The cursor stored for cross-device resume is also source-page space, so
+    // the return trip maps source page 5 back onto translated subset page 2.
+    panes.current.sourceApi.goTo.mockClear();
+    panes.current.sourceApi.getPosition=vi.fn(()=>({page:5,fraction:0.1}));
+    fireEvent.click(screen.getAllByRole('button',{name:'译文'})[0]);
+    await waitFor(()=>expect(panes.current.translatedApi.goTo).toHaveBeenLastCalledWith(2,0.1));
+  });
+
+  it('READ-05: OCRs the translated subset page and indexes it there, never "Invalid page"',async()=>{
+    const toast=vi.fn();
+    render(<Reader paper={partialPaper()} initialPage={5} onBack={vi.fn()} onChanged={vi.fn()} onToast={toast}/>);
+    await screen.findByText('select translated');
+    fireEvent.click(screen.getByText('select translated'));
+    fireEvent.click(screen.getByLabelText('更多工具'));
+    fireEvent.click(await screen.findByText('强制 OCR 当前页'));
+    await waitFor(()=>expect(panes.current.translatedApi.parsePage).toHaveBeenCalledWith(2,{forceOcr:true}));
+    await waitFor(()=>expect(mocks.setBlocks).toHaveBeenCalledWith('paper','trans',1,expect.any(Array)));
+    expect(toast.mock.calls.some(([message])=>String(message).includes('OCR 失败'))).toBe(false);
+  });
+
+  it('NOTE-01: autosave carries expected_updated_at and reloads the newer note on conflict',async()=>{
+    mocks.updatePaper.mockRejectedValueOnce(new Error('内容已在其他窗口更新，已保留最新版本，请重新编辑'));
+    mocks.getPaper.mockResolvedValueOnce({...paper,notes:'远端最新笔记',updated_at:41});
+    const toast=vi.fn();
+    render(<Reader paper={{...paper,notes:'旧笔记'}} onBack={vi.fn()} onChanged={vi.fn()} onToast={toast}/>);
+    await screen.findByText('select source');
+    fireEvent.click(screen.getByText('笔记'));
+    const editor=screen.getByLabelText('整篇阅读笔记') as HTMLTextAreaElement;
+    fireEvent.change(editor,{target:{value:'我本地的旧草稿'}});
+    await waitFor(()=>expect(mocks.updatePaper).toHaveBeenCalledWith('paper',{notes:'我本地的旧草稿'},0),{timeout:2500});
+    await waitFor(()=>expect(mocks.getPaper).toHaveBeenCalledWith('paper'),{timeout:2500});
+    await waitFor(()=>expect((screen.getByLabelText('整篇阅读笔记') as HTMLTextAreaElement).value).toBe('远端最新笔记'));
+    expect(toast.mock.calls.some(([message])=>String(message).includes('其他窗口'))).toBe(true);
+  });
+
+  it('NOTE-07: flushes the live note draft on onFlushDrafts and then calls draftsFlushed',async()=>{
+    let flush:()=>void=()=>undefined;
+    mocks.onFlushDrafts.mockImplementation((callback:()=>void)=>{flush=callback;return()=>undefined;});
+    mount();await screen.findByText('select source');
+    fireEvent.click(screen.getByText('笔记'));
+    fireEvent.change(screen.getByLabelText('整篇阅读笔记'),{target:{value:'退出前最后一段'}});
+    act(()=>{flush();});
+    await waitFor(()=>expect(mocks.updatePaper).toHaveBeenCalledWith('paper',{notes:'退出前最后一段'},0));
+    await waitFor(()=>expect(mocks.draftsFlushed).toHaveBeenCalled());
+  });
+
+  it('NOTE-06: exports the currently viewed translated version with annotations',async()=>{
+    mount();await screen.findByText('select translated');
+    fireEvent.click(screen.getByText('select translated'));
+    fireEvent.click(screen.getByLabelText('更多工具'));
+    fireEvent.click(await screen.findByText('导出带批注 PDF…'));
+    await waitFor(()=>expect(mocks.exportAnnotatedPdf).toHaveBeenCalledWith(expect.objectContaining({paperId:'paper',kind:'translated',versionId:'trans'})));
+  });
+
+  it('READ-03: shows the truthful total for every find hit instead of stopping at 20',async()=>{
+    mount();await screen.findByText('select source');
+    panes.current.sourceApi.find.mockResolvedValue(Array.from({length:30},(_,index)=>({page:1+Math.floor(index/10),bbox:[1,2,3,4]})));
+    fireEvent.keyDown(window,{key:'f',ctrlKey:true});
+    const input=await screen.findByLabelText('文内查找关键词');
+    fireEvent.change(input,{target:{value:'memory'}});
+    fireEvent.keyDown(input,{key:'Enter'});
+    expect(await screen.findByText('1/30',undefined,{timeout:2500})).toBeTruthy();
+  });
+
+  it('PAD-01: routes AI request ids through the safe requestId helper',async()=>{
+    mount();await screen.findByText('select source');
+    fireEvent.click(screen.getByText('总结本页'));
+    await waitFor(()=>expect(mocks.aiRun).toHaveBeenCalled());
+    expect(String(mocks.aiRun.mock.calls[0][0].request_id)).toMatch(/^req-test-/);
+  });
+
+  it('READ-06: reloads page thumbnails when the source version key changes',async()=>{
+    const thumbnail=vi.fn().mockResolvedValue('data:image/png;base64,AA');
+    const pane={current:{getOutline:vi.fn().mockResolvedValue([]),thumbnail} as any};
+    const view=render(<ReaderNav pane={pane} pages={3} current={1} versionKey="src-a" onJump={vi.fn()} onClose={vi.fn()}/>);
+    fireEvent.click(screen.getByText('页面'));
+    await waitFor(()=>expect(thumbnail).toHaveBeenCalled());
+    const before=thumbnail.mock.calls.length;
+    view.rerender(<ReaderNav pane={pane} pages={3} current={1} versionKey="src-b" onJump={vi.fn()} onClose={vi.fn()}/>);
+    await waitFor(()=>expect(thumbnail.mock.calls.length).toBeGreaterThan(before));
   });
 });

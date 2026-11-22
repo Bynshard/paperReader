@@ -161,3 +161,35 @@
   background: var(--accent); border-radius: 0 2px 0 0;
   transition: width 0.4s ease; pointer-events: none;
 }
+
+/* ---------- SYN-02: a cross-paper question is a full sentence column ---------- */
+/* styles.css forces nowrap on matrix headers; ask mode must wrap the question
+   instead of squeezing it into one enormous unreadable line (never ellipsis). */
+.synthesis-modal .matrix-table thead th {
+  white-space: normal;
+  max-width: 420px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  text-align: left;
+}
+
+/* ---------- AGENT-01: partial apply keeps applied rows marked ---------- */
+.agent-plan-row.applied { background: var(--accent-soft); }
+.agent-plan-row.applied .agent-diff { opacity: 0.72; }
+.agent-applied {
+  display: inline-flex; align-items: center; gap: 4px; margin-top: 4px;
+  padding: 1px 7px; border-radius: 999px; background: var(--accent-soft);
+  color: var(--accent); font-size: 10.5px; font-weight: 600;
+}
+.agent-failure-list {
+  margin: 6px 0 8px; padding-left: 18px; font-size: 12px; line-height: 1.55;
+}
+.agent-failure-list li { margin-bottom: 3px; }
+.agent-retry-failed { margin-bottom: 4px; }
+
+/* ---------- PAD-02: browser/LAN hint replacing desktop-only import ---------- */
+.remote-import-hint {
+  display: block; margin-top: 6px; padding: 8px 10px;
+  border: 1px dashed var(--line); border-radius: 8px;
+  color: var(--muted); font-size: 12px; line-height: 1.55;
+}

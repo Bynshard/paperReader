@@ -231,3 +231,23 @@ describe('Batch G5 row menu quick actions',()=>{
     expect(screen.queryByRole('button',{name:'导出译文 PDF'})).toBeNull();
   });
 });
+
+describe('Browser/LAN import gating (PAD-02)',()=>{
+  it('hides the desktop import entry and onboarding import CTAs when local import is unavailable',async()=>{
+    const p={...props([]),localImport:false};
+    render(<Library {...p}/>);
+    expect(await screen.findByLabelText('新手引导')).toBeTruthy();
+    expect(screen.queryByRole('button',{name:'导入论文'})).toBeNull();
+    expect(screen.queryByRole('button',{name:'拖入或选择 PDF'})).toBeNull();
+    expect(screen.queryByRole('button',{name:'粘贴 DOI 或 arXiv'})).toBeNull();
+    expect(screen.queryByRole('button',{name:'从 Zotero 迁移'})).toBeNull();
+    expect(screen.queryByRole('button',{name:'导入 PDF'})).toBeNull();
+    expect(screen.getByText(/伴读端不能打开本机文件选择器/)).toBeTruthy();
+  });
+
+  it('still shows the import entry by default for desktop embeddings',async()=>{
+    render(<Library {...props([paper(1)])}/>);
+    await screen.findByRole('table',{name:'论文增强列表'});
+    expect(screen.getByRole('button',{name:'导入论文'})).toBeTruthy();
+  });
+});

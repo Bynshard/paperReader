@@ -8,6 +8,7 @@ const {
   parseIdentifier,
   resolveArxiv,
   resolveDoi,
+  pdfMatchesMetadata,
   downloadArxivPdf,
   downloadPdfUrl,
   importIdentifier,
@@ -412,7 +413,7 @@ test('importIdentifier imports an arXiv paper, completes metadata and cleans the
   const dir = await tempDir(t);
   const pdfFile = await seedPdf(dir);
   const sidecar = fakeSidecar({
-    import_pdfs: [{ status: 'imported', paper_id: 'paper-1', title: 'PDF 内嵌标题' }],
+    import_pdfs: [{ status: 'imported', paper_id: 'paper-1', title: ARXIV_TITLE }],
     save_paper: (params) => ({ id: params.paper_id, ...params.fields }),
   });
   const { fetchImpl, calls: fetches } = fakeFetch([['export.arxiv.org/api/query', textResponse(ATOM)]]);
@@ -472,14 +473,17 @@ test('importIdentifier reports an existing paper as duplicate without touching m
     doi: DOI,
     arxiv: '2409.19256',
   });
-  assert.deepEqual(sidecar.calls.map((entry) => entry.method), ['import_pdfs']);
+  // ID-02: the duplicate branch now looks at the existing row to fill missing
+  // fields; it must still not re-import or complete metadata blindly.
+  assert.equal(sidecar.calls.filter((entry) => entry.method === 'import_pdfs').length, 1);
+  assert.equal(sidecar.calls[0].method, 'import_pdfs');
   assert.equal(fs.existsSync(pdfFile), false);
 });
 
 test('importIdentifier falls back to refresh_metadata when save_paper is rejected', async (t) => {
   const dir = await tempDir(t);
   const sidecar = fakeSidecar({
-    import_pdfs: [{ status: 'imported', paper_id: 'paper-2', title: 'PDF 标题' }],
+    import_pdfs: [{ status: 'imported', paper_id: 'paper-2', title: ARXIV_TITLE }],
     save_paper: () => { throw new Error('标题不能为空'); },
     refresh_metadata: (params) => {
       assert.deepEqual(params, { paper_id: 'paper-2', force: true });
@@ -504,7 +508,7 @@ test('importIdentifier falls back to refresh_metadata when save_paper is rejecte
 test('importIdentifier still imports when metadata completion fails completely', async (t) => {
   const dir = await tempDir(t);
   const sidecar = fakeSidecar({
-    import_pdfs: [{ status: 'imported', paper_id: 'paper-3', title: 'PDF 标题' }],
+    import_pdfs: [{ status: 'imported', paper_id: 'paper-3', title: ARXIV_TITLE }],
     save_paper: () => { throw new Error('boom'); },
     refresh_metadata: () => { throw new Error('网络不可用'); },
   });
@@ -527,7 +531,7 @@ test('importIdentifier imports a DOI paper through the Crossref PDF link', async
   const dir = await tempDir(t);
   const pdfFile = await seedPdf(dir, 'doi-paper.pdf');
   const sidecar = fakeSidecar({
-    import_pdfs: [{ status: 'imported', paper_id: 'paper-4', title: 'PDF 标题' }],
+    import_pdfs: [{ status: 'imported', paper_id: 'paper-4', title: DOI_TITLE }],
     save_paper: (params) => ({ id: params.paper_id, title: params.fields.title }),
   });
   const downloads = [];
@@ -617,4 +621,162 @@ test('importIdentifier validates its arguments before any network access', async
     importIdentifier({ input: 'hello world', callSidecar: async () => assert.fail('sidecar must not be called') }),
     /无法识别的标识符/
   );
+});
+
+// ---- Batch fixes: ID-01 / ID-02 / ID-04 --------------------------------
+
+function crossrefWithPdfs(urls) {
+  return {
+    status: 'ok',
+    message: {
+      ...CROSSREF.message,
+      link: urls.map((url) => ({ URL: url, 'content-type': 'application/pdf' })),
+    },
+  };
+}
+
+test('ID-04: every Crossref PDF candidate is attempted after a 403', async (t) => {
+  const dir = await tempDir(t);
+  const pdfFile = await seedPdf(dir, 'second.pdf');
+  const crossref = crossrefWithPdfs([
+    'https://publisher.example/forbidden.pdf',
+    'https://publisher.example/working.pdf',
+  ]);
+  const sidecar = fakeSidecar({
+    import_pdfs: [{ status: 'imported', paper_id: 'paper-ci', title: DOI_TITLE }],
+    save_paper: (params) => ({ id: params.paper_id, ...params.fields }),
+  });
+  const downloads = [];
+  const downloadUrl = async (url) => {
+    downloads.push(url);
+    if (url.endsWith('forbidden.pdf')) throw new Error('PDF 下载请求失败：HTTP 403');
+    return pdfFile;
+  };
+  const result = await importIdentifier({
+    input: DOI,
+    callSidecar: sidecar.call,
+    fetchImpl: fakeFetch([['api.crossref.org/works/', jsonResponse(crossref)]]).fetchImpl,
+    tmpDir: dir,
+    downloadUrl,
+  });
+  assert.deepEqual(downloads, [
+    'https://publisher.example/forbidden.pdf',
+    'https://publisher.example/working.pdf',
+  ]);
+  assert.equal(result.status, 'imported');
+  assert.equal(result.paper_id, 'paper-ci');
+  assert.equal(result.doi, DOI);
+});
+
+test('ID-01: a downloaded PDF with a different title is detached, then the next candidate is used', async (t) => {
+  const dir = await tempDir(t);
+  const wrongPdf = await seedPdf(dir, 'wrong.pdf');
+  const rightPdf = await seedPdf(dir, 'right.pdf');
+  const crossref = crossrefWithPdfs([
+    'https://publisher.example/wrong.pdf',
+    'https://publisher.example/right.pdf',
+  ]);
+  let imports = 0;
+  const sidecar = fakeSidecar({
+    import_pdfs: () => {
+      imports += 1;
+      return imports === 1
+        ? [{ status: 'imported', paper_id: 'paper-wrong', title: 'A Completely Different Paper' }]
+        : [{ status: 'imported', paper_id: 'paper-right', title: DOI_TITLE }];
+    },
+    trash_paper: () => ({ ok: true }),
+    save_paper: (params) => ({ id: params.paper_id, ...params.fields }),
+  });
+  const result = await importIdentifier({
+    input: DOI,
+    callSidecar: sidecar.call,
+    fetchImpl: fakeFetch([['api.crossref.org/works/', jsonResponse(crossref)]]).fetchImpl,
+    tmpDir: dir,
+    downloadUrl: async (url) => (url.endsWith('wrong.pdf') ? wrongPdf : rightPdf),
+  });
+  // The wrong PDF is never bound: it is moved to trash and the next URL wins.
+  const methods = sidecar.calls.map((entry) => entry.method);
+  assert.deepEqual(methods.slice(0, 3), ['import_pdfs', 'trash_paper', 'import_pdfs']);
+  assert.deepEqual(sidecar.calls[1].params, { paper_id: 'paper-wrong' });
+  assert.equal(result.status, 'imported');
+  assert.equal(result.paper_id, 'paper-right');
+  assert.equal(result.doi, DOI);
+  const save = sidecar.calls.find((entry) => entry.method === 'save_paper');
+  assert.equal(save.params.fields.doi, DOI);
+});
+
+test('ID-01: when every PDF contradicts the record, only metadata is imported', async (t) => {
+  const dir = await tempDir(t);
+  const wrongPdf = await seedPdf(dir, 'wrong.pdf');
+  const crossref = crossrefWithPdfs(['https://publisher.example/wrong.pdf']);
+  const sidecar = fakeSidecar({
+    import_pdfs: [{ status: 'imported', paper_id: 'paper-wrong', title: 'Unrelated Analytics Survey' }],
+    trash_paper: () => ({ ok: true }),
+    import_bibliography: (params) => {
+      assert.equal(params.format, 'bibtex');
+      assert.match(params.text, /Distilling Long Context Models/);
+      assert.match(params.text, /10\.1145\/3600006\.3613139/);
+      return { imported: 1, duplicates: 0, failed: 0, errors: [] };
+    },
+    list_papers: () => [{ id: 'paper-meta', title: DOI_TITLE, doi: DOI }],
+  });
+  const result = await importIdentifier({
+    input: DOI,
+    callSidecar: sidecar.call,
+    fetchImpl: fakeFetch([['api.crossref.org/works/', jsonResponse(crossref)]]).fetchImpl,
+    tmpDir: dir,
+    downloadUrl: async () => wrongPdf,
+  });
+  assert.equal(result.status, 'imported');
+  assert.equal(result.paper_id, 'paper-meta');
+  assert.equal(result.metadata_only, true);
+  assert.equal(result.metadata_filled, true);
+  assert.match(result.warning, /仅导入了题录/);
+  const trashed = sidecar.calls.find((entry) => entry.method === 'trash_paper');
+  assert.deepEqual(trashed.params, { paper_id: 'paper-wrong' });
+});
+
+test('ID-02: a duplicate DOI import fills the missing DOI/metadata instead of leaving the record empty', async (t) => {
+  const dir = await tempDir(t);
+  const pdfFile = await seedPdf(dir, 'doi-duplicate.pdf');
+  const sidecar = fakeSidecar({
+    import_pdfs: [{ status: 'duplicate', paper_id: 'paper-9', title: '本地 PDF 标题' }],
+    get_paper: {
+      id: 'paper-9',
+      title: '本地 PDF 标题',
+      authors: '',
+      year: null,
+      venue: null,
+      doi: null,
+      arxiv: null,
+      abstract: null,
+      versions: [{ kind: 'source' }],
+    },
+    save_paper: (params) => ({ id: params.paper_id, ...params.fields }),
+  });
+  const result = await importIdentifier({
+    input: DOI,
+    callSidecar: sidecar.call,
+    fetchImpl: fakeFetch([['api.crossref.org/works/', jsonResponse(CROSSREF)]]).fetchImpl,
+    tmpDir: dir,
+    downloadUrl: async () => pdfFile,
+  });
+  assert.equal(result.status, 'duplicate');
+  assert.equal(result.paper_id, 'paper-9');
+  assert.equal(result.metadata_filled, true);
+  assert.equal(result.updated.includes('doi'), true);
+  const save = sidecar.calls.find((entry) => entry.method === 'save_paper');
+  assert.equal(save.params.paper_id, 'paper-9');
+  assert.equal(save.params.fields.doi, DOI);
+  assert.equal(save.params.fields.title, undefined, '既有标题不得被覆盖');
+});
+
+test('ID-01 helper: DOI mismatch, title normalisation and placeholder metadata', () => {
+  const meta = { title: 'Deep Learning for Graphs', doi: '10.1000/ABC' };
+  assert.equal(pdfMatchesMetadata(meta, { title: 'Deep  Learning for Graphs!', doi: 'https://doi.org/10.1000/abc' }).ok, true);
+  assert.equal(pdfMatchesMetadata(meta, { title: 'Something Else Entirely', doi: '10.1000/abc' }).ok, false);
+  assert.equal(pdfMatchesMetadata(meta, { title: 'Deep Learning for Graphs', doi: '10.9999/other' }).ok, false);
+  assert.equal(pdfMatchesMetadata(meta, { title: 'Untitled' }).unverified, true);
+  assert.equal(pdfMatchesMetadata(meta, { title: '' }).unverified, true);
+  assert.equal(pdfMatchesMetadata(meta, { title: 'Deep Learning for Graphs' }).ok, true);
 });
