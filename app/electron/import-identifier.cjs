@@ -715,14 +715,20 @@ async function importIdentifier({ input, callSidecar, fetchImpl, tmpDir, downloa
       const requested = parsed.version ? parsed.id + parsed.version : parsed.id;
       const temporary = localPath(await download(requested, directory, { fetchImpl }));
       temporaryFiles.add(temporary);
-      const first = await importCandidate(temporary);
-      if (first.status === 'duplicate') return await duplicateResult(first, metadata, source, callSidecar);
-      const identity = pdfMatchesMetadata(metadata, first);
-      if (identity.ok === false) {
-        failures.push(`arXiv PDF：${identity.reason}`);
-        await detachFreshImport(first);
-      } else {
-        return await completeImported(first, metadata, source, identity);
+      try {
+        const first = await importCandidate(temporary);
+        if (first.metadata_committed) return committedResult(first);
+        const identity = pdfMatchesMetadata(metadata, first);
+        if (identity.ok === false) {
+          failures.push(`arXiv PDF：${identity.reason}`);
+          if (first.status !== 'duplicate') await detachFreshImport(first);
+        } else if (first.status === 'duplicate') {
+          return await duplicateResult(first, metadata, source, callSidecar);
+        } else {
+          return await completeImported(first, metadata, source, identity);
+        }
+      } catch (error) {
+        failures.push(`arXiv PDF：${error?.message || error}`);
       }
     } else {
       const candidates = Array.isArray(metadata.pdfUrls) && metadata.pdfUrls.length
@@ -746,16 +752,14 @@ async function importIdentifier({ input, callSidecar, fetchImpl, tmpDir, downloa
           failures.push(`候选 PDF ${index + 1} 入库失败：${error && error.message ? error.message : error}`);
           continue;
         }
-        if (first.status === 'duplicate') {
-          const duplicate = await duplicateResult(first, metadata, source, callSidecar);
-          return duplicate;
-        }
+        if (first.metadata_committed) return committedResult(first);
         const identity = pdfMatchesMetadata(metadata, first);
         if (identity.ok === false) {
           failures.push(`候选 PDF ${index + 1}：${identity.reason}`);
-          await detachFreshImport(first);
+          if (first.status !== 'duplicate') await detachFreshImport(first);
           continue;
         }
+        if (first.status === 'duplicate') return await duplicateResult(first, metadata, source, callSidecar);
         return await completeImported(first, metadata, source, identity);
       }
     }
@@ -771,6 +775,21 @@ async function importIdentifier({ input, callSidecar, fetchImpl, tmpDir, downloa
     }
   } finally {
     for (const file of temporaryFiles) await fsp.rm(file, { force: true }).catch(() => {});
+  }
+
+  function committedResult(first) {
+    const result = {
+      status: first.status,
+      paper_id: first.paper_id,
+      title: collapse(first.paper_title || first.title || metadata.title),
+      source,
+      metadata_filled: first.status === 'imported' || first.metadata_filled?.length > 0,
+    };
+    if (metadata.doi) result.doi = metadata.doi;
+    if (metadata.arxiv) result.arxiv = metadata.arxiv;
+    if (!first.identity_verified) result.warning = 'PDF 内没有足够的标识或标题，未能核对它与题录是否对应';
+    if (result.status === 'duplicate') result.message = '论文库已有此题录，已核对下载的附件';
+    return result;
   }
 
   /**

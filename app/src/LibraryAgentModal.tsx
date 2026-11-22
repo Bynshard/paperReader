@@ -20,7 +20,7 @@ export const GOALS: { value: OrganizeGoal; label: string }[] = [
   { value: "short_note", label: "一句话速记" },
 ];
 
-export type PlanRow = { paper_id: string; title: string; before: unknown; after: unknown; reason: string };
+export type PlanRow = { paper_id: string; title: string; before: unknown; after: unknown; reason: string; expected_updated_at?: number };
 
 /** One failed apply group (AGENT-01: partial success must stay visible/retryable). */
 type ApplyFailure = { ids: string[]; titles: string[]; message: string };
@@ -105,13 +105,6 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
   /** AGENT-01: ids already written by a previous (possibly partial) apply. */
   const [appliedIds, setAppliedIds] = useState<Set<string>>(new Set());
   const [failures, setFailures] = useState<ApplyFailure[]>([]);
-  /**
-   * WIDE-13: revisions captured when the plan was generated. Applying must use
-   * these, never `papers[].updated_at` read after an external refresh — that is
-   * a newer optimistic-lock token and would overwrite notes the user never saw.
-   */
-  const [previewRevisions, setPreviewRevisions] = useState<Record<string, number>>({});
-
   const selectedRows = useMemo(() => (plan || []).filter((row) => selected.has(row.paper_id)), [plan, selected]);
   const pendingRows = useMemo(() => selectedRows.filter((row) => !appliedIds.has(row.paper_id)), [selectedRows, appliedIds]);
   const failedIds = useMemo(() => new Set(failures.flatMap((failure) => failure.ids)), [failures]);
@@ -125,30 +118,11 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
   };
 
   const requestPlan = async (nextGoal: OrganizeGoal = goal) => {
-    // Snapshot the visible revisions *before* awaiting: the plan's `before`
-    // values are generated from this same state, and later refreshes must not
-    // upgrade the token Apply sends.
-    const revisions: Record<string, number> = {};
-    for (const paper of papers ?? []) {
-      const value = Number(paper.updated_at);
-      if (Number.isFinite(value)) revisions[paper.id] = value;
-    }
-    // WIDE-13: a paper may not be on the visible page.  Fetch its revision now
-    // so Apply can still pin exactly the state the plan previewed.
-    await Promise.all(paperIds.map(async (id) => {
-      if (revisions[id] !== undefined) return;
-      try {
-        const fresh = await api.getPaper(id);
-        const value = Number(fresh?.updated_at);
-        if (Number.isFinite(value)) revisions[id] = value;
-      } catch { /* leave missing; Apply will refuse that row */ }
-    }));
-    setLoading(true); setError(""); setPlan(null); setSelected(new Set()); setAppliedIds(new Set()); setFailures([]); setPreviewRevisions({});
+    setLoading(true); setError(""); setPlan(null); setSelected(new Set()); setAppliedIds(new Set()); setFailures([]);
     try {
       const result = await api.organizePlan(paperIds, nextGoal);
       const rows = result?.plan || [];
       setPlan(rows);
-      setPreviewRevisions(revisions);
       setSelected(new Set(rows.map((row) => row.paper_id)));
       if (!rows.length) setError("模型没有给出任何整理建议，可换一个目标再试。");
     } catch (e) {
@@ -160,7 +134,7 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
 
   const chooseGoal = (next: OrganizeGoal) => {
     if (busy || next === goal) return;
-    setGoal(next); setPlan(null); setSelected(new Set()); setError(""); setAppliedIds(new Set()); setFailures([]); setPreviewRevisions({});
+    setGoal(next); setPlan(null); setSelected(new Set()); setError(""); setAppliedIds(new Set()); setFailures([]);
   };
 
   const toggle = (paperId: string, checked: boolean) => {
@@ -192,9 +166,9 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
      */
     const conflicts: ApplyFailure[] = [];
     const applicable = pending.filter((row) => {
-      const previewed = previewRevisions[row.paper_id];
+      const previewed = row.expected_updated_at;
       const current = currentRevision(row.paper_id);
-      if (previewed !== undefined && current !== undefined && previewed !== current) {
+      if (previewed !== undefined && current !== undefined && current > previewed) {
         conflicts.push({
           ids: [row.paper_id],
           titles: [row.title],
@@ -217,8 +191,8 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
             // generated.  Never fall back to an unlocked write just because the
             // paper left the current page.
             const row = rowsInBatch[0]!;
-            const expected = previewRevisions[row.paper_id];
-            if (expected === undefined) {
+            const expected = row.expected_updated_at;
+            if (typeof expected !== "number" || !Number.isSafeInteger(expected)) {
               throw new Error(`《${row.title}》缺少预览时的修订号，为避免覆盖未见内容已跳过`);
             }
             await api.setShortNote(row.paper_id, String(batch.value), expected);

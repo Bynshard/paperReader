@@ -486,6 +486,7 @@ button.note-comment.empty { color: var(--muted); border: 1px dashed var(--line);
 .note-tools { display: flex; gap: 6px; flex-wrap: wrap; margin: 2px 0 8px; }
 .note-editor { width: 100%; min-height: 180px; resize: vertical; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 9px 10px; font-size: 12.5px; line-height: 1.65; font-family: inherit; }
 .note-editor:focus { outline: 2px solid var(--accent-line); border-color: var(--accent); }
+.note-conflict pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 12rem; overflow: auto; }
 
 /* selection + annotation popovers */
 .selection-toolbar { padding: 5px 6px; border-radius: 12px; }

@@ -2,18 +2,17 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
+const vm=require('node:vm');
 
 const source=(name)=>fs.readFileSync(path.join(__dirname,'..','electron',name),'utf8');
 
 test('NOTE-07: main flushes renderer drafts before closing the window or quitting',()=>{
   const main=source('main.cjs');
   // Main -> renderer request and renderer -> main confirmation.
-  assert.match(main,/contents\.send\('app:flush-drafts'\)/);
-  // DS-03: every tab may confirm, and a clean tab's early ack must not
-  // short-circuit the grace window while the active tab is still saving.
+  assert.match(main,/contents\.send\('app:flush-drafts', request\)/);
   assert.match(main,/ipcMain\.on\('app:drafts-flushed'/);
-  assert.match(main,/const onFlushed = \(\) => \{ acknowledged = true; \};/);
-  assert.match(main,/setTimeout\(\(\) => finish\(acknowledged\), 1500\)/);
+  assert.match(main,/if \(event.sender === contents && reply === request\) finish\(true\)/);
+  assert.match(main,/setTimeout\(\(\) => finish\(false\), 5000\)/);
   // Both the window close path and the quit path await the same flush.
   assert.match(main,/win\.on\("close", \(event\) => \{/);
   assert.match(main,/await flushRendererDrafts\(\);/);
@@ -23,13 +22,25 @@ test('NOTE-07: main flushes renderer drafts before closing the window or quittin
   assert.ok(quit.indexOf('await flushRendererDrafts()')<quit.indexOf("callSidecar('shutdown'"),'flush must precede sidecar shutdown');
 });
 
-test('NOTE-07: preload exposes the onFlushDrafts/draftsFlushed contract',()=>{
-  const preload=source('preload.cjs');
-  assert.match(preload,/onFlushDrafts: \(cb\) => \{/);
-  assert.match(preload,/ipcRenderer\.on\("app:flush-drafts", handler\)/);
-  assert.match(preload,/draftsFlushed: \(\) => ipcRenderer\.send\("app:drafts-flushed"\)/);
-  // The listener must be removable like the other preload subscriptions.
-  assert.match(preload,/removeListener\("app:flush-drafts", handler\)/);
+test('NOTE-07: preload acknowledges only after all mounted readers finish',async()=>{
+  let bridge, flush;
+  const sent=[];
+  const electron={
+    contextBridge:{exposeInMainWorld:(_name, api)=>{ bridge=api; }},
+    ipcRenderer:{on:(_channel, cb)=>{ flush=cb; },send:(...args)=>sent.push(args)},
+  };
+  vm.runInNewContext(source('preload.cjs'),{require:()=>electron});
+  let finish;
+  bridge.onFlushDrafts(()=>Promise.resolve());
+  bridge.onFlushDrafts(()=>new Promise(resolve=>{finish=resolve;}));
+  const unsubscribe=bridge.onFlushDrafts(()=>new Promise(()=>{}));
+  unsubscribe();
+  const pending=flush(null,24);
+  await Promise.resolve();
+  assert.deepEqual(sent,[]);
+  finish();
+  await pending;
+  assert.deepEqual(sent,[["app:drafts-flushed",24]]);
 });
 
 test('AI-01: the main process replays gatewayParams on cold start instead of swapping endpoints',()=>{

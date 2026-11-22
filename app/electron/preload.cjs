@@ -1,5 +1,11 @@
 const { contextBridge, ipcRenderer, webUtils } = require("electron");
 
+const draftFlushers = new Set();
+ipcRenderer.on("app:flush-drafts", async (_event, request) => {
+  await Promise.allSettled([...draftFlushers].map((flush) => Promise.resolve().then(flush)));
+  ipcRenderer.send("app:drafts-flushed", request);
+});
+
 /**
  * Only ids and small, validated option objects cross this bridge.  File paths
  * are resolved by the main process from a paper/version id, so the renderer can
@@ -43,15 +49,10 @@ contextBridge.exposeInMainWorld("moonlight", {
     ipcRenderer.on("sidecar:event", handler);
     return () => ipcRenderer.removeListener("sidecar:event", handler);
   },
-  // NOTE-07 close/quit contract: the main process asks the renderer to flush
-  // its pending note draft, then the renderer confirms with draftsFlushed().
+  // One acknowledgement covers every mounted reader in this renderer.
   onFlushDrafts: (cb) => {
     if (typeof cb !== "function") return () => {};
-    const handler = () => {
-      try { cb(); } catch { /* a renderer bug must not block quitting */ }
-    };
-    ipcRenderer.on("app:flush-drafts", handler);
-    return () => ipcRenderer.removeListener("app:flush-drafts", handler);
+    draftFlushers.add(cb);
+    return () => { draftFlushers.delete(cb); };
   },
-  draftsFlushed: () => ipcRenderer.send("app:drafts-flushed"),
 });

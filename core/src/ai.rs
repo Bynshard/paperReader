@@ -1503,7 +1503,7 @@ pub fn digest(lib: &Library, p: &Value) -> Result<Value> {
         Some(version.to_string())
     } else {
         lib.conn().query_row(
-            "SELECT id FROM versions WHERE paper_id=? AND kind='source' ORDER BY created_at,id LIMIT 1",
+            "SELECT id FROM versions WHERE paper_id=? AND kind='source' ORDER BY (rel_path LIKE 'files/legacy-%.pdf'),created_at,id LIMIT 1",
             [paper_id], |r| r.get(0),
         ).optional()?
     };
@@ -1863,7 +1863,7 @@ pub fn prepare(lib: &Library, p: &Value) -> Result<Value> {
     let question = p["question"].as_str().unwrap_or("");
     anyhow::ensure!(question.chars().count() <= 16000, "问题过长（最多 16000 字）");
     let selected=if let Some(id)=p["version_id"].as_str(){id.to_string()}else{
-        lib.conn().query_row("SELECT id FROM versions WHERE paper_id=? AND kind='source' ORDER BY created_at,id LIMIT 1",[paper],|r|r.get::<_,String>(0))?
+        lib.conn().query_row("SELECT id FROM versions WHERE paper_id=? AND kind='source' ORDER BY (rel_path LIKE 'files/legacy-%.pdf'),created_at,id LIMIT 1",[paper],|r|r.get::<_,String>(0))?
     };
     let version=Some(selected.as_str());
     let total_pages:i64=lib.conn().query_row("SELECT pages FROM versions WHERE id=? AND paper_id=? AND kind='source'",params![selected,paper],|r|r.get(0))?;

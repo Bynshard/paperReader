@@ -67,7 +67,7 @@ describe('LibraryAgentModal plan/apply (FEAT-AI-04)', () => {
 
   it('applies short-note plans through setShortNote with the row version', async () => {
     mocks.organizePlan.mockResolvedValueOnce({
-      plan: [{ paper_id: 'p1', title: 'Paper 1', before: { short_note: '' }, after: { short_note: '用分块卸载降低显存' }, reason: '概括核心贡献' }],
+      plan: [{ paper_id: 'p1', title: 'Paper 1', before: { short_note: '' }, after: { short_note: '用分块卸载降低显存' }, reason: '概括核心贡献', expected_updated_at: 9 }],
     });
     const { onApplied } = mount();
     fireEvent.click(screen.getByRole('button', { name: '一句话速记' }));
@@ -101,7 +101,7 @@ describe('LibraryAgentModal plan/apply (FEAT-AI-04)', () => {
 
   it('WIDE-13: rejects an item whose paper changed after the preview instead of overwriting unseen notes', async () => {
     mocks.organizePlan.mockResolvedValueOnce({
-      plan: [{ paper_id: 'p1', title: 'Paper 1', before: { short_note: '预览时的旧速记' }, after: { short_note: '计划写入的新速记' }, reason: '概括贡献' }],
+      plan: [{ paper_id: 'p1', title: 'Paper 1', before: { short_note: '预览时的旧速记' }, after: { short_note: '计划写入的新速记' }, reason: '概括贡献', expected_updated_at: 9 }],
     });
     const onApplied = vi.fn();
     const onClose = vi.fn();
@@ -194,16 +194,14 @@ describe('LibraryAgentModal plan/apply (FEAT-AI-04)', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it('WIDE-13: captures the revision of a paper that is not on the current page', async () => {
+  it('WIDE-13: uses the revision returned with the preview for an off-page paper', async () => {
     mocks.organizePlan.mockResolvedValueOnce({
-      plan: [{ paper_id: 'p2', title: 'Paper 2', before: { short_note: '' }, after: { short_note: '页外论文的新速记' }, reason: '概括' }],
+      plan: [{ paper_id: 'p2', title: 'Paper 2', before: { short_note: '' }, after: { short_note: '页外论文的新速记' }, reason: '概括', expected_updated_at: 7 }],
     });
     const { onApplied } = mount();
     fireEvent.click(screen.getByRole('button', { name: '一句话速记' }));
     fireEvent.click(screen.getByRole('button', { name: '生成整理计划' }));
     await screen.findByRole('list', { name: '整理变更预览' });
-    // p2 is off-page: the component had to fetch its preview revision (7).
-    expect(mocks.getPaper).toHaveBeenCalledWith('p2');
     fireEvent.click(screen.getByRole('button', { name: '应用已选变更' }));
     await waitFor(() => expect(mocks.setShortNote).toHaveBeenCalledWith('p2', '页外论文的新速记', 7));
     expect(onApplied).toHaveBeenCalled();

@@ -18,6 +18,8 @@ type Props = {
   current: number;
   versionKey?: string;
   onJump: (page: number, fraction: number) => void;
+  pageLabel?: (page: number) => number;
+  onJumpAnnotation?: (annotation: Annotation) => void;
   /** Turns a figure card into the reader's pinned corner portal (FEAT-UX-06). */
   onPin?: (page: number, fraction: number, src: string) => void;
   onClose: () => void;
@@ -27,7 +29,7 @@ type Props = {
 };
 
 /** Left-hand reader navigation: PDF outline, page thumbnails, figures and annotations. */
-export default function ReaderNav({ pane, pages, current, versionKey, onJump, onPin, onClose, annotations, onInsertNote }: Props) {
+export default function ReaderNav({ pane, pages, current, versionKey, onJump, pageLabel, onJumpAnnotation, onPin, onClose, annotations, onInsertNote }: Props) {
   const [tab, setTab] = useState<"outline" | "pages" | "figures" | "annotations">("outline");
   const [outline, setOutline] = useState<OutlineItem[] | null>(null);
   const [error, setError] = useState("");
@@ -64,9 +66,9 @@ export default function ReaderNav({ pane, pages, current, versionKey, onJump, on
           {outline && <OutlineRows items={outline} depth={0} current={current} onJump={onJump} />}
         </div>
       )}
-      {tab === "pages" && <PageStrip key={`${versionKey ?? ""}:${pages}`} pane={pane} pages={pages} current={current} versionKey={versionKey} onJump={onJump} />}
+      {tab === "pages" && <PageStrip key={`${versionKey ?? ""}:${pages}`} pane={pane} pages={pages} current={current} versionKey={versionKey} onJump={onJump} pageLabel={pageLabel} />}
       {tab === "figures" && <FigureGallery pane={pane} versionKey={versionKey} onJump={onJump} onPin={onPin} />}
-      {tab === "annotations" && <AnnotationList annotations={annotations ?? []} onJump={onJump} onInsertNote={onInsertNote} />}
+      {tab === "annotations" && <AnnotationList annotations={annotations ?? []} onJump={onJumpAnnotation ?? ((annotation) => onJump((annotation.source_page ?? annotation.page) + 1, annotation.rects[0]?.y ?? 0))} onInsertNote={onInsertNote} />}
     </aside>
   );
 }
@@ -74,7 +76,7 @@ export default function ReaderNav({ pane, pages, current, versionKey, onJump, on
 /** Batch G8: annotation cards with a style chip and one-click note insertion. */
 function AnnotationList({ annotations, onJump, onInsertNote }: {
   annotations: Annotation[];
-  onJump: (page: number, fraction: number) => void;
+  onJump: (annotation: Annotation) => void;
   onInsertNote?: (annotation: Annotation) => void;
 }) {
   if (annotations.length === 0) return <p className="reader-nav-empty">还没有划线或批注。在 PDF 中选中文字即可标注。</p>;
@@ -91,7 +93,7 @@ function AnnotationList({ annotations, onJump, onInsertNote }: {
         <p className="nav-annotation-quote" title={annotation.quote}>“{annotation.quote.slice(0, 140)}{annotation.quote.length > 140 ? "…" : ""}”</p>
         {annotation.comment.trim() && <p className="nav-annotation-comment">{annotation.comment}</p>}
         <div className="nav-annotation-actions">
-          <button className="link" onClick={() => onJump(page, annotation.rects[0]?.y ?? 0)}>跳转</button>
+          <button className="link" onClick={() => onJump(annotation)}>跳转</button>
           {onInsertNote && <button className="link" onClick={() => onInsertNote(annotation)}>插入精读笔记</button>}
         </div>
       </div>;
@@ -120,20 +122,20 @@ function OutlineRows({ items, depth, current, onJump }: { items: OutlineItem[]; 
 /** READ-06: `versionKey` participates in both the React key and the effect deps,
  * so switching the source attachment remounts/reloads every visible thumbnail
  * instead of keeping the previous version's bitmap. */
-export function PageStrip({ pane, pages, current, versionKey, onJump }: { pane: RefObject<PaneApi | null>; pages: number; current: number; versionKey?: string; onJump: (page: number, fraction: number) => void }) {
+export function PageStrip({ pane, pages, current, versionKey, onJump, pageLabel }: { pane: RefObject<PaneApi | null>; pages: number; current: number; versionKey?: string; onJump: (page: number, fraction: number) => void; pageLabel?: (page: number) => number }) {
   const scroll = useRef<HTMLDivElement>(null);
   const virtual = useVirtualizer({ count: pages, getScrollElement: () => scroll.current, estimateSize: () => 178, overscan: 2 });
   useEffect(() => { if (current >= 1) virtual.scrollToIndex(current - 1, { align: "start" }); }, [current, virtual]);
   return <div className="page-strip" ref={scroll} aria-label="页面缩略图">
     <div style={{ height: virtual.getTotalSize(), position: "relative" }}>
       {virtual.getVirtualItems().map((row) => <div key={`${versionKey ?? ""}:${row.key}`} style={{ position: "absolute", top: 0, left: 0, width: "100%", transform: `translateY(${row.start}px)` }}>
-        <Thumbnail pane={pane} page={row.index + 1} active={row.index + 1 === current} versionKey={versionKey} onClick={() => onJump(row.index + 1, 0)} />
+        <Thumbnail pane={pane} page={row.index + 1} label={pageLabel?.(row.index + 1)} active={row.index + 1 === current} versionKey={versionKey} onClick={() => onJump(row.index + 1, 0)} />
       </div>)}
     </div>
   </div>;
 }
 
-export function Thumbnail({ pane, page, active, versionKey, onClick }: { pane: RefObject<PaneApi | null>; page: number; active: boolean; versionKey?: string; onClick: () => void }) {
+export function Thumbnail({ pane, page, label = page, active, versionKey, onClick }: { pane: RefObject<PaneApi | null>; page: number; label?: number; active: boolean; versionKey?: string; onClick: () => void }) {
   const [src, setSrc] = useState("");
   const [failed, setFailed] = useState(false);
   useEffect(() => {
@@ -148,9 +150,9 @@ export function Thumbnail({ pane, page, active, versionKey, onClick }: { pane: R
     load();
     return () => { alive = false; };
   }, [pane, page, versionKey]);
-  return <button className={`thumb ${active ? "on" : ""}`} onClick={onClick} aria-label={`跳转到第 ${page} 页`}>
-    {src ? <img src={src} alt={`第 ${page} 页缩略图`} loading="lazy" /> : <span className="thumb-placeholder">{failed ? <FileText size={18} /> : <Loader2 className="spin" size={16} />}</span>}
-    <span className="thumb-page">{page}</span>
+  return <button className={`thumb ${active ? "on" : ""}`} onClick={onClick} aria-label={`跳转到第 ${label} 页`}>
+    {src ? <img src={src} alt={`第 ${label} 页缩略图`} loading="lazy" /> : <span className="thumb-placeholder">{failed ? <FileText size={18} /> : <Loader2 className="spin" size={16} />}</span>}
+    <span className="thumb-page">{label}</span>
   </button>;
 }
 

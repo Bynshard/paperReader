@@ -11,12 +11,14 @@ export type Version = {
   model?: string | null;
   created_at: number;
   source_version_id?: string | null;
+  historical?: boolean;
+  available?: boolean;
   /** Partial translation: 0-based SOURCE page indexes; null/absent = identity. */
   page_map?: number[] | null;
 };
 
 export type Category = { id: string; name: string; color?: string | null; parent_id?:string|null; paper_count?: number };
-export type ImportedAttachment = { id:string; title:string; content_type:string; status:"copied"|"linked"|"missing"; version_id?:string|null };
+export type ImportedAttachment = { id:string; title:string; content_type:string; status:"copied"|"linked"|"missing"|"failed"; version_id?:string|null };
 export type SyncProfile = {provider:'qiniu'|'aliyun'|'webdav'|'s3';endpoint:string;bucket:string;region:string;prefix:string;username:string;password?:string;access_key?:string;secret_key?:string;force_path_style:boolean;request_rate?:number};
 export type SyncSettings = {profile:SyncProfile|null;credentials_saved:boolean;auto_minutes:number};
 export type SyncStatus = {id?:string;configured:boolean;running:boolean;status?:'idle'|'running'|'completed'|'failed'|'cancelled';phase?:string;error?:string;conflicts?:number;report?:{pulled:number;pushed:number;changed_documents:number;uploaded_files:number}};

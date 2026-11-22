@@ -252,6 +252,7 @@ fn validate_plan(
             "paper_id": paper_id,
             "title": take_chars(paper["title"].as_str().unwrap_or(""), 300),
             "before": paper_before(paper, goal),
+            "expected_updated_at": paper["updated_at"],
             "after": after,
             "reason": reason,
         }));

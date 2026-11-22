@@ -286,6 +286,59 @@ export function pickReferenceBlock(reference: TextReference, blocks: Block[], pa
   return best?.block ?? null;
 }
 
+type NoteDraft = { base: string; text: string };
+type NoteDraftEntry = NoteDraft & { updated_at: number };
+
+/** R-01: a browser-wide key made two tabs overwrite/clear each other’s draft.
+ * Each tab owns one entry inside a per-paper map; a tab only deletes its own
+ * entry on a successful save, and a new tab can recover the newest orphan. */
+const NOTE_TAB_ID = (() => {
+  try {
+    const existing = sessionStorage.getItem("moonlight-note-tab");
+    if (existing) return existing;
+    const id = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    sessionStorage.setItem("moonlight-note-tab", id);
+    return id;
+  } catch { return `${Date.now()}-${Math.random().toString(36).slice(2)}`; }
+})();
+
+function readDraftMap(key: string): Record<string, NoteDraftEntry> {
+  try {
+    const raw = JSON.parse(localStorage.getItem(key) ?? "null");
+    // Backward compatibility with the previous single-draft format.
+    if (raw && typeof raw.base === "string" && typeof raw.text === "string") {
+      return { legacy: { ...raw, updated_at: 0 } };
+    }
+    return raw && typeof raw === "object" ? raw as Record<string, NoteDraftEntry> : {};
+  } catch { return {}; }
+}
+
+function writeDraftMap(key: string, map: Record<string, NoteDraftEntry>) {
+  try {
+    if (Object.keys(map).length === 0) localStorage.removeItem(key);
+    else localStorage.setItem(key, JSON.stringify(map));
+  } catch { /* The editor still holds the draft if storage is unavailable. */ }
+}
+
+export function readNoteDraft(key: string, tabId: string = NOTE_TAB_ID): NoteDraft | null {
+  const map = readDraftMap(key);
+  const own = map[tabId];
+  if (own && typeof own.text === "string" && typeof own.base === "string") return own;
+  // A closed/reopened tab gets a new id: recover the newest draft another tab
+  // left behind instead of silently dropping it.
+  const orphan = Object.values(map)
+    .filter((entry) => entry && typeof entry.base === "string" && typeof entry.text === "string")
+    .sort((left, right) => Number(right.updated_at) - Number(left.updated_at))[0];
+  return orphan ?? null;
+}
+
+export function writeNoteDraft(key: string, base: string, text: string, tabId: string = NOTE_TAB_ID) {
+  const map = readDraftMap(key);
+  if (base === text) delete map[tabId];
+  else map[tabId] = { base, text, updated_at: Date.now() };
+  writeDraftMap(key, map);
+}
+
 export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav, initialPage, initialSearch, initialVersionId, active = true, onOpenSettings, onCloseTab }: Props) {
   const askConfirm = useConfirm();
   // Reading progress lives in the library database (Schema v3) and is written
@@ -480,10 +533,13 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     try { const saved = Number(localStorage.getItem("moonlight-reader-split")); return saved >= 0.28 && saved <= 0.72 ? saved : 0.5; } catch { return 0.5; }
   });
   const splitDrag = useRef<{ left: number; width: number } | null>(null);
-  const [digest, setDigest] = useState<Paper["digest"]>(null);
+  const [cachedDigest, setDigest] = useState<Paper["digest"]>(null);
+  const digest = cachedDigest && (!cachedDigest.version_id || cachedDigest.version_id === source?.versionId) ? cachedDigest : null;
   const [digestBusy, setDigestBusy] = useState(false);
   const [clock, setClock] = useState(Date.now());
   // UX-BUG-04: the notes tab is a live Markdown editor with 600 ms autosave.
+  const draftStorageKey = `moonlight-note-draft:${paper.id}`;
+  const [noteConflict, setNoteConflict] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState(paper.notes || "");
   const noteDraftRef = useRef(noteDraft); noteDraftRef.current = noteDraft;
   const savedNote = useRef(paper.notes || "");
@@ -535,32 +591,38 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   };
 
   useEffect(() => {
-    // A different paper means a different note document. Re-running for a
-    // changed `paper.id` keeps multi-document switching (Multi-Tab) correct.
-    setNoteDraft(paper.notes || ""); noteDraftRef.current = paper.notes || "";
-    savedNote.current = paper.notes || ""; noteRevision.current = Number(paper.updated_at) || 0; setNoteState("idle");
+    const current = paper.notes || "";
+    const recovered = readNoteDraft(draftStorageKey);
+    const draft = recovered && recovered.text !== current ? recovered : null;
+    if (recovered && !draft) writeNoteDraft(draftStorageKey, current, current);
+    noteDraftRef.current = draft?.text ?? current;
+    setNoteDraft(noteDraftRef.current);
+    savedNote.current = draft?.base ?? current;
+    noteRevision.current = Number(paper.updated_at) || 0;
+    setNoteConflict(draft && draft.base !== current ? current : null);
+    setNoteState(draft && draft.base !== current ? "error" : "idle");
+    if (draft && draft.base === current) {
+      noteTimer.current = setTimeout(() => { void flushNoteDraft(); }, 600);
+    }
   }, [paper.id]);
   useEffect(() => {
-    // External edits (AI answer "保存到笔记" → append_note, PaperEditor) arrive
-    // through `paper.notes`. Sync them only when the editor has no unsaved
-    // local draft, otherwise typing would overwrite the freshly appended note.
     const incoming = paper.notes || "";
-    if (noteDraftRef.current === savedNote.current && incoming !== savedNote.current) {
-      setNoteDraft(incoming);
-      noteDraftRef.current = incoming;
-      savedNote.current = incoming;
-      setNoteState("idle");
+    if (noteDraftRef.current === savedNote.current || noteDraftRef.current === incoming) {
+      if (incoming !== savedNote.current) {
+        setNoteDraft(incoming);
+        noteDraftRef.current = incoming;
+        savedNote.current = incoming;
+        writeNoteDraft(draftStorageKey, incoming, incoming);
+        setNoteState("idle");
+      }
+      setNoteConflict(null);
+    } else if (incoming !== savedNote.current) {
+      setNoteConflict(incoming);
+      setNoteState("error");
     }
-    // NOTE-01: adopt the new revision whenever the library row moved (our own
-    // save, an append or another window) so the optimistic lock stays current.
     if (Number.isFinite(Number(paper.updated_at))) noteRevision.current = Number(paper.updated_at);
   }, [paper.notes, paper.id, paper.updated_at]);
-  useEffect(() => () => {
-    // Leaving the reader must not lose the last 600 ms of typing.
-    clearTimeout(noteTimer.current);
-    const draft = noteDraftRef.current;
-    if (draft !== savedNote.current) void api.updatePaper(paper.id, { notes: draft }, noteRevision.current).catch(() => undefined);
-  }, [paper.id]);
+  useEffect(() => () => { void flushNoteDraft(); }, [paper.id]);
 
   useEffect(() => {
     let alive = true;
@@ -763,7 +825,8 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     if (initialSearch) setFindOpen(true);
   }, [initialSearch]);
   const translatedVersions = useMemo(() => paper.versions.filter((version) => version.kind === "translated").sort((a, b) => b.created_at - a.created_at), [paper.versions]);
-  const sourceVersions = useMemo(() => paper.versions.filter((version) => version.kind === "source").sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id)), [paper.versions]);
+  const sourceVersions = useMemo(() => paper.versions.filter((version) => version.kind === "source")
+    .sort((a, b) => Number(!!a.historical) - Number(!!b.historical) || a.created_at - b.created_at || a.id.localeCompare(b.id)), [paper.versions]);
   const translatedForSource = useMemo(() => translatedVersions.filter((version) => {
     if (!source) return true;
     return (version.source_version_id || sourceVersions[0]?.id) === source.versionId;
@@ -889,8 +952,10 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       try {
         // DS-11: a supplementary search hit must open the attachment it came
         // from, not always the primary source PDF.
-        const initialSource = paper.versions.find((version) => version.id === initialVersionId && version.kind === "source")?.id;
-        const bytes = paper.versions.some((version) => version.kind === "source") ? await api.pdf(paper.id, "source", initialSource) : null;
+        const target = paper.versions.find((version) => version.id === initialVersionId);
+        const initialSource = target?.kind === "source" ? target.id : target?.source_version_id ?? undefined;
+        const available = sourceVersions.some((version) => version.available !== false);
+        const bytes = available ? await api.pdf(paper.id, "source", initialSource) : null;
         if (cancelled) return;
         setSource(bytes);
       } catch (e) {
@@ -901,7 +966,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     })();
     return () => { cancelled = true; sourceRequest.current++; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [paper.id, sourceVersions[0]?.id]);
+  }, [paper.id, initialVersionId, sourceVersions[0]?.id]);
 
   useEffect(() => {
     let active = true;
@@ -919,9 +984,10 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     const request = ++sourceRequest.current;
     try {
       const bytes = await api.pdf(paper.id, "source", versionId);
-      if (request !== sourceRequest.current) return;
+      if (request !== sourceRequest.current) return false;
       remember(targetPage, fraction);
       setSource(bytes); setMode("source"); chooseActive("source"); setSelection(null); setNativeText({}); setError(null); setShowTranslateMenu(false);
+      return true;
     } catch (e) {
       if (request === sourceRequest.current) {
         const message = String(e);
@@ -1208,7 +1274,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     const cached = paper.digest ?? null;
     const cachedVersion = paper.digest_version_id ?? cached?.version_id ?? null;
     const activeVersion = source?.versionId ?? null;
-    setDigest(cached && (!activeVersion || !cachedVersion || cachedVersion === activeVersion) ? cached : null);
+    setDigest(cached && (!activeVersion || !cachedVersion || cachedVersion === activeVersion) ? { ...cached, version_id: cachedVersion ?? undefined } : null);
   }, [paper.id, paper.digest, paper.digest_version_id, source?.versionId]);
   useEffect(() => {
     const move = (event: PointerEvent) => {
@@ -1356,80 +1422,36 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     } catch (e) { onToast(`OCR 失败：${(e as Error).message}`); }
   };
 
-  /**
-   * NOTE-01: a conflicting autosave (another window bumped `updated_at`) must
-   * reload the newer row instead of silently keeping the stale editor state.
-   * Returns true when the conflict was resolved, false for a real error.
-   */
-  const resolveNoteConflict = async (error: unknown, attempted: string) => {
-    const message = String((error as Error)?.message ?? error ?? "");
-    if (!/其他窗口|已保留最新版本|内容已在|conflict/i.test(message)) { setNoteState("error"); return false; }
-    try {
-      const fresh = await api.getPaper(paper.id);
-      noteRevision.current = Number(fresh.updated_at) || noteRevision.current;
-      onChanged(fresh);
-      const serverNote = fresh.notes ?? "";
-      // DS-02: the row's updated_at may move for metadata-only changes (a star
-      // toggle).  If the notes are still our saved base, the draft is safe:
-      // retry it against the fresh revision instead of replacing it with the
-      // stale server copy.
-      if (serverNote === savedNote.current) {
-        try {
-          const retried = await api.updatePaper(paper.id, { notes: attempted }, noteRevision.current);
-          noteRevision.current = Number(retried.updated_at) || noteRevision.current;
-          if (noteDraftRef.current === attempted) {
-            savedNote.current = attempted;
-            onChanged(retried);
-            setNoteState("saved");
-          }
-          return true;
-        } catch {
-          setNoteState("error");
-          onToast("笔记保存失败：修订号已变化，已保留你的草稿，请稍后重试");
-          return true;
-        }
-      }
-      // A real concurrent note edit: never overwrite the local draft.  Keep it
-      // in the editor and let the user decide what to keep.
-      if (noteDraftRef.current !== attempted) {
-        // A newer local edit already exists; leave it untouched.
-      } else {
-        setNoteDraft(attempted); noteDraftRef.current = attempted;
-      }
-      setNoteState("error");
-      onToast("笔记已在其他窗口修改；你的草稿已保留，请对比后再保存");
-      return true;
-    } catch {
-      setNoteState("error");
-      return false;
-    }
-  };
-  /**
-   * Persist the current note draft immediately. Autosaves are serialised
-   * through `noteSaveChain` and always carry the revision they edited, so an
-   * out-of-order response can neither overwrite a newer note nor leave the
-   * editor showing "已保存" after a rejected stale write.
-   */
-  const flushNoteDraft = (): Promise<boolean> => {
+  // Note writes compare the text the editor started from. Metadata changes
+  // can advance the paper revision without changing that text.
+  const flushNoteDraft = (replaceBase?: string): Promise<boolean> => {
     clearTimeout(noteTimer.current);
     const task = noteSaveChain.current.catch(() => undefined).then(async () => {
       const text = noteDraftRef.current;
-      if (text === savedNote.current) return true;
+      if (text === savedNote.current && replaceBase === undefined) return true;
+      const base = replaceBase ?? savedNote.current;
       setNoteState("saving");
       try {
-        const fresh = await api.updatePaper(paper.id, { notes: text }, noteRevision.current);
+        const fresh = await api.updatePaper(paper.id, { notes: text }, noteRevision.current, base);
         noteRevision.current = Number(fresh.updated_at) || noteRevision.current;
-        if (noteDraftRef.current === text) {
-          savedNote.current = text;
-          onChanged(fresh);
-          setNoteState("saved");
-        }
+        savedNote.current = text;
+        writeNoteDraft(draftStorageKey, text, noteDraftRef.current);
+        setNoteConflict(null);
+        onChanged(fresh);
+        if (noteDraftRef.current === text) setNoteState("saved");
         return true;
-      } catch (e) {
-        const resolved = await resolveNoteConflict(e, text);
-        if (!resolved) {
-          setNoteState("error");
-          onToast(`笔记保存失败：${(e as Error).message || e}`);
+      } catch (error) {
+        const message = String((error as Error)?.message ?? error);
+        setNoteState("error");
+        if (/其他窗口|conflict/i.test(message)) {
+          const fresh = await api.getPaper(paper.id).catch(() => null);
+          if (fresh) {
+            noteRevision.current = Number(fresh.updated_at) || noteRevision.current;
+            setNoteConflict(fresh.notes ?? "");
+          }
+          onToast("笔记已在其他窗口修改，已保留本地草稿");
+        } else {
+          onToast(`笔记保存失败：${message}`);
         }
         return false;
       }
@@ -1438,21 +1460,42 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     return task;
   };
   const scheduleNoteSave = (text: string) => {
+    noteDraftRef.current = text;
+    writeNoteDraft(draftStorageKey, savedNote.current, text);
     clearTimeout(noteTimer.current);
+    if (noteConflict !== null) return;
     setNoteState("saving");
     noteTimer.current = setTimeout(() => { void flushNoteDraft(); }, 600);
   };
-  // NOTE-07: the desktop shell asks for live drafts before quitting. Flush the
-  // note immediately, then acknowledge so shutdown can proceed in order.
-  useEffect(() => {
-    const dispose = api.onFlushDrafts?.(() => {
-      void (async () => {
-        clearTimeout(noteTimer.current);
-        try { await flushNoteDraft(); } finally { api.draftsFlushed?.(); }
-      })();
-    });
-    return () => { dispose?.(); };
-  }, [paper.id]);
+  useEffect(() => api.onFlushDrafts?.(async () => { await flushNoteDraft(); }), [paper.id]);
+
+  const acceptAppendedNote = (fresh: Paper) => {
+    const notes = fresh.notes ?? "";
+    if (noteDraftRef.current === savedNote.current) {
+      setNoteDraft(notes);
+      noteDraftRef.current = notes;
+      savedNote.current = notes;
+      setNoteState("saved");
+    } else {
+      setNoteConflict(notes);
+      setNoteState("error");
+    }
+    noteRevision.current = Number(fresh.updated_at) || noteRevision.current;
+    onChanged(fresh);
+  };
+
+  const noteConflictActions = noteConflict !== null && <div className="note-conflict">
+    <details open><summary>库中笔记已更新</summary><pre>{noteConflict || "（空笔记）"}</pre></details>
+    <button className="btn tiny" onClick={() => {
+      savedNote.current = noteConflict;
+      noteDraftRef.current = noteConflict;
+      setNoteDraft(noteConflict);
+      writeNoteDraft(draftStorageKey, noteConflict, noteConflict);
+      setNoteConflict(null);
+      setNoteState("idle");
+    }}>采用库中笔记</button>
+    <button className="btn tiny" onClick={() => void flushNoteDraft(noteConflict)}>用我的草稿覆盖</button>
+  </div>;
   const insertNoteText = (text: string) => {
     const area = noteArea.current;
     const start = area?.selectionStart ?? noteDraft.length;
@@ -1610,8 +1653,9 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
 
   const generateDigest = async (force = false) => {    setDigestBusy(true); setAiError(null);
     try {
-      const result = await api.aiDigest(paper.id, source?.versionId, force);
-      setDigest(result);
+      const versionId = source?.versionId;
+      const result = await api.aiDigest(paper.id, versionId, force);
+      setDigest({ ...result, version_id: result.version_id ?? versionId });
       onToast(force ? "结构化导读已重新生成" : "结构化导读已生成并缓存");
     } catch (e) {
       setAiError(String((e as Error).message || e));
@@ -1750,12 +1794,9 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     const comment = annotation.comment.trim();
     const block = `\n> ${quote} [p.${page}](#p-${page})\n${comment ? `- 批注：${comment}\n` : ""}`;
     try {
-      await flushNoteDraft();
+      if (!await flushNoteDraft()) return;
       const fresh = await api.appendNote(paper.id, block);
-      noteRevision.current = Number(fresh.updated_at) || noteRevision.current;
-      const notes = fresh.notes ?? "";
-      setNoteDraft(notes); noteDraftRef.current = notes; savedNote.current = notes; setNoteState("saved");
-      onChanged(fresh);
+      acceptAppendedNote(fresh);
       onToast("已插入精读笔记");
     } catch (e) {
       onToast(`插入笔记失败：${(e as Error).message}`);
@@ -1845,6 +1886,31 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     chooseActive("translated");
   };
 
+  const goToAnnotation = async (annotation: Annotation) => {
+    const target = (annotation.source_page ?? annotation.page) + 1;
+    const fraction = annotation.rects[0]?.y ?? 0;
+    if (annotation.version_kind === "source") {
+      if (annotation.version_id && annotation.version_id !== source?.versionId) {
+        await chooseSource(annotation.version_id, target, fraction);
+        return;
+      }
+      setMode("source");
+      chooseActive("source");
+      jumpTo(target, fraction);
+      return;
+    }
+    const version = translatedVersions.find((item) => item.id === (annotation.version_id ?? translatedVersion?.id));
+    if (!version) return;
+    if (version.source_version_id && version.source_version_id !== source?.versionId) {
+      if (!await chooseSource(version.source_version_id, target, fraction)) return;
+    }
+    if (version.id !== translatedVersion?.id) chooseTranslatedVersion(version.id);
+    remember(target, fraction);
+    setMode("translated");
+    chooseActive("translated");
+    if (version.id === translatedVersion?.id) goToTranslated(target, fraction);
+  };
+
   const copyAnswer = async (text: string) => {
     try { await navigator.clipboard.writeText(text); onToast("回答已复制"); } catch { onToast("复制失败"); }
   };
@@ -1852,12 +1918,10 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     try {
       // NOTE-01/07: revision-checked flush before append_note so the appended
       // content cannot be overwritten by a later stale autosave.
-      await flushNoteDraft();
+      if (!await flushNoteDraft()) return;
       const fresh = await api.appendNote(paper.id, `AI 阅读记录\n${text}\n\n原文依据：${sources.map((item) => `[${item.n}] 第 ${item.page + 1} 页 ${item.text}`).join("\n")}`);
-      noteRevision.current = Number(fresh.updated_at) || noteRevision.current;
-      const notes = fresh.notes || "";
-      setNoteDraft(notes); noteDraftRef.current = notes; savedNote.current = notes; setNoteState("saved");
-      onChanged(fresh); onToast("回答已保存到笔记");
+      acceptAppendedNote(fresh);
+      onToast("回答已保存到笔记");
     } catch (e) { onToast((e as Error).message); }
   };
   const exportAnswer = async (text: string, sources: Source[]) => {
@@ -1969,6 +2033,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
             <h3>整篇阅读笔记</h3>
             <span className={`note-state ${noteState}`} role="status">{noteState === "saving" ? "保存中…" : noteState === "saved" ? "已保存" : noteState === "error" ? "保存失败" : "600ms 自动保存"}</span>
           </div>
+          {noteConflictActions}
           <div className="note-tools">
             <button className="btn tiny" onClick={applyNoteTemplate}>+ 套用精读模板</button>
             <button className="btn tiny" onClick={() => insertNoteText(`[p.${page}]`)}>+ 引用当前页 p.{page}</button>
@@ -1995,7 +2060,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
           <button className={navTab ? "icon-btn on" : "icon-btn"} aria-label="目录与页面导航" aria-pressed={!!navTab} title="目录大纲 / 页面缩略图 / 图表画廊" onClick={() => setNavTab(navTab ? null : "outline")}><ListTree size={16} /></button>
           <div className="reader-title" title={paper.title}>{paper.title}</div>
           {sourceVersions.length > 1 && <select className="select compact" aria-label="原文附件" value={source.versionId} onChange={(event) => chooseSource(event.target.value)}>
-            {sourceVersions.map((version, index) => <option key={version.id} value={version.id}>{files.find((file) => file.version_id === version.id)?.title || `PDF ${index + 1}`}{index === 0 ? "（主文档）" : ""}</option>)}
+            {sourceVersions.map((version, index) => <option key={version.id} value={version.id} disabled={version.available === false}>{files.find((file) => file.version_id === version.id)?.title || `PDF ${index + 1}`}{version.historical ? (version.available === false ? "（历史版本，原件缺失）" : "（历史版本）") : index === 0 ? "（主文档）" : ""}</option>)}
           </select>}
           {translatedForSource.length > 1 && <select className="select compact" aria-label="译文版本" value={translatedVersion?.id} onChange={(event) => chooseTranslatedVersion(event.target.value)}>
             {translatedForSource.map((version, index) => <option key={version.id} value={version.id}>{`译文 ${index + 1}${index === 0 ? "（最新）" : ""} · ${new Date(version.created_at).toLocaleDateString()}`}</option>)}
@@ -2123,7 +2188,9 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
           const translatedNav = activeSide === "translated" && !!translatedVersion;
           const navPages = translatedNav ? translatedVersion.pages : source.pages;
           const navCurrent = translatedNav ? (toTranslatedPage(page) ?? 1) : page;
-          return <ReaderNav pane={activeSide === "translated" ? transApi : sourceApi} pages={navPages} current={navCurrent} versionKey={`${activeSide}:${activeSide === "translated" ? translated?.versionId ?? "" : source.versionId}`} onJump={(target, fraction) => jumpTo(translatedNav ? sourcePageForTranslated(pageMapRef.current, target - 1) + 1 : target, fraction)}
+          const navPageLabel = translatedNav ? (target: number) => sourcePageForTranslated(pageMapRef.current, target - 1) + 1 : undefined;
+          return <ReaderNav pane={activeSide === "translated" ? transApi : sourceApi} pages={navPages} current={navCurrent} versionKey={`${activeSide}:${activeSide === "translated" ? translated?.versionId ?? "" : source.versionId}`} pageLabel={navPageLabel} onJump={(target, fraction) => jumpTo(navPageLabel?.(target) ?? target, fraction)}
+          onJumpAnnotation={(annotation) => void goToAnnotation(annotation)}
           onPin={(target, fraction, src) => setPinned({ page: target, fraction, src, x: Math.max(20, window.innerWidth - 360), y: Math.max(80, window.innerHeight - 280), side: activeSide })}
           annotations={annotations}
           onInsertNote={(annotation) => void insertAnnotationNote(annotation)}
@@ -2332,6 +2399,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
                       {noteState === "saving" ? "保存中…" : noteState === "saved" ? "已保存" : noteState === "error" ? "保存失败" : "600ms 自动保存"}
                     </span>
                   </div>
+                  {noteConflictActions}
                   <div className="note-tools">
                     <button className="btn tiny" onClick={applyNoteTemplate}>+ 套用精读模板</button>
                     <button className="btn tiny" onClick={() => insertNoteText(`[p.${page}]`)}>+ 引用当前页 p.{page}</button>
@@ -2372,13 +2440,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
                     )}
                     <div className="note-meta">
                       <span>第 {annotation.page + 1} 页</span>
-                      <button className="link" onClick={() => {
-                        if (annotation.version_kind === "source" && annotation.version_id && annotation.version_id !== source.versionId) { void chooseSource(annotation.version_id, annotation.page + 1, annotation.rects[0]?.y ?? 0); return; }
-                        remember(annotation.page + 1, annotation.rects[0]?.y ?? 0);
-                        setMode(annotation.version_kind === "translated" ? "translated" : "source");
-                        if (annotation.version_kind === "translated") goToTranslated(annotation.page + 1, annotation.rects[0]?.y ?? 0);
-                        else sourceApi.current?.goTo(annotation.page + 1, annotation.rects[0]?.y ?? 0);
-                      }}>跳转</button>
+                      <button className="link" onClick={() => void goToAnnotation(annotation)}>跳转</button>
                       <button className="link danger" onClick={() => api.deleteAnnotation(annotation.id).then(reloadAnnotations)}>删除</button>
                     </div>
                   </div>

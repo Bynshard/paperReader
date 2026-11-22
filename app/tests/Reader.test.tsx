@@ -1,11 +1,11 @@
 import { useEffect } from 'react';
 import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import Reader, {claimVerdictLabel, pickReferenceBlock} from '../src/Reader';
+import Reader, {claimVerdictLabel, pickReferenceBlock, readNoteDraft, writeNoteDraft} from '../src/Reader';
 import ReaderNav from '../src/ReaderNav';
 import { getRectOverlapArea } from '../src/popoverPosition';
 import type { Paper } from '../src/types';
-const {mocks, panes}=vi.hoisted(()=>({mocks:{pdf:vi.fn(),annotations:vi.fn(),zoteroFiles:vi.fn(),addAnnotation:vi.fn(),setBlocks:vi.fn(),textStatus:vi.fn(),blocks:vi.fn(),aiRun:vi.fn(),aiHistory:vi.fn(),listJobs:vi.fn(),aiPreferences:vi.fn(),aiAction:vi.fn(),startTranslate:vi.fn(),onEvent:vi.fn(),setReadingPosition:vi.fn(),translateText:vi.fn(),quickExplain:vi.fn(),updatePaper:vi.fn(),updateAnnotation:vi.fn(),saveText:vi.fn(),deleteAnnotation:vi.fn(),aiDigest:vi.fn(),searchBlocks:vi.fn(),claimVerify:vi.fn(),exportPdf:vi.fn(),revealVersion:vi.fn(),appendNote:vi.fn(),exportAnnotatedPdf:vi.fn(),translationAction:vi.fn(),getPaper:vi.fn(),onFlushDrafts:vi.fn(),draftsFlushed:vi.fn()},panes:{current:{} as Record<string,any>}}));
+const {mocks, panes}=vi.hoisted(()=>({mocks:{pdf:vi.fn(),annotations:vi.fn(),zoteroFiles:vi.fn(),addAnnotation:vi.fn(),setBlocks:vi.fn(),textStatus:vi.fn(),blocks:vi.fn(),aiRun:vi.fn(),aiHistory:vi.fn(),listJobs:vi.fn(),aiPreferences:vi.fn(),aiAction:vi.fn(),startTranslate:vi.fn(),onEvent:vi.fn(),setReadingPosition:vi.fn(),translateText:vi.fn(),quickExplain:vi.fn(),updatePaper:vi.fn(),updateAnnotation:vi.fn(),saveText:vi.fn(),deleteAnnotation:vi.fn(),aiDigest:vi.fn(),searchBlocks:vi.fn(),claimVerify:vi.fn(),exportPdf:vi.fn(),revealVersion:vi.fn(),appendNote:vi.fn(),exportAnnotatedPdf:vi.fn(),translationAction:vi.fn(),getPaper:vi.fn(),onFlushDrafts:vi.fn()},panes:{current:{} as Record<string,any>}}));
 const {ids}=vi.hoisted(()=>({ids:{n:0}}));
 vi.mock('../src/api',()=>({api:mocks,newRequestId:()=>`req-test-${++ids.n}`}));
 vi.mock('../src/PdfPane',()=>({default:(props:any)=>{
@@ -25,7 +25,8 @@ beforeEach(()=>{
   mocks.translateText.mockResolvedValue({text:'译文内容'});mocks.quickExplain.mockResolvedValue({answer:'释义内容',sources:[]});
   mocks.updatePaper.mockImplementation(async(_id:string,fields:Record<string,unknown>)=>({...paper,notes:String(fields.notes??paper.notes),updated_at:paper.updated_at+1}));
   mocks.getPaper.mockImplementation(async()=>({...paper,updated_at:paper.updated_at+1}));
-  mocks.onFlushDrafts.mockReturnValue(()=>undefined);mocks.draftsFlushed.mockImplementation(()=>undefined);
+  mocks.onFlushDrafts.mockReturnValue(()=>undefined);
+  localStorage.removeItem('moonlight-note-draft:paper');
   mocks.updateAnnotation.mockResolvedValue({});mocks.saveText.mockResolvedValue({saved:true});mocks.deleteAnnotation.mockResolvedValue({});
   mocks.aiDigest.mockResolvedValue({markdown:'## 一句话总结\n用缓存层解决显存瓶颈 [p.2]',generated_at:1,model:'test'});
   mocks.searchBlocks.mockResolvedValue([]);mocks.claimVerify.mockResolvedValue({verdict:'supported',answer:'原文支持该说法 [1]。',sources:[]});
@@ -283,7 +284,7 @@ describe('reader regression',()=>{
       fireEvent.change(editor,{target:{value:'# 结论\n值得复现'}});
       expect(mocks.updatePaper).not.toHaveBeenCalled();
       await act(async()=>{await vi.advanceTimersByTimeAsync(650);});
-      expect(mocks.updatePaper).toHaveBeenCalledWith('paper',{notes:'# 结论\n值得复现'},0);
+      expect(mocks.updatePaper).toHaveBeenCalledWith('paper',{notes:'# 结论\n值得复现'},0,'');
     } finally { vi.useRealTimers(); }
     expect(await screen.findByText('已保存')).toBeTruthy();
   });
@@ -784,7 +785,7 @@ describe('repository review fixes: reader / notes / tablet',()=>{
     expect(toast.mock.calls.some(([message])=>String(message).includes('OCR 失败'))).toBe(false);
   });
 
-  it('NOTE-01: autosave carries expected_updated_at and reloads the newer note on conflict',async()=>{
+  it('NOTE-01: autosave compares the note base and preserves a draft on conflict',async()=>{
     mocks.updatePaper.mockRejectedValueOnce(new Error('内容已在其他窗口更新，已保留最新版本，请重新编辑'));
     mocks.getPaper.mockResolvedValueOnce({...paper,notes:'远端最新笔记',updated_at:41});
     const toast=vi.fn();
@@ -793,7 +794,7 @@ describe('repository review fixes: reader / notes / tablet',()=>{
     fireEvent.click(screen.getByText('笔记'));
     const editor=screen.getByLabelText('整篇阅读笔记') as HTMLTextAreaElement;
     fireEvent.change(editor,{target:{value:'我本地的旧草稿'}});
-    await waitFor(()=>expect(mocks.updatePaper).toHaveBeenCalledWith('paper',{notes:'我本地的旧草稿'},0),{timeout:2500});
+    await waitFor(()=>expect(mocks.updatePaper).toHaveBeenCalledWith('paper',{notes:'我本地的旧草稿'},0,'旧笔记'),{timeout:2500});
     await waitFor(()=>expect(mocks.getPaper).toHaveBeenCalledWith('paper'),{timeout:2500});
     // DS-02: a real concurrent note edit never replaces the local draft; the
     // editor keeps what the user typed and the conflict is surfaced.
@@ -801,15 +802,14 @@ describe('repository review fixes: reader / notes / tablet',()=>{
     expect((screen.getByLabelText('整篇阅读笔记') as HTMLTextAreaElement).value).toBe('我本地的旧草稿');
   });
 
-  it('NOTE-07: flushes the live note draft on onFlushDrafts and then calls draftsFlushed',async()=>{
+  it('NOTE-07: waits for the live note write in its flush callback',async()=>{
     let flush:()=>void=()=>undefined;
     mocks.onFlushDrafts.mockImplementation((callback:()=>void)=>{flush=callback;return()=>undefined;});
     mount();await screen.findByText('select source');
     fireEvent.click(screen.getByText('笔记'));
     fireEvent.change(screen.getByLabelText('整篇阅读笔记'),{target:{value:'退出前最后一段'}});
     act(()=>{flush();});
-    await waitFor(()=>expect(mocks.updatePaper).toHaveBeenCalledWith('paper',{notes:'退出前最后一段'},0));
-    await waitFor(()=>expect(mocks.draftsFlushed).toHaveBeenCalled());
+    await waitFor(()=>expect(mocks.updatePaper).toHaveBeenCalledWith('paper',{notes:'退出前最后一段'},0,''));
   });
 
   it('NOTE-06: exports the currently viewed translated version with annotations',async()=>{
@@ -875,8 +875,24 @@ describe('repository review fixes: reader / notes / tablet',()=>{
       expect(rows.length).toBe(3);
       return Array.from(rows) as HTMLElement[];
     },{timeout:3000});
-    expect(thumbs.every((thumb)=>thumb.getAttribute('aria-label')?.match(/第 [1-3] 页/))).toBe(true);
+    expect(thumbs.map((thumb)=>thumb.getAttribute('aria-label'))).toEqual(['跳转到第 4 页','跳转到第 5 页','跳转到第 6 页']);
     fireEvent.click(thumbs[1]);
     await waitFor(()=>expect(panes.current.sourceApi.goTo).toHaveBeenLastCalledWith(5,0,undefined));
+  });
+
+  it('R-01: one tab saving its draft never clears another tab’s draft',()=>{
+    localStorage.clear();
+    const key='moonlight-note-draft:shared-paper';
+    writeNoteDraft(key,'Common saved note','Draft from first browser tab','tab-a');
+    writeNoteDraft(key,'Common saved note','Different draft from second tab','tab-b');
+    // B succeeds and clears only its own entry.
+    writeNoteDraft(key,'Common saved note','Common saved note','tab-b');
+    expect(readNoteDraft(key,'tab-a')?.text).toBe('Draft from first browser tab');
+    // A reopened in a fresh tab still recovers the orphaned draft.
+    expect(readNoteDraft(key,'tab-new')?.text).toBe('Draft from first browser tab');
+    // A's own successful save removes its entry without touching others.
+    writeNoteDraft(key,'Common saved note','Common saved note','tab-a');
+    expect(readNoteDraft(key,'tab-new')).toBeNull();
+    localStorage.clear();
   });
 });

@@ -55,33 +55,29 @@ const pending = new Map();
 /**
  * NOTE-07: before the window closes or the app quits, ask the renderer to flush
  * its pending note draft (`app:flush-drafts`) and wait for
- * `app:drafts-flushed`, capped at 1500 ms so a hung renderer can never block
- * quitting.  The promise is shared: window close and app quit both await the
- * same flush instead of racing two requests.
+ * `app:drafts-flushed` from all mounted readers. Draft recovery remains
+ * available if a hung renderer reaches the timeout.
  */
 let rendererFlushPromise = null;
+let rendererFlushRequest = 0;
 function flushRendererDrafts() {
   if (rendererFlushPromise) return rendererFlushPromise;
   const contents = win && !win.isDestroyed() ? win.webContents : null;
   if (!contents || contents.isDestroyed()) return Promise.resolve(false);
+  const request = ++rendererFlushRequest;
   rendererFlushPromise = new Promise((resolve) => {
-    let settled = false;
-    let acknowledged = false;
     const finish = (flushed) => {
-      if (settled) return;
-      settled = true;
       clearTimeout(timer);
       ipcMain.removeListener('app:drafts-flushed', onFlushed);
       resolve(flushed);
     };
-    // DS-03: clean tabs acknowledge immediately; the active tab may still be
-    // waiting on a delayed save.  A first ack must NOT short-circuit shutdown.
-    // Wait the whole grace window so every reader's flush can land.
-    const onFlushed = () => { acknowledged = true; };
-    const timer = setTimeout(() => finish(acknowledged), 1500);
+    const onFlushed = (event, reply) => {
+      if (event.sender === contents && reply === request) finish(true);
+    };
+    const timer = setTimeout(() => finish(false), 5000);
     ipcMain.on('app:drafts-flushed', onFlushed);
     try {
-      contents.send('app:flush-drafts');
+      contents.send('app:flush-drafts', request);
     } catch {
       finish(false);
     }
@@ -301,8 +297,9 @@ function createWindow() {
   win.on("close", (event) => {
     if (!closeFlushed && !shuttingDown) {
       event.preventDefault();
-      closeFlushed = true;
       void flushRendererDrafts().finally(() => {
+        if (closeFlushed) return;
+        closeFlushed = true;
         clearTimeout(stateTimer);
         persistWindowState();
         if (win && !win.isDestroyed()) win.close();
@@ -313,6 +310,7 @@ function createWindow() {
     persistWindowState();
   });
   win.on("closed", () => {
+    rendererFlushPromise = null;
     win = null;
   });
   const devUrl = process.env.VITE_DEV_SERVER_URL;
@@ -643,9 +641,12 @@ app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
 let shuttingDown=false;
+let readyToQuit=false;
 app.on("before-quit",event=>{
+  if(readyToQuit)return;
+  event.preventDefault();
   if(shuttingDown)return;
-  event.preventDefault();shuttingDown=true;
+  shuttingDown=true;
   aiService?.stop();syncSettings?.stop();
   const child=sidecar;
   (async()=>{
@@ -657,6 +658,7 @@ app.on("before-quit",event=>{
       child.stdin.end();
       await new Promise(resolve=>{const timer=setTimeout(()=>{child.kill();resolve();},5000);child.once('exit',()=>{clearTimeout(timer);resolve();});if(child.exitCode!==null){clearTimeout(timer);resolve();}});
     }
+    readyToQuit=true;
     app.quit();
-  })().catch(()=>{child?.kill();app.quit();});
+  })().catch(()=>{child?.kill();readyToQuit=true;app.quit();});
 });

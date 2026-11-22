@@ -1,9 +1,9 @@
 //! WAL-aware immutable backup with checksums. Restore always targets a NEW library.
-use crate::library::{Library,sha256_file};
+use crate::library::{historical_pdf_path,Library,sha256_file};
 use anyhow::{Result,anyhow,ensure};
 use rusqlite::{Connection,backup::Backup,params};
 use serde_json::{json,Value};
-use std::{fs,path::{Path,PathBuf,Component},time::Duration};
+use std::{collections::BTreeMap,fs,path::{Path,Component},time::Duration};
 use uuid::Uuid;
 fn safe_path(p:&str)->bool{!p.is_empty()&&Path::new(p).components().all(|c|matches!(c,Component::Normal(_)))}
 fn copy_tree(source:&Path,dest:&Path)->Result<()> {
@@ -15,36 +15,6 @@ fn copy_tree(source:&Path,dest:&Path)->Result<()> {
     }Ok(())
 }
 
-/// Direct local resources referenced by an HTML snapshot (src/href), used by
-/// backup so two snapshots never collide and unreferenced siblings are omitted.
-fn html_refs(html:&Path)->Vec<(String,PathBuf)> {
-    let Ok(source)=fs::read_to_string(html) else {return Vec::new();};
-    let Ok(re)=regex::Regex::new(r#"(?i)(?:src|href)\s*=\s*["']([^"']+)["']"#) else {return Vec::new();};
-    let Some(parent)=html.parent() else {return Vec::new();};
-    let mut out=Vec::new();
-    for capture in re.captures_iter(&source) {
-        let raw=capture[1].trim();
-        if raw.is_empty()||raw.starts_with(['#','h','d','/']) {continue;} // http/data/root-relative
-        let clean=raw.split(['?','#']).next().unwrap_or(raw).replace('\\',"/");
-        let candidate=parent.join(&clean);
-        if candidate.is_file()&&!out.iter().any(|(name,_)|name==&clean) {out.push((clean,candidate));}
-    }
-    out
-}
-fn copy_html_with_refs(html:&Path,dest_dir:&Path,main_name:&str)->Result<()> {
-    fs::create_dir_all(dest_dir)?;
-    fs::copy(html,dest_dir.join(main_name))?;
-    let Some(parent)=html.parent() else {return Ok(());};
-    for (relative,source) in html_refs(html) {
-        let target=dest_dir.join(&relative);
-        if let Some(dir)=target.parent(){fs::create_dir_all(dir)?;}
-        // Keep the resource at its original relative path inside the snapshot.
-        let _=parent;
-        fs::copy(&source,&target)?;
-    }
-    Ok(())
-}
-
 fn manifest(root:&Path,dir:&Path,files:&mut Vec<Value>)->Result<()> {
     for item in fs::read_dir(dir)?{let item=item?;let ty=item.file_type()?;ensure!(!ty.is_symlink(),"备份中不允许符号链接");
         if ty.is_dir(){manifest(root,&item.path(),files)?;}else if ty.is_file(){
@@ -54,8 +24,19 @@ fn manifest(root:&Path,dir:&Path,files:&mut Vec<Value>)->Result<()> {
         }
     }Ok(())
 }
+fn attachment_paths(conn: &Connection) -> Result<BTreeMap<String, Option<String>>> {
+    let mut query=conn.prepare("SELECT rel_path,NULL FROM zotero_files WHERE rel_path IS NOT NULL AND status IN ('copied','linked') UNION ALL SELECT rel_path,sha256 FROM versions")?;
+    let rows=query.query_map([],|row| Ok((row.get(0)?,row.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<BTreeMap<_,_>>>()?)
+}
+
+fn is_historical(rel:&str, sha:Option<&str>)->bool {
+    sha.is_some_and(|sha| rel==historical_pdf_path(sha))
+}
+
 pub fn create(lib:&Library,parent:&Path)->Result<Value>{
     let _pin=lib.maintenance.lock().unwrap();
+    ensure!(!crate::sync::status(lib)?["running"].as_bool().unwrap_or(false),"请先等待同步结束后备份");
     fs::create_dir_all(parent)?;
     ensure!(!parent.canonicalize()?.starts_with(lib.root().canonicalize()?),"请选择论文库以外的备份目录");
     let id=Uuid::new_v4().to_string();let temp=parent.join(format!(".moonlight-backup-{id}.partial"));let dest=parent.join(format!("MoonlightBackup-{id}"));
@@ -65,28 +46,26 @@ pub fn create(lib:&Library,parent:&Path)->Result<Value>{
         {let source=Connection::open_with_flags(lib.root().join("library.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;Backup::new(&source,&mut snapshot)?.run_to_completion(256,Duration::from_millis(2),None)?;}
         let active:i64=snapshot.query_row("SELECT count(*) FROM jobs WHERE status NOT IN ('completed','failed','cancelled')",[],|r|r.get(0))?;
         ensure!(active==0,"请先停止或等待翻译任务完成后备份");
-        let paths:Vec<String>={let mut st=snapshot.prepare("SELECT rel_path FROM versions UNION SELECT rel_path FROM zotero_files WHERE rel_path IS NOT NULL AND status IN ('copied','linked')")?;let rows=st.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;rows};
-        for rel in paths{
+        for (rel, sha) in attachment_paths(&snapshot)? {
             let source=if Path::new(&rel).is_absolute(){Path::new(&rel).to_path_buf()}else{ensure!(safe_path(&rel),"非法附件路径");lib.root().join(&rel)};
+            if !source.is_file() && is_historical(&rel, sha.as_deref()) { continue; }
             ensure!(source.is_file(),"备份失败，缺少附件：{}",source.display());
-            let is_html=source.extension().is_some_and(|e|e.eq_ignore_ascii_case("html"));
+            let html=crate::snapshot::is_html(&source).then(|| crate::snapshot::Snapshot::read(&source)).transpose()?;
             let name=source.file_name().ok_or_else(||anyhow!("附件缺少文件名"))?.to_string_lossy().to_string();
             let new_rel=if Path::new(&rel).is_absolute(){
-                if is_html {
-                    // DS-06: include the source identity in the directory so two
-                    // snapshots with equal HTML but different images never merge.
-                    format!("files/linked-{}/{name}",crate::library::sha256_bytes(source.to_string_lossy().as_bytes()))
+                if let Some(html)=&html {
+                    format!("files/zotero-{}/{name}",html.hash()?)
                 } else {
                     format!("files/linked-{}.{}",sha256_file(&source)?,source.extension().and_then(|e|e.to_str()).filter(|e|e.len()<=12&&e.chars().all(|c|c.is_ascii_alphanumeric())).unwrap_or("bin"))
                 }
             }else{rel.clone()};
             let target=temp.join(&new_rel);fs::create_dir_all(target.parent().unwrap())?;
-            if is_html {
-                // BACKUP-01/DS-06: copy only the resources the HTML references,
-                // keeping their relative paths inside a per-snapshot directory.
-                copy_html_with_refs(&source,target.parent().unwrap(),&name)?;
+            if let Some(html)=html {
+                html.copy_to(target.parent().unwrap())?;
             } else {
                 fs::copy(&source,&target)?;
+                ensure!(sha.as_deref().is_none_or(|sha| sha256_file(&target).ok().as_deref()==Some(sha)),
+                    "备份失败，PDF 内容与题录登记不符：{}，请重新导入原始附件",source.display());
             }
             if new_rel!=rel{
                 snapshot.execute("UPDATE versions SET rel_path=? WHERE rel_path=?",params![new_rel,rel])?;
@@ -96,7 +75,20 @@ pub fn create(lib:&Library,parent:&Path)->Result<Value>{
         let archives=lib.root().join("imports");if archives.exists(){copy_tree(&archives,&temp.join("imports"))?;}
         // DS-13: preserve the sync work state (seen commits + conflict objects)
         // so a restore does not replay already-merged commits or lose blobs.
-        let sync_state=lib.root().join(".sync");if sync_state.is_dir(){copy_tree(&sync_state,&temp.join(".sync"))?;}
+        // R-05: do NOT copy the whole sync cache — it can still contain bytes of
+        // permanently deleted papers.  Only unresolved file-conflict objects are
+        // needed to make `resolve(remote)` work after a restore.
+        let conflicts={let mut stmt=snapshot.prepare("SELECT target,key,remote FROM sync_conflicts")?;let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;rows};
+        for (target,key,remote) in conflicts {
+            if !key.starts_with("file:") {continue;}
+            let Ok(remote)=serde_json::from_str::<Value>(&remote) else {continue;};
+            let Some(hash)=remote["hash"].as_str().filter(|hash|hash.len()==64&&hash.chars().all(|c|c.is_ascii_hexdigit())) else {continue;};
+            let from=lib.root().join(".sync").join(&target).join("objects").join(&hash[..2]).join(hash);
+            if !from.is_file() {continue;}
+            let to=temp.join(".sync").join(&target).join("objects").join(&hash[..2]).join(hash);
+            fs::create_dir_all(to.parent().unwrap())?;
+            fs::copy(&from,&to)?;
+        }
         snapshot.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;drop(snapshot);
         let mut files=vec![];manifest(&temp,&temp,&mut files)?;
         let count=files.len();fs::write(temp.join("manifest.json"),serde_json::to_vec_pretty(&json!({"format":"moonlight-backup-v1","files":files}))?)?;
@@ -119,15 +111,23 @@ pub fn restore(source:&Path,parent:&Path)->Result<Value>{
             let target=temp.join(rel);fs::create_dir_all(target.parent().unwrap())?;fs::copy(src,&target)?;
             ensure!(sha256_file(&target)?==row["sha256"].as_str().unwrap_or(""),"恢复文件校验失败：{rel}");
         }
+        // The original library may still be syncing, so a restored copy
+        // continues the saved history under its own device identity.
+        let device=temp.join(".sync/device-id");
+        if device.is_file() {fs::remove_file(device)?;}
         let conn=Connection::open(temp.join("library.db"))?;
         let check:String=conn.query_row("PRAGMA integrity_check",[],|r|r.get(0))?;ensure!(check=="ok","数据库完整性校验失败");
         // DS-13: the backup now carries `.sync` state/blobs, so keep the seen
         // cursors.  Clearing them replayed old commits and manufactured ghost
         // conflicts whose "remote" side was stale content.
         let fk=conn.prepare("PRAGMA foreign_key_check")?.exists([])?;ensure!(!fk,"数据库关系校验失败");
-        {let mut st=conn.prepare("SELECT rel_path FROM versions UNION SELECT rel_path FROM zotero_files WHERE rel_path IS NOT NULL AND status IN ('copied','linked')")?;
-        let paths=st.query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        for rel in paths{ensure!(safe_path(&rel)&&temp.join(&rel).is_file(),"恢复备份缺少附件或路径非法：{rel}");}}
+        for (rel, sha) in attachment_paths(&conn)? {
+            ensure!(safe_path(&rel),"恢复备份附件路径非法：{rel}");
+            let target=temp.join(&rel);
+            if !target.is_file() && is_historical(&rel, sha.as_deref()) { continue; }
+            ensure!(target.is_file(),"恢复备份缺少附件：{rel}");
+            if let Some(sha)=sha {ensure!(sha256_file(&target)?==sha,"恢复备份 PDF 与登记内容不符：{rel}");}
+        }
         drop(conn);
         // Run normal migrations before exposing the restored library.
         let library=Library::new(&temp)?;drop(library);
@@ -138,6 +138,7 @@ pub fn restore(source:&Path,parent:&Path)->Result<Value>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use uuid::Uuid;
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -195,17 +196,25 @@ mod tests {
     fn restore_preserves_sync_seen_state_and_objects() {
         let root = temp_dir("sync");
         let lib = Library::new(&root.join("library")).unwrap();
-        let object = lib.root().join(".sync/target/objects/ab/abcdef");
+        let hash = format!("ab{}", "b".repeat(62));
+        let object = lib.root().join(format!(".sync/target/objects/ab/{hash}"));
         fs::create_dir_all(object.parent().unwrap()).unwrap();
         fs::write(&object, b"blob").unwrap();
         lib.conn().execute("INSERT INTO sync_seen(target,id,device,sequence) VALUES('target','commit-1','device',1)", []).unwrap();
         lib.conn().execute("INSERT INTO sync_export_revision(target,value) VALUES('target',3)", []).unwrap();
+        lib.conn().execute("INSERT INTO sync_conflicts(id,target,key,base,remote,paths,created_at) VALUES('c1','target','file:files/x.pdf','null',?,'[\"files/x.pdf\"]',0)", params![serde_json::json!({"hash":hash,"bytes":4}).to_string()]).unwrap();
+        // R-05: an orphaned object that no conflict references must not leak into
+        // a new backup after the paper was permanently deleted.
+        let orphan = lib.root().join(format!(".sync/target/objects/ab/{}", "c".repeat(64)));
+        fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+        fs::write(&orphan, b"deleted-pdf-bytes").unwrap();
         let backup = create(&lib, &root.join("backups")).unwrap();
         let restored = restore(Path::new(backup["path"].as_str().unwrap()), &root.join("restored")).unwrap();
         let restored_lib = Library::new(Path::new(restored["path"].as_str().unwrap())).unwrap();
         let seen: i64 = restored_lib.conn().query_row("SELECT COUNT(*) FROM sync_seen WHERE id='commit-1'", [], |r| r.get(0)).unwrap();
         assert_eq!(seen, 1, "restore must not replay already-seen commits");
-        assert!(restored_lib.root().join(".sync/target/objects/ab/abcdef").is_file(), "conflict blobs survive restore");
+        assert!(restored_lib.root().join(format!(".sync/target/objects/ab/{hash}")).is_file(), "conflict blobs survive restore");
+        assert!(!restored_lib.root().join(format!(".sync/target/objects/ab/{}", "c".repeat(64))).exists(), "orphaned deleted bytes must not be backed up");
         let revision: i64 = restored_lib.conn().query_row("SELECT value FROM sync_export_revision WHERE target='target'", [], |r| r.get(0)).unwrap();
         assert_eq!(revision, 3);
         drop(restored_lib);

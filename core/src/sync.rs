@@ -82,6 +82,7 @@ pub fn status(lib:&Library)->Result<Value> {
     Ok(state)
 }
 pub fn start(lib:&Arc<Library>,test:bool)->Result<Value> {
+    let _maintenance=lib.maintenance.lock().unwrap();
     let profile=lib.sync.profile.lock().unwrap().clone().ok_or_else(||anyhow!("请先配置云同步"))?;
     if lib.sync.running.compare_exchange(false,true,Ordering::SeqCst,Ordering::SeqCst).is_err(){return Err(anyhow!("同步正在进行"));}
     lib.sync.cancel.store(false,Ordering::SeqCst);
@@ -132,64 +133,17 @@ fn paths(root:&Path,folder:&Path,out:&mut Vec<String>)->Result<()> {
         if kind.is_dir(){paths(root,&entry.path(),out)?;}else if kind.is_file(){let name=entry.file_name().to_string_lossy().to_string();if name.starts_with(".sync-") && name.ends_with(".tmp"){continue;}out.push(entry.path().strip_prefix(root)?.to_string_lossy().replace('\\',"/"));}
     }Ok(())
 }
-fn copy_tree(source:&Path,dest:&Path)->Result<()> {
-    fs::create_dir_all(dest)?;
-    for entry in fs::read_dir(source)? {
-        let entry=entry?;let kind=entry.file_type()?;
-        if kind.is_symlink(){return Err(anyhow!("附件资源目录不能包含符号链接"));}
-        let target=dest.join(entry.file_name());
-        if kind.is_dir(){copy_tree(&entry.path(),&target)?;}
-        else if kind.is_file(){fs::copy(entry.path(),&target)?;}
-    }Ok(())
-}
-
-/// Direct local resources referenced by an HTML snapshot (`src=` / `href=`).
-fn html_asset_paths(html: &std::path::Path) -> Result<Vec<std::path::PathBuf>> {
-    let source = fs::read_to_string(html).with_context(|| format!("无法读取网页快照：{}", html.display()))?;
-    let parent = html.parent().ok_or_else(|| anyhow!("网页快照缺少父目录"))?;
-    let re = regex::Regex::new(r#"(?i)(?:src|href)\s*=\s*["']([^"']+)["']"#)?;
-    let mut out = Vec::new();
-    for capture in re.captures_iter(&source) {
-        let raw = capture[1].trim();
-        if raw.is_empty() || raw.starts_with('#') || raw.starts_with("data:") || raw.starts_with("http:") || raw.starts_with("https:") || raw.starts_with("//") {
-            continue;
-        }
-        let relative = raw.split(['?', '#']).next().unwrap_or(raw).replace('\\', "/");
-        let candidate = parent.join(&relative);
-        let Ok(candidate) = candidate.canonicalize() else { continue };
-        let Ok(parent_canonical) = parent.canonicalize() else { continue };
-        if candidate.starts_with(&parent_canonical) && candidate.is_file() && !out.contains(&candidate) {
-            out.push(candidate);
-        }
-    }
-    Ok(out)
-}
-
-/// Content-addressed resource root for one HTML snapshot: identical HTML with
-/// different pictures must not share a managed directory (WIDE-02 / DS-06).
-fn snapshot_resource_hash(html: &std::path::Path, assets: &[std::path::PathBuf]) -> Result<String> {
-    let mut entries: Vec<(String, String)> = Vec::new();
-    let main_hash = sha256_file(html)?;
-    entries.push((html.file_name().unwrap_or_default().to_string_lossy().to_string(), main_hash));
-    let parent = html.parent().unwrap_or_else(|| std::path::Path::new("."));
-    for asset in assets {
-        let relative = asset.strip_prefix(parent).unwrap_or(asset).to_string_lossy().replace('\\', "/");
-        entries.push((relative, sha256_file(asset)?));
-    }
-    entries.sort();
-    Ok(crate::library::sha256_bytes(entries.iter().map(|(name, hash)| format!("{name}:{hash}")).collect::<Vec<_>>().join("|").as_bytes()))
-}
-
-fn copy_snapshot(html: &std::path::Path, assets: &[std::path::PathBuf], dest: &std::path::Path) -> Result<()> {
-    fs::create_dir_all(dest)?;
-    let name = html.file_name().ok_or_else(|| anyhow!("网页快照缺少文件名"))?;
-    fs::copy(html, dest.join(name))?;
-    let parent = html.parent().unwrap_or_else(|| std::path::Path::new("."));
-    for asset in assets {
-        let relative = asset.strip_prefix(parent).unwrap_or(asset);
-        let target = dest.join(relative);
-        if let Some(dir) = target.parent() { fs::create_dir_all(dir)?; }
-        fs::copy(asset, &target)?;
+/// R-03: never publish a managed file whose bytes disagree with its version row
+/// (replaced/corrupted local PDF).  Repairing requires the original bytes, so the
+/// honest action is to stop the sync with an actionable error.
+fn verify_managed_sources(lib:&Library)->Result<()> {
+    let rows={let conn=lib.conn();let mut stmt=conn.prepare("SELECT rel_path,sha256 FROM versions WHERE rel_path NOT LIKE '/%' AND rel_path NOT LIKE 'files/legacy-%'")?;let mapped=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;mapped.collect::<rusqlite::Result<Vec<_>>>()?};
+    for (rel,expected) in rows {
+        if !model::safe_path(&rel){return Err(anyhow!("库中有无效附件路径：{rel}"));}
+        let path=lib.root().join(&rel);
+        if !path.is_file(){return Err(anyhow!("托管附件缺失：{rel}。请重新导入原始 PDF 后再同步"));}
+        let actual=sha256_file(&path)?;
+        if actual!=expected {return Err(anyhow!("本机托管 PDF 内容与题录登记不符：{rel}（应为 {expected}，实际 {actual}）。请重新导入原始 PDF 后再同步"));}
     }
     Ok(())
 }
@@ -202,6 +156,12 @@ fn normalize_external(lib:&Library)->Result<()> {
         check_cancel(lib)?;
         if Path::new(&path).is_absolute(){
             let source=Path::new(&path);let sha=sha256_file(source).with_context(||format!("外链 PDF 不可用：{path}"))?;let rel=format!("files/{sha}.pdf");
+            let (pages, text) = if sha != old_sha {
+                let (meta, text) = crate::pdfmeta::inspect(source).with_context(||format!("无法读取更新后的外链 PDF：{path}"))?;
+                (meta.pages, Some(text))
+            } else {
+                (crate::pdfmeta::validate_for_import(source).with_context(||format!("无法读取外链 PDF：{path}"))?, None)
+            };
             let dest=lib.root().join(&rel);
             // Content addressing means the old managed file under a *different*
             // hash can be stale; never trust its presence, verify its bytes.
@@ -218,7 +178,6 @@ fn normalize_external(lib:&Library)->Result<()> {
             // sha, byte length and page count), so rebind the row to the copy
             // instead of only swapping its path.
             let bytes=fs::metadata(&dest)?.len() as i64;
-            let pages=crate::pdfmeta::page_count(&dest).with_context(||format!("无法读取外链 PDF 页数：{path}"))?;
             let conn=lib.conn();let tx=conn.unchecked_transaction()?;
             if old_sha==sha {
                 tx.execute("UPDATE versions SET rel_path=?,sha256=?,bytes=?,pages=? WHERE id=? AND rel_path=?",params![rel,sha,bytes,pages,id,path])?;
@@ -228,11 +187,14 @@ fn normalize_external(lib:&Library)->Result<()> {
                 // old version row (and its annotations/blocks) stays historical;
                 // reusing its id would point old annotations at the new page.
                 let new_id=Uuid::new_v4().to_string();
-                tx.execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,lang,engine,model,created_at,source_version_id,page_map) SELECT ?,paper_id,kind,?,?,?,?,lang,engine,model,?,source_version_id,NULL FROM versions WHERE id=?",params![new_id,sha,rel,pages,bytes,now_ms(),id])?;
-                // Keep the old row's path portable for sync; the old bytes may no
-                // longer exist, so its file is intentionally not published.
-                let old_managed=format!("files/{old_sha}.pdf");
-                let old_rel=if lib.root().join(&old_managed).is_file(){old_managed}else{format!("files/legacy-{old_sha}.pdf")};
+                tx.execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,lang,engine,model,created_at,source_version_id,page_map) SELECT ?,paper_id,kind,?,?,?,?,lang,engine,model,created_at,source_version_id,NULL FROM versions WHERE id=?",params![new_id,sha,rel,pages,bytes,id])?;
+                Library::index_coarse_text(&tx, &paper_id, &new_id, text.as_deref().unwrap_or_default())?;
+                let old_rel=crate::library::historical_pdf_path(&old_sha);
+                let old_managed=lib.root().join(format!("files/{old_sha}.pdf"));
+                let history=lib.root().join(&old_rel);
+                if !history.is_file() && sha256_file(&old_managed).ok().as_deref()==Some(old_sha.as_str()) {
+                    fs::copy(old_managed,history)?;
+                }
                 tx.execute("UPDATE versions SET rel_path=? WHERE id=?",params![old_rel,id])?;
                 tx.execute("UPDATE zotero_files SET version_id=?,rel_path=?,status='copied' WHERE version_id=?",params![new_id,rel,id])?;
                 tx.execute("UPDATE papers SET digest_json=NULL,digest_version_id=NULL WHERE id=? AND digest_version_id=?",params![paper_id,id])?;
@@ -242,16 +204,11 @@ fn normalize_external(lib:&Library)->Result<()> {
     }
     let items={let conn=lib.conn();let mut stmt=conn.prepare("SELECT id,rel_path FROM zotero_files WHERE rel_path LIKE '/%' OR substr(rel_path,2,1)=':' OR substr(rel_path,1,1)=char(92)")?;let items=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;items};
     for (id,path) in items {if Path::new(&path).is_absolute(){check_cancel(lib)?;let source=Path::new(&path);let name=source.file_name().ok_or_else(||anyhow!("invalid linked attachment"))?.to_string_lossy().to_string();
-        let rel=if source.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("html")) {
-            // WIDE-02 retest: identical HTML bytes with different pictures must
-            // get distinct resource roots; copy only referenced resources.
-            let assets=html_asset_paths(source)?;
-            let resource=snapshot_resource_hash(source,&assets)?;
-            let rel=PathBuf::from("files").join(format!("zotero-{resource}")).join(&name);
-            let dest=lib.root().join(&rel);
-            let directory=dest.parent().ok_or_else(||anyhow!("网页快照路径无效"))?;
-            copy_snapshot(source,&assets,directory)?;
-            rel
+        let rel=if crate::snapshot::is_html(source) {
+            let snapshot=crate::snapshot::Snapshot::read(source)?;
+            let directory=PathBuf::from("files").join(format!("zotero-{}",snapshot.hash()?));
+            snapshot.copy_to(&lib.root().join(&directory))?;
+            directory.join(&name)
         } else {
             let sha=sha256_file(source).with_context(||format!("外链附件不可用：{path}"))?;
             let rel=PathBuf::from("files").join(&sha).join(&name);let dest=lib.root().join(&rel);fs::create_dir_all(dest.parent().unwrap())?;
@@ -270,10 +227,17 @@ fn stage_blob(lib:&Library,folder:&Path,file:&File)->Result<()> {
     if sha256_file(&temporary)?!=file.hash {let _=fs::remove_file(temporary);return Err(anyhow!("文件在同步过程中发生变化，请重试"));}
     fs::rename(temporary,dest)?;Ok(())
 }
-fn ensure_blob(lib:&Library,remote:&Remote,folder:&Path,file:&File)->Result<PathBuf> {
+fn blob_is_intact(path:&Path,file:&File)->bool {
+    fs::metadata(path).ok().is_some_and(|meta|meta.len()==file.bytes)
+        && sha256_file(path).ok().as_deref()==Some(file.hash.as_str())
+}
+fn ensure_blob(remote:&Remote,folder:&Path,file:&File,cancel:&AtomicBool)->Result<PathBuf> {
     if file.hash.len()!=64 || !file.hash.chars().all(|c|c.is_ascii_hexdigit()) || !model::safe_path(&file.path){return Err(anyhow!("无效的远端文件清单"));}
     let cache=folder.join("objects");fs::create_dir_all(&cache)?;let dest=cache.join(&file.hash);
-    if !dest.exists(){let tmp=cache.join(format!("{}.part",file.hash));remote.download(&format!("objects/{}/{}",&file.hash[..2],file.hash),&tmp,&lib.sync.cancel)?;
+    // R-03: a cached object is untrusted input; discard corrupted bytes instead
+    // of materializing them into the library.
+    if dest.is_file() && !blob_is_intact(&dest,file) {let _=fs::remove_file(&dest);}
+    if !dest.exists(){let tmp=cache.join(format!("{}.part",file.hash));remote.download(&format!("objects/{}/{}",&file.hash[..2],file.hash),&tmp,cancel)?;
         if fs::metadata(&tmp)?.len()!=file.bytes || sha256_file(&tmp)?!=file.hash {let _=fs::remove_file(tmp);return Err(anyhow!("远端附件校验失败，未覆盖本地文件"));}fs::rename(tmp,&dest)?;
     }Ok(dest)
 }
@@ -330,7 +294,7 @@ fn cleanup_orphans(lib:&Library,target:&str)->Result<Vec<String>> {
     Ok(removed)
 }
 fn pull_file(lib:&Library,p:&Profile,remote:&Remote,folder:&Path,id:&str,file:&File)->Result<()> {
-    let blob=ensure_blob(lib,remote,folder,file)?;let target=p.target_id();let dest=checked_path(lib.root(),&file.path)?;
+    let blob=ensure_blob(remote,folder,file,&lib.sync.cancel)?;let target=p.target_id();let dest=checked_path(lib.root(),&file.path)?;
     let local=if dest.exists(){let(h,b)=cached_hash(lib,&file.path)?;json!({"hash":h,"bytes":b})}else{Value::Null};
     let baseline=lib.conn().query_row("SELECT hash,bytes FROM sync_blob_base WHERE target=? AND path=?",params![target,file.path],|r|Ok(json!({"hash":r.get::<_,String>(0)?,"bytes":r.get::<_,i64>(1)?}))).optional()?.unwrap_or(Value::Null);
     let incoming=json!({"hash":file.hash,"bytes":file.bytes});
@@ -413,8 +377,13 @@ fn run(lib:&Library,p:&Profile)->Result<Value> {
     }
     // WIDE-01: deletion commits remove the paper row but never the content the
     // peer had already published. Reclaim managed blobs that lost their row.
-    phase(lib,"清理无引用的托管文件");let cleaned=cleanup_orphans(lib,&target)?;
-    phase(lib,"准备本地变更");normalize_external(lib)?;check_cancel(lib)?;
+    let cleaned = {
+        let _maintenance = lib.maintenance.lock().unwrap();
+        phase(lib,"清理无引用的托管文件");
+        let cleaned=cleanup_orphans(lib,&target)?;
+        phase(lib,"准备本地变更");normalize_external(lib)?;verify_managed_sources(lib)?;check_cancel(lib)?;
+        cleaned
+    };
     // A separate read transaction gives a coherent WAL view without copying
     // the DB or holding the UI connection's mutex throughout export.
     let source=Connection::open_with_flags(lib.root().join("library.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -450,9 +419,18 @@ fn run(lib:&Library,p:&Profile)->Result<Value> {
     let cache={let mut stmt=source.prepare("SELECT path,bytes,modified,hash FROM sync_file_cache")?;let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,(r.get::<_,i64>(1)? as u64,r.get::<_,String>(2)?,r.get::<_,String>(3)?))))?.collect::<rusqlite::Result<BTreeMap<_,_>>>()?;rows};
     let prior_files={let mut stmt=source.prepare("SELECT path,hash FROM sync_blob_base WHERE target=?")?;let rows=stmt.query_map([&target],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<BTreeMap<_,_>>>()?;rows};
     let blocked_files={let mut stmt=source.prepare("SELECT key FROM sync_conflicts WHERE target=? AND key LIKE 'file:%'")?;let rows=stmt.query_map([&target],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;rows};
+    // R-03: a managed file whose bytes no longer match the version row must not
+    // be published as that row's content.  Verify every registered path before
+    // a commit can be built.
+    let registered={let mut stmt=source.prepare("SELECT rel_path,sha256 FROM versions WHERE rel_path NOT LIKE '/%'")?;let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<BTreeMap<_,_>>>()?;rows};
     let mut cache_updates=vec![];
     let mut files=vec![];
-    for path in local_paths {check_cancel(lib)?;if blocked_files.contains(&format!("file:{path}")){continue;}let(hash,bytes,modified,changed)=inspect_file(lib.root(),&path,cache.get(&path))?;
+    for path in local_paths {check_cancel(lib)?;if blocked_files.contains(&format!("file:{path}")){continue;}let(mut hash,bytes,modified,changed)=inspect_file(lib.root(),&path,cache.get(&path))?;
+        if let Some(expected)=registered.get(&path){
+            let full=checked_path(lib.root(),&path)?;
+            hash=sha256_file(&full)?;
+            if &hash!=expected {return Err(anyhow!("本机托管 PDF 内容与题录登记不符：{path}（应为 {}，实际 {}）。请重新导入原始 PDF 后再同步",expected,hash));}
+        }
         if changed {cache_updates.push((path.clone(),bytes,modified,hash.clone()));if cache_updates.len()>=100{save_cache(lib,&cache_updates)?;cache_updates.clear();}}
         if prior_files.get(&path)!=Some(&hash){let file=File{path,hash,bytes};stage_blob(lib,&folder,&file)?;files.push(file);}
     }
@@ -483,6 +461,7 @@ pub fn conflicts(lib:&Library)->Result<Value> {
     }Ok(json!(out))
 }
 pub fn resolve(lib:&Library,id:&str,choice:&str)->Result<Value> {
+    let _maintenance=lib.maintenance.lock().unwrap();
     if lib.sync.running.load(Ordering::SeqCst){return Err(anyhow!("请等待当前同步结束后处理冲突"));}
     if !["local","remote"].contains(&choice){return Err(anyhow!("invalid conflict resolution"));}
     let profile=lib.sync.profile.lock().unwrap().clone().ok_or_else(||anyhow!("请先配置云同步"))?;let target=profile.target_id();
@@ -491,7 +470,15 @@ pub fn resolve(lib:&Library,id:&str,choice:&str)->Result<Value> {
     if choice=="remote" {
         if let Some(path)=key.strip_prefix("file:") {
             let hash=incoming["hash"].as_str().ok_or_else(||anyhow!("invalid conflict blob"))?;
-            let blob=work(lib,&profile)?.join("objects").join(hash);
+            anyhow::ensure!(hash.len()==64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()), "无效的冲突文件哈希");
+            let bytes=incoming["bytes"].as_u64().ok_or_else(||anyhow!("无效的冲突文件大小"))?;
+            let folder=work(lib,&profile)?;
+            let file=File{path:path.to_string(),hash:hash.to_string(),bytes};
+            let cached=folder.join("objects").join(hash);
+            let blob=if cached.is_file(){cached}else{
+                let remote=Remote::new(&profile,&folder)?;
+                ensure_blob(&remote,&folder,&file,&AtomicBool::new(false))?
+            };
             if sha256_file(&blob)?!=hash{return Err(anyhow!("冲突文件校验失败"));}
             materialize(lib.root(),path,&blob)?;
         }else{let conn=lib.conn();let tx=conn.unchecked_transaction()?;let current=model::load(&tx,&key)?;let(value,_)=model::merge(&base,&current,&incoming,true);model::apply(&tx,&key,&value)?;crate::organization::validate_tree(&tx)?;tx.commit()?;}
@@ -692,5 +679,40 @@ mod tests {
             assert!(!lib.root().join(dir).join("unreferenced.txt").exists(),"only referenced assets are copied");
         }
         drop(lib);fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replaced_managed_pdf_is_refused_before_publishing() {
+        let root=temp_root("verify-managed");
+        let lib=Library::new(&root.join("sender")).unwrap();
+        let source=root.join("original.pdf");
+        write_pdf(&source,1);
+        let sha=sha256_file(&source).unwrap();
+        let rel=format!("files/{sha}.pdf");
+        fs::create_dir_all(lib.root().join("files")).unwrap();
+        fs::copy(&source,lib.root().join(&rel)).unwrap();
+        lib.conn().execute("INSERT INTO papers(id,title,authors,imported_at,updated_at) VALUES('p','P','',0,0)",[]).unwrap();
+        lib.conn().execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,lang,created_at) VALUES('v','p','source',?,?,1,1,'en',0)",params![sha,rel]).unwrap();
+        // Another valid PDF replaces the managed bytes in place.
+        let replacement=root.join("replacement.pdf");
+        write_pdf(&replacement,2);
+        fs::copy(&replacement,lib.root().join(&rel)).unwrap();
+        let error=verify_managed_sources(&lib).unwrap_err().to_string();
+        assert!(error.contains("内容与题录登记不符"),"{error}");
+        drop(lib);fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn corrupted_cached_blob_is_not_treated_as_intact() {
+        let root=temp_root("blob-cache");
+        fs::create_dir_all(&root).unwrap();
+        let path=root.join("cached");
+        fs::write(&path,b"corrupted").unwrap();
+        let file=File{path:"files/x.pdf".into(),hash:"0".repeat(64),bytes:12};
+        assert!(!blob_is_intact(&path,&file));
+        let expected=sha256_file(&path).unwrap();
+        let good=File{path:file.path.clone(),hash:expected,bytes:fs::metadata(&path).unwrap().len()};
+        assert!(blob_is_intact(&path,&good));
+        fs::remove_dir_all(root).unwrap();
     }
 }

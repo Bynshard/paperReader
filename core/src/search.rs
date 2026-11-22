@@ -345,7 +345,7 @@ pub fn list_page(conn: &Connection, p: &Value) -> Result<Value> {
         "citations" => "p.citation_count DESC,p.imported_at DESC,p.id DESC",
         _ => "p.imported_at DESC,p.id DESC",
     };
-    let sql = format!("SELECT p.id,p.title,p.authors,p.year,p.venue,p.doi,p.arxiv,p.imported_at,p.updated_at,p.favorite,p.read_status,p.deleted_at IS NOT NULL,EXISTS(SELECT 1 FROM versions v WHERE v.paper_id=p.id AND v.kind='translated'),p.short_note,p.citation_count,p.citation_source,p.citation_updated_at,p.citation_url,p.last_read_page,(SELECT v.pages FROM versions v WHERE v.paper_id=p.id AND v.kind='source' ORDER BY v.created_at,v.id LIMIT 1) AS total_pages FROM {from} WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?");
+    let sql = format!("SELECT p.id,p.title,p.authors,p.year,p.venue,p.doi,p.arxiv,p.imported_at,p.updated_at,p.favorite,p.read_status,p.deleted_at IS NOT NULL,EXISTS(SELECT 1 FROM versions v WHERE v.paper_id=p.id AND v.kind='translated'),p.short_note,p.citation_count,p.citation_source,p.citation_updated_at,p.citation_url,p.last_read_page,(SELECT v.pages FROM versions v WHERE v.paper_id=p.id AND v.kind='source' ORDER BY (v.rel_path LIKE 'files/legacy-%.pdf'),v.created_at,v.id LIMIT 1) AS total_pages FROM {from} WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?");
     let mut args = filter_args;
     args.extend([SqlValue::Integer(limit), SqlValue::Integer(offset)]);
     let mut stmt = conn.prepare(&sql)?;

@@ -385,7 +385,7 @@ fn tool_search_paper_evidence(lib: &Arc<Library>, args: &Value) -> Result<Value>
     let conn = lib.conn();
     let version: Option<String> = conn
         .query_row(
-            "SELECT id FROM versions WHERE paper_id=? AND kind='source' ORDER BY created_at,id LIMIT 1",
+            "SELECT id FROM versions WHERE paper_id=? AND kind='source' ORDER BY (rel_path LIKE 'files/legacy-%.pdf'),created_at,id LIMIT 1",
             params![paper_id],
             |row| row.get(0),
         )

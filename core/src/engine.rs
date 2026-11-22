@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use regex::Regex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Response, Server};
 
@@ -234,6 +235,29 @@ pub struct Gateway {
     /// CSV; chat requests that already carry the marker are never touched.
     glossary: Arc<RwLock<Vec<(String, String)>>>,
     glossary_fallback: Arc<AtomicBool>,
+    stream_requests: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+}
+
+struct StreamRequest<'a> {
+    id: String,
+    gateway: &'a Gateway,
+    stopped: Arc<AtomicBool>,
+}
+
+impl<'a> StreamRequest<'a> {
+    fn register(gateway: &'a Gateway) -> Self {
+        let id = uuid::Uuid::new_v4().to_string();
+        let stopped = Arc::new(AtomicBool::new(false));
+        gateway.stream_requests.lock().unwrap().insert(id.clone(), Arc::clone(&stopped));
+        Self { id, gateway, stopped }
+    }
+}
+
+impl Drop for StreamRequest<'_> {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.gateway.stream_requests.lock().unwrap().remove(&self.id);
+    }
 }
 
 impl Gateway {
@@ -312,11 +336,13 @@ pub fn start_gateway(upstream: String, model: String, key: String, preset: Strin
         server: Arc::clone(&server),
         glossary: Arc::new(RwLock::new(Vec::new())),
         glossary_fallback: Arc::new(AtomicBool::new(false)),
+        stream_requests: Arc::new(Mutex::new(HashMap::new())),
     };
     let session = uuid::Uuid::new_v4().to_string();
     let log_path = usage_log.clone();
     let glossary = Arc::clone(&gateway.glossary);
     let glossary_fallback = Arc::clone(&gateway.glossary_fallback);
+    let stream_requests = Arc::clone(&gateway.stream_requests);
     std::thread::Builder::new()
         .name("model-gateway".into())
         .spawn(move || {
@@ -333,6 +359,7 @@ pub fn start_gateway(upstream: String, model: String, key: String, preset: Strin
                 let log_path = log_path.clone();
                 let glossary = Arc::clone(&glossary);
                 let glossary_fallback = Arc::clone(&glossary_fallback);
+                let stream_requests = Arc::clone(&stream_requests);
                 std::thread::spawn(move || {
                     // Snapshot once per request: a concurrent `reload_gateway`
                     // only affects requests that start after it, never a stream
@@ -346,7 +373,7 @@ pub fn start_gateway(upstream: String, model: String, key: String, preset: Strin
                     } else {
                         Vec::new()
                     };
-                    let _ = handle(request, &client, &snapshot, &token, &session, &log_path, &terms);
+                    let _ = handle(request, &client, &snapshot, &token, &session, &log_path, &terms, &stream_requests);
                 });
             }
         })?;
@@ -361,6 +388,7 @@ fn handle(
     session: &str,
     log_path: &Path,
     glossary: &[(String, String)],
+    stream_requests: &Mutex<HashMap<String, Arc<AtomicBool>>>,
 ) -> Result<()> {
     let url = request.url().to_string();
     if request.method() == &Method::Get {
@@ -453,6 +481,25 @@ fn handle(
     inject_glossary(&mut payload, glossary);
     let started = Instant::now();
     let wants_stream = payload.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    if wants_stream {
+        if let Some(id) = request.headers().iter().find(|header| header.field.equiv("X-Moonlight-Stream")).map(|header| header.value.as_str()) {
+            let stopped = stream_requests.lock().unwrap().get(id).cloned().ok_or_else(|| anyhow!("已停止生成"))?;
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+            let response = runtime.block_on(async {
+                let client = reqwest::Client::builder().timeout(Duration::from_secs(600)).build()?;
+                let mut upstream_request = client.post(format!("{upstream}/chat/completions"))
+                    .bearer_auth(upstream_key).header("Accept", "text/event-stream").json(&payload);
+                if routed { upstream_request = upstream_request.header("x-opencode-session", session); }
+                Ok::<_, anyhow::Error>(wait_for_stream(upstream_request.send(), &stopped).await??)
+            });
+            if stopped.load(Ordering::SeqCst) { return Ok(()); }
+            let response = response.map(|response| {
+                let status = response.status().as_u16();
+                (status, CancellableReader { runtime, response, stopped, pending: std::io::Cursor::new(Vec::new()) })
+            });
+            return relay_stream(request, response, started, log_path);
+        }
+    }
     let mut upstream_request = client
         .post(format!("{upstream}/chat/completions"))
         .bearer_auth(upstream_key)
@@ -462,7 +509,7 @@ fn handle(
     if wants_stream {upstream_request=upstream_request.header("Accept","text/event-stream");}
     let response=upstream_request.send();
     if wants_stream {
-        return relay_stream(request, response, started, log_path);
+        return relay_stream(request, response.map(|upstream| (upstream.status().as_u16(), upstream)).map_err(Into::into), started, log_path);
     }
     let (status, text, usage) = match response {
         Ok(resp) => {
@@ -613,15 +660,37 @@ fn chrono_stamp() -> String {
 ///
 /// tiny_http cannot know the final length, so the response is chunked and the
 /// consumer keeps receiving deltas while the model is still generating.
+struct CancellableReader {
+    runtime: tokio::runtime::Runtime,
+    response: reqwest::Response,
+    stopped: Arc<AtomicBool>,
+    pending: std::io::Cursor<Vec<u8>>,
+}
+
+impl Read for CancellableReader {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.pending.read(buffer)?;
+        if remaining != 0 || buffer.is_empty() { return Ok(remaining); }
+        let chunk = self.runtime.block_on(wait_for_stream(self.response.chunk(), &self.stopped))
+            .and_then(|result| Ok(result?)).map_err(std::io::Error::other)?;
+        match chunk {
+            Some(chunk) => {
+                self.pending = std::io::Cursor::new(chunk.to_vec());
+                self.pending.read(buffer)
+            }
+            None => Ok(0),
+        }
+    }
+}
+
 fn relay_stream(
     request: tiny_http::Request,
-    response: reqwest::Result<reqwest::blocking::Response>,
+    response: Result<(u16, impl Read)>,
     started: Instant,
     log_path: &Path,
 ) -> Result<()> {
     match response {
-        Ok(upstream) => {
-            let status = upstream.status().as_u16();
+        Ok((status, mut upstream)) => {
             // tiny_http wraps every socket in a 1 KiB BufWriter, so a chunked
             // `Response` would hold small deltas until the buffer fills — the
             // answer would arrive in bursts instead of streaming. Write the
@@ -633,7 +702,6 @@ fn relay_stream(
             write!(writer, "x-accel-buffering: no\r\n")?;
             write!(writer, "transfer-encoding: chunked\r\n\r\n")?;
             writer.flush()?;
-            let mut upstream = upstream;
             let mut buffer = [0u8; 8192];
             let relay = (|| -> Result<()> {
                 loop {
@@ -748,107 +816,88 @@ pub fn chat_stream_with_role(
     role: &str,
     mut on_delta: impl FnMut(&str, &str),
 ) -> Result<StreamOutput> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(600))
-        .build()?;
-    // DS-14: `.send()` blocks until the upstream sends response headers, so it
-    // must not sit in the cancellation path.  Move it to a helper thread and
-    // poll `cancel` while waiting; cancelling closes the receiver and drops the
-    // eventual response instead of waiting for a silent upstream.
-    let (response_tx, response_rx) = std::sync::mpsc::channel();
-    let url = format!("{}/chat/completions", gateway.base_url.trim_end_matches('/'));
-    let token = gateway.token.clone();
-    let model = gateway.model.clone();
-    let role = role.to_string();
-    std::thread::spawn(move || {
-        let result = client
-            .post(url)
-            .bearer_auth(token)
-            .header("x-moonlight-model", &model)
+    let stream = StreamRequest::register(gateway);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(async {
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(600)).build()?;
+        let request = client.post(format!("{}/chat/completions", gateway.base_url.trim_end_matches('/')))
+            .bearer_auth(&gateway.token)
+            .header("x-moonlight-model", &gateway.model)
             .header("x-moonlight-thinking", thinking.as_header())
-            .header("x-moonlight-role", &role)
-            .json(&json!({
-                "model": &model,
-                "messages": messages,
-                "temperature": temperature,
-                "stream": true,
-            }))
-            .send();
-        let _ = response_tx.send(result);
-    });
-    let resp = loop {
-        if cancel.load(Ordering::SeqCst) {
-            return Err(anyhow!("已停止生成"));
+            .header("x-moonlight-role", role)
+            .header("x-moonlight-stream", &stream.id)
+            .json(&json!({"model": &gateway.model, "messages": messages, "temperature": temperature, "stream": true}));
+        let mut response = wait_for_stream(request.send(), cancel).await??;
+        let status = response.status();
+        if !status.is_success() {
+            let text = wait_for_stream(response.text(), cancel).await?.unwrap_or_default();
+            return Err(anyhow!("model error {}: {}", status, text));
         }
-        match response_rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(result) => break result?,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(anyhow!("模型连接已关闭，请重试"));
+
+        let mut buffer = Vec::new();
+        let mut output = StreamOutput::default();
+        let mut finished = false;
+        while let Some(chunk) = wait_for_stream(response.chunk(), cancel).await?? {
+            buffer.extend_from_slice(&chunk);
+            anyhow::ensure!(buffer.len() <= 2 * 1024 * 1024, "模型返回的流式数据行过长");
+            let Some(end) = buffer.iter().rposition(|byte| *byte == b'\n') else { continue };
+            for line in buffer[..=end].split(|byte| *byte == b'\n') {
+                let Ok(line) = std::str::from_utf8(line) else { continue };
+                let Some(data) = line.trim().strip_prefix("data:") else { continue };
+                let data = data.trim();
+                if data.is_empty() {
+                    continue;
+                }
+                if data == "[DONE]" {
+                    finished = true;
+                    break;
+                }
+                let Ok(chunk) = serde_json::from_str::<Value>(data) else { continue };
+                let delta = &chunk["choices"][0]["delta"];
+                // DeepSeek streams its chain of thought in `reasoning_content` before
+                // the first `content` byte arrives; dropping it made the UI look frozen
+                // for the whole thinking phase.  Either non-empty part wakes the UI.
+                let mut changed = false;
+                if let Some(reasoning) = delta["reasoning_content"].as_str() {
+                    if !reasoning.is_empty() {
+                        output.reasoning.push_str(reasoning);
+                        changed = true;
+                    }
+                }
+                if let Some(content) = delta["content"].as_str() {
+                    if !content.is_empty() {
+                        output.answer.push_str(content);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    on_delta(&output.answer, &output.reasoning);
+                }
             }
+            if finished { break; }
+            buffer.drain(..=end);
         }
-    };
-    let status = resp.status();
-    if !status.is_success() {
-        let text = resp.text().unwrap_or_default();
-        return Err(anyhow!("model error {}: {}", status, text));
-    }
-    // AI-04: read the SSE body on a helper thread so a silent upstream cannot
-    // block cancellation until the next token arrives.
-    let (sender, receiver) = std::sync::mpsc::channel::<Result<String>>();
-    std::thread::spawn(move || {
-        for line in BufReader::new(resp).lines() {
-            if sender.send(line.map_err(|error| anyhow!(error))).is_err() { break; }
+        if !finished && buffer.iter().all(|byte| *byte != b'\n') && buffer.trim_ascii() == b"data: [DONE]" {
+            finished = true;
         }
-    });
-    let mut output = StreamOutput::default();
-    let mut finished = false;
+        if !finished && (!output.answer.is_empty() || !output.reasoning.is_empty()) {
+            return Err(anyhow!("模型流式响应未正常结束（缺少结束标记），本轮回答未保存，请重试"));
+        }
+        Ok(output)
+    })
+}
+
+async fn wait_for_stream<F: std::future::Future>(future: F, cancel: &AtomicBool) -> Result<F::Output> {
+    let mut future = std::pin::pin!(future);
     loop {
         if cancel.load(Ordering::SeqCst) {
             return Err(anyhow!("已停止生成"));
         }
-        let line = match receiver.recv_timeout(Duration::from_millis(200)) {
-            Ok(line) => line?,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-        };
-        let Some(data) = line.trim().strip_prefix("data:") else { continue };
-        let data = data.trim();
-        if data.is_empty() {
-            continue;
-        }
-        if data == "[DONE]" {
-            finished = true;
-            break;
-        }
-        let Ok(chunk) = serde_json::from_str::<Value>(data) else { continue };
-        let delta = &chunk["choices"][0]["delta"];
-        // DeepSeek streams its chain of thought in `reasoning_content` before
-        // the first `content` byte arrives; dropping it made the UI look frozen
-        // for the whole thinking phase.  Either non-empty part wakes the UI.
-        let mut changed = false;
-        if let Some(reasoning) = delta["reasoning_content"].as_str() {
-            if !reasoning.is_empty() {
-                output.reasoning.push_str(reasoning);
-                changed = true;
-            }
-        }
-        if let Some(content) = delta["content"].as_str() {
-            if !content.is_empty() {
-                output.answer.push_str(content);
-                changed = true;
-            }
-        }
-        if changed {
-            on_delta(&output.answer, &output.reasoning);
+        if let Ok(result) = tokio::time::timeout(Duration::from_millis(100), future.as_mut()).await {
+            return Ok(result);
         }
     }
-    if !finished && !output.answer.is_empty() {
-        return Err(anyhow!("模型流式响应未正常结束（缺少结束标记），本轮回答未保存，请重试"));
-    }
-    Ok(output)
 }
-
 // ---- connection diagnostics ------------------------------------------------
 
 /// Normalize a user supplied OpenAI compatible Base URL.

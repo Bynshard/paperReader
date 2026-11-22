@@ -254,6 +254,10 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+pub(crate) fn historical_pdf_path(sha: &str) -> String {
+    format!("files/legacy-{sha}.pdf")
+}
+
 /// arXiv v1/v2 share one paper identity; the suffix stays in the stored metadata.
 fn arxiv_base_id(value: &str) -> String {
     let trimmed = value.trim();
@@ -263,6 +267,35 @@ fn arxiv_base_id(value: &str) -> String {
         .map(|(base, _)| base)
         .unwrap_or(trimmed);
     base.trim().to_string()
+}
+
+fn downloaded_title_matches(pdf_title: &str, record_title: &str) -> Option<bool> {
+    let pdf_title = pdfmeta::normalize_title(pdf_title);
+    let record_title = pdfmeta::normalize_title(record_title);
+    let left = pdf_title.replace(' ', "");
+    let right = record_title.replace(' ', "");
+    let placeholder = |title: &str| matches!(title, "untitled" | "untitleddocument" | "notitle" | "pdf" | "document" | "microsoftword" | "无标题");
+    if left.chars().count() < 5 || right.is_empty() || placeholder(&left) || placeholder(&right) {
+        return None;
+    }
+    if left == right {
+        return Some(true);
+    }
+    // R-06: a short generic phrase ("Deep Learning") must not be accepted as a
+    // partial title match for an unrelated PDF.  Containment needs most of the
+    // longer title; word overlap needs an almost complete match.
+    if left.contains(&right) || right.contains(&left) {
+        let longer = left.len().max(right.len());
+        return Some(longer > 0 && left.len().min(right.len()) * 10 >= longer * 8);
+    }
+    let words = |title: &str| title.split_whitespace()
+        .filter(|word| word.chars().count() > 2 || word.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)))
+        .map(str::to_string).collect::<HashSet<_>>();
+    let pdf_words = words(&pdf_title);
+    let record_words = words(&record_title);
+    let shortest = pdf_words.len().min(record_words.len());
+    let overlap = pdf_words.intersection(&record_words).count();
+    Some(shortest >= 4 && overlap * 10 >= shortest * 9)
 }
 
 /// Resolve an existing paper by arXiv base id (review DS-05).
@@ -946,6 +979,7 @@ impl Library {
         // LOCAL-04 / ID-03: resolve an existing paper by DOI or arXiv base id
         // BEFORE the hash shortcut.  A BibTeX-only record or a same-DOI PDF with
         // different bytes must attach a source version, not create a twin.
+        let _maintenance = self.maintenance.lock().unwrap();
         let mut existing: Option<String> = None;
         if let Some(doi) = meta.doi.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
             existing = self
@@ -1006,15 +1040,7 @@ impl Library {
                 if !managed_intact {
                     // LOCAL-07 / DS-17: missing or corrupted managed copy; restore
                     // it from this intact original instead of reporting duplicate.
-                    if let Some(parent) = old_path.parent() { fs::create_dir_all(parent)?; }
-                    // The snapshot in `tmp` is the verified source; always use it.
-                    if old_path.exists() { let _ = fs::remove_file(&old_path); }
-                    fs::rename(&tmp, &old_path)?;
-                    let _ = fs::remove_file(&tmp);
-                    self.conn().execute(
-                        "UPDATE versions SET bytes=? WHERE id=?",
-                        params![bytes_len, version_id],
-                    )?;
+                    self.repair_source_pdf(&version_id, &old_rel, &sha, &tmp, bytes_len)?;
                     self.backfill_paper_meta(&paper_id, &meta)?;
                     return Ok(json!({"status": "imported", "paper_id": paper_id, "version_id": version_id, "sha256": sha, "repaired": true, "restored": trashed, "title": meta.title, "pages": meta.pages}));
                 }
@@ -1144,7 +1170,7 @@ impl Library {
         }
     }
 
-    fn index_coarse_text(tx: &Connection, paper_id: &str, version_id: &str, text: &str) -> Result<()> {
+    pub(crate) fn index_coarse_text(tx: &Connection, paper_id: &str, version_id: &str, text: &str) -> Result<()> {
         for (page, page_text) in text.split('\u{000c}').enumerate() {
           for (i, chunk) in page_text.split("\n\n").map(str::trim).filter(|c| c.len()>20).take(2000).enumerate() {
             let id = format!("{:x}", Sha256::digest(format!("{version_id}:{page}:{i}:{chunk}")));
@@ -1159,7 +1185,7 @@ impl Library {
 
     /// Build one paper payload. Takes a `&Connection` so the LAN read pool can
     /// serve the same shape from a read-only snapshot instead of the writer.
-    fn paper_json(conn: &Connection, paper_id: &str) -> Result<Value> {
+    fn paper_json(conn: &Connection, root: &Path, paper_id: &str) -> Result<Value> {
         let mut stmt = conn.prepare("SELECT * FROM papers WHERE id=?")?;
         let mut rows = stmt.query(params![paper_id])?;
         let row = rows.next()?.ok_or_else(|| anyhow!("paper not found"))?;
@@ -1196,11 +1222,15 @@ impl Library {
         drop(stmt);
 
         let versions: Vec<Value> = {
-            let mut stmt = conn.prepare("SELECT id,paper_id,kind,sha256,rel_path,pages,bytes,lang,engine,model,created_at,source_version_id,page_map FROM versions WHERE paper_id=? ORDER BY created_at")?;
+            let mut stmt = conn.prepare("SELECT id,paper_id,kind,sha256,rel_path,pages,bytes,lang,engine,model,created_at,source_version_id,page_map FROM versions WHERE paper_id=? ORDER BY (rel_path LIKE 'files/legacy-%.pdf'),created_at,id")?;
             let rows = stmt.query_map(params![paper_id], |r| {
+                let sha: String = r.get(3)?;
+                let rel: String = r.get(4)?;
+                let historical = rel == historical_pdf_path(&sha);
                 Ok(json!({
                     "id": r.get::<_, String>(0)?, "paper_id": r.get::<_, String>(1)?, "kind": r.get::<_, String>(2)?,
-                    "sha256": r.get::<_, String>(3)?, "rel_path": r.get::<_, String>(4)?, "pages": r.get::<_, i64>(5)?,
+                    "historical": historical, "available": !historical || root.join(&rel).is_file(),
+                    "sha256": sha, "rel_path": rel, "pages": r.get::<_, i64>(5)?,
                     "bytes": r.get::<_, i64>(6)?, "lang": r.get::<_, String>(7)?, "engine": r.get::<_, Option<String>>(8)?,
                     "model": r.get::<_, Option<String>>(9)?, "created_at": r.get::<_, i64>(10)?,
                     "source_version_id": r.get::<_, Option<String>>(11)?,
@@ -1228,12 +1258,12 @@ impl Library {
     }
 
     pub fn get_paper(&self, paper_id: &str) -> Result<Value> {
-        Self::paper_json(&self.conn(), paper_id)
+        Self::paper_json(&self.conn(), &self.root, paper_id)
     }
 
     /// Read-only variant for the LAN HTTP read pool (no write mutex).
-    pub fn get_paper_on(conn: &Connection, paper_id: &str) -> Result<Value> {
-        Self::paper_json(conn, paper_id)
+    pub fn get_paper_on(conn: &Connection, root: &Path, paper_id: &str) -> Result<Value> {
+        Self::paper_json(conn, root, paper_id)
     }
 
     /// Cache a generated 1-page digest for `paper_id` (§3.4.1).
@@ -1278,7 +1308,7 @@ impl Library {
         let Some((raw, stored_version)) = stored else { anyhow::bail!("论文不存在") };
         let Some(raw) = raw else { return Ok(None) };
         let primary: Option<String> = conn
-            .query_row("SELECT id FROM versions WHERE paper_id=? AND kind='source' ORDER BY created_at,id LIMIT 1", [paper_id], |r| r.get(0))
+            .query_row("SELECT id FROM versions WHERE paper_id=? AND kind='source' ORDER BY (rel_path LIKE 'files/legacy-%.pdf'),created_at,id LIMIT 1", [paper_id], |r| r.get(0))
             .optional()?;
         let wanted = version_id.map(str::to_string).or_else(|| primary.clone());
         let same = match (stored_version.as_deref(), wanted.as_deref()) {
@@ -1330,7 +1360,7 @@ impl Library {
             .filter_map(Result::ok)
             .collect();
         drop(stmt);
-        ids.iter().map(|id| Self::paper_json(&conn, id)).collect()
+        ids.iter().map(|id| Self::paper_json(&conn, &self.root, id)).collect()
     }
 
     pub fn update_paper(&self, paper_id: &str, fields: &Value) -> Result<Value> {
@@ -1341,6 +1371,10 @@ impl Library {
     /// renderer's last successful load/save; a delayed older autosave must not
     /// overwrite a newer note.  `None` keeps the legacy contract.
     pub fn update_paper_checked(&self, paper_id: &str, fields: &Value, expected_updated_at: Option<i64>) -> Result<Value> {
+        self.update_paper_with_note_base(paper_id, fields, expected_updated_at, None)
+    }
+
+    pub fn update_paper_with_note_base(&self, paper_id: &str, fields: &Value, expected_updated_at: Option<i64>, expected_notes: Option<&str>) -> Result<Value> {
         let allowed = ["title", "authors", "year", "venue", "doi", "arxiv", "abstract", "read_status", "notes", "short_note"];
         let mut sets: Vec<String> = Vec::new();
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -1360,13 +1394,18 @@ impl Library {
         if sets.is_empty() {
             return self.get_paper(paper_id);
         }
-        sets.push("updated_at=?".into());
+        sets.push("updated_at=max(updated_at+1,?)".into());
         args.push(Box::new(now_ms()));
         args.push(Box::new(paper_id.to_string()));
         {
             let conn = self.conn();
             let tx = conn.unchecked_transaction()?;
-            if let Some(expected) = expected_updated_at {
+            if let Some(expected) = expected_notes {
+                anyhow::ensure!(fields.as_object().is_some_and(|map| map.len()==1 && map.get("notes").is_some_and(Value::is_string)), "笔记版本校验仅用于保存笔记");
+                let current: String = tx.query_row("SELECT notes FROM papers WHERE id=?", [paper_id], |row| row.get(0))
+                    .optional()?.ok_or_else(|| anyhow!("论文不存在"))?;
+                anyhow::ensure!(current == expected, "笔记内容已在其他窗口更新");
+            } else if let Some(expected) = expected_updated_at {
                 let current: i64 = tx
                     .query_row("SELECT updated_at FROM papers WHERE id=?", params![paper_id], |row| row.get(0))
                     .optional()?
@@ -1832,13 +1871,14 @@ impl Library {
                 _ => {
                     // BIB-02: keys must be unique inside one exported file and
                     // stable for missing author/year metadata.
-                    let mut key = bibtex_key(&paper, &used_keys);
-                    if used_keys.contains(&key) {
-                        let mut suffix = b'a';
-                        while used_keys.contains(&format!("{key}{}", suffix as char)) && suffix < b'z' {
-                            suffix += 1;
-                        }
-                        key.push(suffix as char);
+                    let base = bibtex_key(&paper, &used_keys);
+                    let mut key = base.clone();
+                    let mut suffix = 1;
+                    while used_keys.contains(&key) {
+                        // R-08: a fixed a..z suffix exhausted after 27 keys and the
+                        // 28th reused the last one.  Numeric suffixes are unbounded.
+                        key = format!("{base}{suffix}");
+                        suffix += 1;
                     }
                     used_keys.insert(key.clone());
                     out.push(bibtex(&paper, &key));
@@ -1944,12 +1984,13 @@ impl Library {
         let conn = self.conn();
         let row = conn
             .query_row(
-                "SELECT id,rel_path,pages,bytes FROM versions WHERE paper_id=? AND kind=? AND (? IS NULL OR id=?) ORDER BY CASE WHEN kind='source' THEN created_at ELSE -created_at END,id LIMIT 1",
+                "SELECT id,rel_path,pages,bytes FROM versions WHERE paper_id=? AND kind=? AND (? IS NULL OR id=?) ORDER BY (rel_path LIKE 'files/legacy-%.pdf'),CASE WHEN kind='source' THEN created_at ELSE -created_at END,id LIMIT 1",
                 params![paper_id, kind, version_id, version_id],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)),
             )
             .optional()?;
         let (id, rel, pages, bytes) = row.ok_or_else(|| anyhow!("no {kind} version"))?;
+        anyhow::ensure!(!rel.starts_with("files/legacy-") || self.root.join(&rel).is_file(), "此历史版本的 PDF 不可用，批注仍保留。可重新导入原始 PDF。");
         let path = if Path::new(&rel).is_absolute() { PathBuf::from(rel) } else { self.root.join(rel) };
         Ok(json!({"version_id": id, "path": path.to_string_lossy(), "pages": pages, "bytes": bytes}))
     }
@@ -1968,13 +2009,14 @@ impl Library {
         } else {
             self.conn()
                 .query_row(
-                    "SELECT id,rel_path FROM versions WHERE paper_id=? AND kind='source' ORDER BY created_at,id LIMIT 1",
+                    "SELECT id,rel_path FROM versions WHERE paper_id=? AND kind='source' ORDER BY (rel_path LIKE 'files/legacy-%.pdf'),created_at,id LIMIT 1",
                     params![paper_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?
                 .ok_or_else(|| anyhow!("paper has no source PDF"))?
         };
+        anyhow::ensure!(!rel_path.starts_with("files/legacy-") || self.root.join(&rel_path).is_file(), "此历史版本的 PDF 不可用，批注仍保留。可重新导入原始 PDF。");
         let p = PathBuf::from(&rel_path);
         Ok((id, if p.is_absolute() { p } else { self.root.join(p) }))
     }
@@ -2113,7 +2155,7 @@ impl Library {
             // map is valid only when the output really has one page per entry.
             let source_pages: i64 = match source_version_id {
                 Some(id) => tx.query_row("SELECT pages FROM versions WHERE id=? AND paper_id=?", params![id, paper_id], |r| r.get(0)).optional()?.unwrap_or(pages),
-                None => tx.query_row("SELECT pages FROM versions WHERE paper_id=? AND kind='source' ORDER BY created_at,id LIMIT 1", params![paper_id], |r| r.get(0)).optional()?.unwrap_or(pages),
+                None => tx.query_row("SELECT pages FROM versions WHERE paper_id=? AND kind='source' ORDER BY (rel_path LIKE 'files/legacy-%.pdf'),created_at,id LIMIT 1", params![paper_id], |r| r.get(0)).optional()?.unwrap_or(pages),
             };
             let selected_map = selected.as_deref().and_then(parse_pages_selector);
             let page_map = if pages == source_pages {
@@ -2270,11 +2312,23 @@ impl Library {
                 return Err(anyhow!("PDF 正文 arXiv 编号（{actual}）与请求编号（{wanted}）不一致，已拒绝导入"));
             }
         }
+        let title_match = downloaded_title_matches(&pdf_meta.title, &title);
+        // An exact body DOI/arXiv is stronger evidence than the extracted title
+        // (publisher PDFs often use a different banner/title).  Without one, a
+        // high-confidence title is mandatory — never attach on a partial match.
+        let doi_verified = supplied_doi.as_ref().zip(pdf_meta.doi.as_ref()).is_some_and(|(wanted, actual)| crate::citations::valid_doi(wanted) && wanted.eq_ignore_ascii_case(&crate::citations::doi(actual)));
+        let arxiv_verified = supplied_arxiv.as_ref().zip(pdf_meta.arxiv.as_ref()).is_some_and(|(wanted, actual)| crate::citations::valid_arxiv(wanted) && arxiv_base_id(wanted) == arxiv_base_id(actual));
+        if !doi_verified && !arxiv_verified && title_match != Some(true) {
+            let _ = fs::remove_file(&tmp);
+            return Err(anyhow!("无法确认下载的 PDF 与所请求题录的对应关系（正文 DOI/arXiv 与标题均不匹配），已拒绝绑定"));
+        }
+        let identity_verified = doi_verified || arxiv_verified || title_match == Some(true);
         let effective_doi = supplied_doi.clone().or_else(|| pdf_meta.doi.clone().map(|value| crate::citations::doi(&value)).filter(|value| crate::citations::valid_doi(value)));
         let effective_arxiv = supplied_arxiv.clone().or_else(|| pdf_meta.arxiv.clone());
         let rel = format!("files/{sha}.pdf");
         let dest = self.root.join(&rel);
         let bytes_len = bytes.len() as i64;
+        let _maintenance = self.maintenance.lock().unwrap();
 
         let mut existing: Option<String> = None;
         if let Some(doi) = effective_doi.as_deref() {
@@ -2296,6 +2350,25 @@ impl Library {
         }
         let mut status = "imported".to_string();
         let paper_id = if let Some(id) = existing {
+            let (doi, arxiv, trashed): (Option<String>, Option<String>, bool) = self.conn().query_row(
+                "SELECT doi,arxiv,deleted_at IS NOT NULL FROM papers WHERE id=?", [&id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            let doi_mismatch = effective_doi.as_ref().zip(doi.as_ref()).is_some_and(|(wanted, actual)| {
+                let actual = crate::citations::doi(actual);
+                crate::citations::valid_doi(&actual) && *wanted != actual
+            });
+            let arxiv_mismatch = effective_arxiv.as_ref().zip(arxiv.as_ref()).is_some_and(|(wanted, actual)| {
+                let actual = crate::citations::arxiv(actual);
+                crate::citations::valid_arxiv(&actual) && crate::citations::arxiv(wanted) != actual
+            });
+            if doi_mismatch || arxiv_mismatch {
+                let _ = fs::remove_file(&tmp);
+                return Err(anyhow!("同一 PDF 已登记为另一条题录，未绑定到本次请求"));
+            }
+            if trashed {
+                self.restore(&id)?;
+            }
             status = if supplied_doi.is_some() { "duplicate_doi" } else if supplied_arxiv.is_some() { "duplicate_arxiv" } else { "duplicate_hash" }.to_string();
             id
         } else {
@@ -2318,21 +2391,21 @@ impl Library {
                 // The *PDF's own* identity is what callers verify against the
                 // resolved record; `paper_title` is the stored effective title.
                 "title": pdf_meta.title, "doi": pdf_meta.doi, "arxiv": pdf_meta.arxiv,
-                "paper_title": title, "sha256": sha, "pages": pdf_meta.pages,
+                "paper_title": paper_title, "sha256": sha, "pages": pdf_meta.pages,
+                "metadata_committed": true, "identity_verified": identity_verified,
             }));
         };
 
-        let already: Option<String> = self.conn().query_row(
-            "SELECT id FROM versions WHERE paper_id=? AND kind='source' AND sha256=? LIMIT 1",
-            params![paper_id, sha], |row| row.get(0),
+        let already: Option<(String, String)> = self.conn().query_row(
+            "SELECT id,rel_path FROM versions WHERE paper_id=? AND kind='source' AND sha256=? LIMIT 1",
+            params![paper_id, sha], |row| Ok((row.get(0)?,row.get(1)?)),
         ).optional()?;
-        let version_id = if let Some(existing_version) = already {
+        let version_existed = already.is_some();
+        let version_id = if let Some((existing_version, existing_rel)) = already {
             // Repair a corrupted/missing managed copy of the same sha.
             let existing_path = self.version_path(&existing_version)?;
             if !existing_path.is_file() || sha256_file(&existing_path).ok().as_deref() != Some(sha.as_str()) {
-                if let Some(parent) = existing_path.parent() { fs::create_dir_all(parent)?; }
-                if existing_path.exists() { let _ = fs::remove_file(&existing_path); }
-                fs::rename(&tmp, &existing_path)?;
+                self.repair_source_pdf(&existing_version, &existing_rel, &sha, &tmp, bytes_len)?;
             }
             let _ = fs::remove_file(&tmp);
             Some(existing_version)
@@ -2349,7 +2422,9 @@ impl Library {
                 let changed = conn.execute(&format!("UPDATE papers SET {column}=? WHERE id=? AND (trim({column})='' OR {column} IS NULL)"), params![value, paper_id])?;
                 if changed > 0 { out.push(column.to_string()); }
             }
-            conn.execute("UPDATE papers SET updated_at=? WHERE id=?", params![now_ms(), paper_id])?;
+            if !out.is_empty() || !version_existed {
+                conn.execute("UPDATE papers SET updated_at=max(updated_at+1,?) WHERE id=?", params![now_ms(), paper_id])?;
+            }
             out
         };
         let _ = fs::remove_file(&tmp);
@@ -2358,7 +2433,25 @@ impl Library {
             "attached": version_id.is_some(), "metadata_filled": filled,
             "title": pdf_meta.title, "doi": pdf_meta.doi, "arxiv": pdf_meta.arxiv,
             "paper_title": title, "sha256": sha, "pages": pdf_meta.pages,
+            "metadata_committed": true, "identity_verified": identity_verified,
         }))
+    }
+
+    fn repair_source_pdf(&self, version: &str, old_rel: &str, sha: &str, tmp: &Path, bytes: i64) -> Result<()> {
+        let external = Path::new(old_rel).is_absolute();
+        let rel = if external { format!("files/{sha}.pdf") } else { old_rel.to_string() };
+        let dest = self.root.join(&rel);
+        #[cfg(windows)]
+        if dest.exists() { fs::remove_file(&dest)?; }
+        fs::rename(tmp, &dest)?;
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        tx.execute("UPDATE versions SET bytes=?,rel_path=? WHERE id=?", params![bytes,rel,version])?;
+        if external {
+            tx.execute("UPDATE zotero_files SET rel_path=?,status='copied' WHERE version_id=? AND rel_path=?", params![rel,version,old_rel])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     fn attach_pdf_bytes(&self, paper_id: &str, sha: &str, rel: &str, dest: &Path, tmp: &Path, bytes: i64, pages: i64, text: &str) -> Result<()> {
@@ -3370,6 +3463,30 @@ mod gateway_tests {
     }
 
     /// Build a one-page PDF with `lopdf` so tests never depend on a fixture file.
+
+    fn pdf_with_text(path: &std::path::Path, title: &str, line: &str) {
+        use lopdf::{dictionary, Object, Stream};
+        let mut doc = lopdf::Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let content = doc.add_object(Stream::new(dictionary!{}, format!("BT /F1 12 Tf 72 720 Td ({line}) Tj ET").into_bytes()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => Object::Reference(font) } },
+            "MediaBox" => Object::Array(vec![Object::Integer(0), Object::Integer(0), Object::Integer(612), Object::Integer(792)]),
+        });
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => Object::Array(vec![Object::Reference(page_id)]), "Count" => Object::Integer(1),
+        }));
+        let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => Object::Reference(pages_id)});
+        doc.trailer.set("Root", Object::Reference(catalog));
+        let info = doc.add_object(dictionary! {"Title" => Object::string_literal(title)});
+        doc.trailer.set("Info", Object::Reference(info));
+        doc.save(path).unwrap();
+    }
+
     fn one_page_pdf(path: &std::path::Path) {
         use lopdf::{dictionary, Object};
         let mut doc = lopdf::Document::with_version("1.5");
@@ -4335,8 +4452,9 @@ mod gateway_tests {
         fs::create_dir_all(&source).unwrap();
         let pdf = source.join("paper.pdf");
         fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../samples/generated/narrow-column.pdf"), &pdf).unwrap();
+        let (parsed, _) = pdfmeta::inspect(&pdf).unwrap();
         let result = lib.import_pdf_with_metadata(&json!({
-            "path": pdf.to_string_lossy(), "title": "Metadata Only", "authors": "Ada",
+            "path": pdf.to_string_lossy(), "title": parsed.title, "authors": "Ada",
             "year": "2024", "venue": "Venue", "doi": "10.1000/existing"
         })).unwrap();
         assert_eq!(result["status"], json!("duplicate_doi"), "{result}");
@@ -4360,6 +4478,12 @@ mod gateway_tests {
         let second = source.join("b.pdf");
         fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../samples/generated/narrow-column.pdf"), &first).unwrap();
         one_page_pdf(&second);
+        for path in [&first, &second] {
+            let mut doc = lopdf::Document::load(path).unwrap();
+            let info = doc.add_object(lopdf::dictionary! { "Title" => lopdf::Object::string_literal("Same Paper") });
+            doc.trailer.set("Info", lopdf::Object::Reference(info));
+            doc.save(path).unwrap();
+        }
         let meta = |path: &std::path::Path, doi: &str, arxiv: &str| json!({
             "path": path.to_string_lossy(), "title": "Same Paper", "authors": "A",
             "doi": doi, "arxiv": arxiv
@@ -4399,6 +4523,36 @@ mod gateway_tests {
         assert_eq!(again["status"], json!("imported"), "{again}");
         assert_eq!(again["repaired"], json!(true), "{again}");
         assert_eq!(sha256_file(&managed).unwrap(), sha, "intact original restores the bytes");
+        drop(lib);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(source).unwrap();
+    }
+
+    #[test]
+    fn exact_body_doi_overrides_a_different_banner_title_but_partial_title_is_rejected() {
+        let (lib, root) = temp_library();
+        let source = std::env::temp_dir().join(format!("moonlight-doi-title-{}", Uuid::new_v4()));
+        fs::create_dir_all(&source).unwrap();
+        let exact = source.join("exact.pdf");
+        pdf_with_text(&exact, "Editorial Banner Title", "DOI: 10.1234/fixture");
+        let inspected = pdfmeta::inspect(&exact).unwrap().0;
+        assert_eq!(inspected.doi.as_deref(), Some("10.1234/fixture"), "fixture must expose its body DOI");
+        let imported = lib.import_pdf_with_metadata(&json!({
+            "path": exact.to_string_lossy(), "title": "Requested Article Title", "doi": "10.1234/fixture"
+        })).unwrap();
+        assert_eq!(imported["status"], json!("imported"), "{imported}");
+        assert_eq!(imported["identity_verified"], json!(true), "{imported}");
+        let versions: i64 = lib.conn().query_row("SELECT COUNT(*) FROM versions WHERE paper_id=?", [imported["paper_id"].as_str().unwrap()], |r| r.get(0)).unwrap();
+        assert_eq!(versions, 1, "an exact body DOI must bind the PDF despite a different title");
+
+        let generic = source.join("generic.pdf");
+        pdf_with_text(&generic, "Identical Article", "A generic document without identifiers.");
+        let error = lib.import_pdf_with_metadata(&json!({
+            "path": generic.to_string_lossy(), "title": "Identical Article Title", "doi": "10.1234/fixture"
+        })).unwrap_err().to_string();
+        assert!(error.contains("无法确认"), "{error}");
+        let versions: i64 = lib.conn().query_row("SELECT COUNT(*) FROM versions", [], |r| r.get(0)).unwrap();
+        assert_eq!(versions, 1, "a partially matching title-only PDF must not be attached");
         drop(lib);
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(source).unwrap();

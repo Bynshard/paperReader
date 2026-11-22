@@ -1022,5 +1022,26 @@ ER  -
         drop(lib);
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn thirty_same_author_year_papers_get_unique_bibtex_keys() {
+        let (lib, root) = temp_lib();
+        let ids: Vec<String> = (0..30).map(|index| format!("p{index}")).collect();
+        for (index, id) in ids.iter().enumerate() {
+            lib.conn().execute(
+                "INSERT INTO papers(id,title,authors,year,imported_at,updated_at) VALUES(?,?,?,?,?,?)",
+                rusqlite::params![id, format!("Paper number {index}"), "John Doe", "2024", 1i64, 1i64],
+            ).unwrap();
+        }
+        let text = lib.export(ids, "bibtex").unwrap();
+        let mut keys: Vec<String> = text.lines().filter(|line| line.starts_with("@article{"))
+            .map(|line| line.trim_start_matches("@article{").trim_end_matches(',').to_string()).collect();
+        assert_eq!(keys.len(), 30, "{text}");
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), 30, "R-08: every exported key must be unique: {text}");
+        drop(lib);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 

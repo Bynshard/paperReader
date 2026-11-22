@@ -242,20 +242,23 @@ await doc.destroy();
         self.assertEqual(self.call('list_papers_page',query='WAL-only')['total'],1)
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM items WHERE itemID=100').fetchone()[0],1)
 
-    def test_failed_record_rolls_back_and_can_be_retried(self):
+    def test_invalid_attachment_preserves_the_record_and_can_be_retried(self):
         bad=self.source/'storage/BAD00001/bad.pdf'
         self.attachment(30,'BAD00001',6,'storage:bad.pdf')
         bad.parent.mkdir(parents=True)
         bad.write_bytes(b'not a PDF')
         self.db.commit()
         first=self.call('zotero_import',data_dir=str(self.source))
-        self.assertEqual(len(first['errors']),1)
-        self.assertEqual(first['errors'][0]['item'],'META0001')
-        self.assertEqual(self.call('list_papers_page',query='Metadata only')['total'],0)
+        self.assertEqual(first['errors'],[])
+        self.assertTrue(any(w.get('attachment')=='BAD00001' for w in first['warnings']))
+        [paper]=self.call('list_papers_page',query='Metadata only')['items']
+        self.assertEqual(self.call('get_paper',paper_id=paper['id'])['versions'],[])
         self.assertEqual(self.call('list_papers_page',query='Main Paper')['total'],1)
         bad.write_bytes(self.make_pdf('fixed.pdf').read_bytes())
         self.migrate()
-        self.assertEqual(self.call('list_papers_page',query='Metadata only')['total'],1)
+        [repaired]=self.call('list_papers_page',query='Metadata only')['items']
+        self.assertEqual(repaired['id'],paper['id'])
+        self.assertEqual(len(self.call('get_paper',paper_id=paper['id'])['versions']),1)
 
     def test_conflicting_dois_remain_separate_and_shared_copy_is_retained(self):
         vid=self.db.execute("INSERT INTO itemDataValues(value) VALUES('10.5678/different')").lastrowid

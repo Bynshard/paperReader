@@ -15,6 +15,7 @@ sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 tiny_http = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+tokio = { version = "1", features = ["rt", "time"] }
 libc = "0.2"
 regex = "1"
 gag = "1"

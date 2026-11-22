@@ -19,7 +19,6 @@ type MoonlightBridge = {
   /** NOTE-07: the desktop shell asks the renderer to persist live drafts before exit. */
   onFlushDrafts?: (cb: () => void | Promise<void>) => () => void;
   /** Called after the renderer finished flushing drafts so the shell may quit. */
-  draftsFlushed?: () => void;
   translationAction?: (action:string,input?:unknown) => Promise<unknown>;
   aiAction?: (action:string,input?:unknown) => Promise<unknown>;
   backup?: (action:string)=>Promise<{cancelled?:boolean;path?:string}>;
@@ -383,7 +382,8 @@ export const api = {
   // the reader UI, and the backend never touches `papers.updated_at` for it.
   setReadingPosition: (paper_id: string, page: number, fraction: number, mode: string) =>
     bridge().call("set_reading_position", { paper_id, page, fraction, mode }) as Promise<{ ok: boolean }>,
-  updatePaper: (id: string, fields: Record<string, unknown>, expected_updated_at?: number) => bridge().call("update_paper", expected_updated_at === undefined ? { paper_id: id, fields } : { paper_id: id, fields, expected_updated_at }) as Promise<Paper>,
+  updatePaper: (id: string, fields: Record<string, unknown>, expected_updated_at?: number, expected_notes?: string) =>
+    bridge().call("update_paper", { paper_id: id, fields, expected_updated_at, expected_notes }) as Promise<Paper>,
   trash: (id: string) => bridge().call("trash_paper", { paper_id: id }),
   restore: (id: string) => bridge().call("restore_paper", { paper_id: id }),
   purge: (id: string) => bridge().call("purge_paper", { paper_id: id }),
@@ -413,7 +413,7 @@ export const api = {
     bridge().call("synthesis_matrix", { paper_ids, dimensions }, 600000) as Promise<{ dimensions: string[]; rows: { paper_id: string; title: string; cells: Record<string, { text: string; page?: number; version_id?: string }> }[] }>,
   /** Batch F: AI organize plan (preview only; applying uses existing bulk APIs). */
   organizePlan: (paper_ids: string[], goal: string) =>
-    bridge().call("organize_plan", { paper_ids, goal }, 300000) as Promise<{ plan: { paper_id: string; title: string; before: unknown; after: unknown; reason: string }[] }>,
+    bridge().call("organize_plan", { paper_ids, goal }, 300000) as Promise<{ plan: { paper_id: string; title: string; before: unknown; after: unknown; reason: string; expected_updated_at?: number }[] }>,
   startTranslate: (id: string, pages?: string, versionId?: string, thinking?: boolean) => bridge().call("start_translate", { paper_id: id, pages, version_id: versionId, ...(typeof thinking === "boolean" ? { thinking } : {}) }) as Promise<{ job_id: string }>,
   cancelJob: (jobId: string) => bridge().call("cancel_job", { job_id: jobId }),
   pdf: (id: string, kind: "source" | "translated", versionId?:string) => bridge().readPdf(id, kind, versionId),
@@ -453,7 +453,6 @@ export const api = {
   /** NOTE-07: register the shell's "flush drafts before quit" hook. */
   onFlushDrafts: (cb: () => void | Promise<void>): (() => void) => bridge().onFlushDrafts?.(cb) ?? (() => undefined),
   /** Tell the shell the current drafts are persisted (safe to quit). */
-  draftsFlushed: () => bridge().draftsFlushed?.(),
   appInfo: () => bridge().appInfo(),
   onEvent: (cb: (msg: JobEvent | { event: 'import_progress'; completed:number; total:number }) => void) => bridge().onEvent(cb as never),
 };

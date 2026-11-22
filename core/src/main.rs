@@ -24,6 +24,7 @@ mod zotero_local;
 mod sync;
 mod sync_model;
 mod sync_transport;
+mod snapshot;
 mod search;
 mod server;
 mod synthesis;
@@ -157,7 +158,7 @@ fn lan_handler(lib: Arc<Library>, read_pool: Arc<search::ReadPool>) -> server::H
         "list_papers_page" => read_pool.list_page(params),
         "get_paper" => {
             let paper_id = param_str(params, "paper_id")?;
-            read_pool.with_connection(|conn| Library::get_paper_on(conn, &paper_id))
+            read_pool.with_connection(|conn| Library::get_paper_on(conn, lib.root(), &paper_id))
         }
         "list_annotations" => {
             let paper_id = param_str(params, "paper_id")?;
@@ -521,6 +522,7 @@ fn dispatch(lib: &Arc<Library>, method: &str, params: &Value) -> Result<Value> {
                 .unwrap_or_default();
             Ok(Value::Array(lib.import_paths(paths)))
         }
+        "import_pdf_with_metadata" => lib.import_pdf_with_metadata(params),
         "list_papers" => Ok(Value::Array(lib.list_papers(
             params.get("query").and_then(|v| v.as_str()).unwrap_or(""),
             params.get("category").and_then(|v| v.as_str()),
@@ -534,10 +536,11 @@ fn dispatch(lib: &Arc<Library>, method: &str, params: &Value) -> Result<Value> {
             let fields = params.get("fields").cloned().unwrap_or(json!({}));
             // NOTE-01: the renderer may pin the revision it edited.  A stale
             // autosave is rejected instead of overwriting a newer note.
-            lib.update_paper_checked(
+            lib.update_paper_with_note_base(
                 &param_str(params, "paper_id")?,
                 &fields,
                 params.get("expected_updated_at").and_then(Value::as_i64),
+                params.get("expected_notes").and_then(Value::as_str),
             )
         }
         // Reading progress is a tiny synchronous write on purpose: it must not
@@ -942,6 +945,24 @@ mod tests {
                 .to_string();
             assert!(error.contains("Base URL"), "{error}");
         }
+        drop(lib);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn metadata_import_is_registered_at_the_rpc_entry_point() {
+        let root = std::env::temp_dir().join(format!("moonlight-main-import-{}", uuid::Uuid::new_v4()));
+        let lib = Library::new(&root).unwrap();
+        let pdf = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../samples/generated/narrow-column.pdf");
+        let parsed = crate::pdfmeta::inspect(&pdf).unwrap().0;
+        let result = dispatch(&lib, "import_pdf_with_metadata", &json!({
+            "path": pdf, "title": parsed.title, "doi": "10.1000/native-import-test",
+        })).unwrap();
+        assert_eq!(result["metadata_committed"], true);
+        let paper = dispatch(&lib, "get_paper", &json!({"paper_id": result["paper_id"]})).unwrap();
+        assert_eq!(paper["doi"], "10.1000/native-import-test");
+        assert_eq!(paper["versions"].as_array().unwrap().len(), 1);
+        assert!(!allowed_lan_method("import_pdf_with_metadata"));
         drop(lib);
         std::fs::remove_dir_all(root).unwrap();
     }

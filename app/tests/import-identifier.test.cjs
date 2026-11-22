@@ -455,7 +455,7 @@ test('importIdentifier reports an existing paper as duplicate without touching m
   const dir = await tempDir(t);
   const pdfFile = await seedPdf(dir);
   const sidecar = fakeSidecar({
-    import_pdfs: [{ status: 'duplicate', paper_id: 'paper-9', title: '库中已有标题' }],
+    import_pdfs: [{ status: 'duplicate', paper_id: 'paper-9', title: ARXIV_TITLE }],
   });
 
   const result = await importIdentifier({
@@ -469,7 +469,7 @@ test('importIdentifier reports an existing paper as duplicate without touching m
   assert.deepEqual(result, {
     status: 'duplicate',
     paper_id: 'paper-9',
-    title: '库中已有标题',
+    title: ARXIV_TITLE,
     source: 'arxiv',
     message: '论文库中已存在这篇论文，未重复导入',
     doi: DOI,
@@ -742,7 +742,7 @@ test('ID-02: a duplicate DOI import fills the missing DOI/metadata instead of le
   const dir = await tempDir(t);
   const pdfFile = await seedPdf(dir, 'doi-duplicate.pdf');
   const sidecar = fakeSidecar({
-    import_pdfs: [{ status: 'duplicate', paper_id: 'paper-9', title: '本地 PDF 标题' }],
+    import_pdfs: [{ status: 'duplicate', paper_id: 'paper-9', title: CROSSREF.message.title[0] }],
     get_paper: {
       id: 'paper-9',
       title: '本地 PDF 标题',
