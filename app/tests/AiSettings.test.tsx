@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import AiSettings from '../src/AiSettings';
 
@@ -27,16 +27,17 @@ describe('AI settings provider clarity', () => {
     expect(await screen.findByText(/api\.example\.com\/v1/)).toBeTruthy();
     expect(screen.queryByText('通过浏览器登录 Codex')).toBeNull();
     expect(screen.queryByText('尚未登录 Codex')).toBeNull();
-    expect(screen.getByLabelText('问答专用模型')).toBeTruthy();
-    expect(screen.getByText(/翻译模型 qwen-mt/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: '管理问答模型' })).toBeTruthy();
+    expect(screen.getByText(/qwen-mt/)).toBeTruthy();
   });
 
-  it('saves a separate chat model through configure without touching the translation model', async () => {
-    render(<AiSettings />);
-    const input = await screen.findByLabelText('问答专用模型');
-    fireEvent.change(input, { target: { value: 'gpt-4.1' } });
-    fireEvent.click(screen.getByText('保存问答模型'));
-    await waitFor(() => expect(api.aiAction).toHaveBeenCalledWith('configure', { provider: 'api', model: '', chat_model: 'gpt-4.1' }));
+  it('opens the role preset settings without saving a second model override', async () => {
+    const onConfigure = vi.fn();
+    render(<AiSettings onConfigure={onConfigure} />);
+    await screen.findByText(/api\.example\.com\/v1/);
+    fireEvent.click(screen.getByRole('button', { name: '管理问答模型' }));
+    expect(onConfigure).toHaveBeenCalledOnce();
+    expect(api.aiAction).not.toHaveBeenCalled();
   });
 
   it('shows the Codex account area only when the Codex provider is selected', async () => {

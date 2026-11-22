@@ -293,6 +293,7 @@ impl Gateway {
         *self.glossary.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = terms;
     }
 
+    #[cfg(test)]
     pub fn glossary_terms(&self) -> Vec<(String, String)> {
         self.glossary.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     }
@@ -348,6 +349,7 @@ pub fn start_gateway(upstream: String, model: String, key: String, preset: Strin
         .spawn(move || {
             let client = reqwest::blocking::Client::builder()
                 .timeout(Duration::from_secs(600))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("http client");
             // `shutdown()` calls `unblock()`, which ends this iterator.
@@ -420,7 +422,12 @@ fn handle(
         return Ok(());
     }
     let mut body = String::new();
-    request.as_reader().take(16 * 1024 * 1024).read_to_string(&mut body)?;
+    const MAX_BODY: u64 = 16 * 1024 * 1024;
+    request.as_reader().take(MAX_BODY + 1).read_to_string(&mut body)?;
+    if body.len() as u64 > MAX_BODY {
+        request.respond(Response::from_string("request too large").with_status_code(413))?;
+        return Ok(());
+    }
     // A per-request `x-moonlight-model` lets the AI panel use a stronger chat
     // model than the translation configuration without spawning a second
     // loopback gateway. The header is only reachable with the loopback token.
@@ -430,7 +437,10 @@ fn handle(
         .find(|h| h.field.equiv("X-Moonlight-Model"))
         .map(|h| h.value.as_str().trim().to_string())
         .filter(|m| !m.is_empty() && m.len() <= 200);
-    let mut payload: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({"error": "invalid json"}));
+    let Ok(mut payload @ Value::Object(_)) = serde_json::from_str::<Value>(&body) else {
+        request.respond(Response::from_string("invalid JSON object").with_status_code(400))?;
+        return Ok(());
+    };
     // `X-Moonlight-Role` selects the optional Q&A route and labels usage logs.
     // It is read per request and never stored globally: a background BabelDOC
     // translation (`translate`) and a foreground question (`chat`) can be in
@@ -478,7 +488,7 @@ fn handle(
     // FEAT-UX-03 fallback: BabelDOC builds that reject a glossary CSV receive
     // the same constraints through their system prompt instead.  Requests that
     // already carry the marker (ai::translate_text / explain_with) are skipped.
-    inject_glossary(&mut payload, glossary);
+    if role.is_none() { inject_glossary(&mut payload, glossary); }
     let started = Instant::now();
     let wants_stream = payload.get("stream").and_then(Value::as_bool).unwrap_or(false);
     if wants_stream {
@@ -486,9 +496,11 @@ fn handle(
             let stopped = stream_requests.lock().unwrap().get(id).cloned().ok_or_else(|| anyhow!("已停止生成"))?;
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
             let response = runtime.block_on(async {
-                let client = reqwest::Client::builder().timeout(Duration::from_secs(600)).build()?;
+                let client = reqwest::Client::builder().timeout(Duration::from_secs(600))
+                    .redirect(reqwest::redirect::Policy::none()).build()?;
                 let mut upstream_request = client.post(format!("{upstream}/chat/completions"))
-                    .bearer_auth(upstream_key).header("Accept", "text/event-stream").json(&payload);
+                    .header("Accept", "text/event-stream").json(&payload);
+                if !upstream_key.is_empty() { upstream_request = upstream_request.bearer_auth(upstream_key); }
                 if routed { upstream_request = upstream_request.header("x-opencode-session", session); }
                 Ok::<_, anyhow::Error>(wait_for_stream(upstream_request.send(), &stopped).await??)
             });
@@ -502,9 +514,9 @@ fn handle(
     }
     let mut upstream_request = client
         .post(format!("{upstream}/chat/completions"))
-        .bearer_auth(upstream_key)
         .header("Content-Type", "application/json")
         .json(&payload);
+    if !upstream_key.is_empty() { upstream_request = upstream_request.bearer_auth(upstream_key); }
     if routed {upstream_request=upstream_request.header("x-opencode-session",session);}
     if wants_stream {upstream_request=upstream_request.header("Accept","text/event-stream");}
     let response=upstream_request.send();
@@ -796,6 +808,7 @@ pub struct StreamOutput {
 /// the renderer can replace its live bubble *and* show the thinking block while
 /// the model is still reasoning; `cancel` is polled between chunks and aborts
 /// the HTTP body read instead of waiting for the full generation.
+#[cfg(test)]
 pub fn chat_stream(
     gateway: &Gateway,
     messages: Vec<Value>,
@@ -963,6 +976,12 @@ pub fn probe_chat(gateway: &Gateway, timeout: Duration) -> Value {
 /// upstream default is *on*, which would burn tokens and often exceed a short
 /// probe timeout, faking a connection failure.  `max_tokens` is 16 so a
 /// non-thinking answer cannot be truncated either.
+pub fn is_loopback_upstream(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).ok().is_some_and(|url| {
+        matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+    })
+}
+
 pub fn probe_url(base_url: &str, bearer: &str, model: &str, preset: Option<&str>, role: Option<&str>, timeout: Duration) -> Value {
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let mut payload = json!({
@@ -975,15 +994,15 @@ pub fn probe_url(base_url: &str, bearer: &str, model: &str, preset: Option<&str>
     if resolve_dialect(preset, base_url) == ApiDialect::DeepSeek {
         payload["thinking"] = json!({"type": "disabled"});
     }
-    let client = match reqwest::blocking::Client::builder().timeout(timeout).build() {
+    let client = match reqwest::blocking::Client::builder().timeout(timeout).redirect(reqwest::redirect::Policy::none()).build() {
         Ok(client) => client,
         Err(err) => return probe_failure(format!("网络错误：无法创建 HTTP 客户端（{err}）")),
     };
     let started = Instant::now();
     let mut request = client
         .post(&url)
-        .bearer_auth(bearer)
         .header("Content-Type", "application/json");
+    if !bearer.is_empty() { request = request.bearer_auth(bearer); }
     if let Some(role) = role {
         request = request.header("X-Moonlight-Role", role);
     }
@@ -1035,13 +1054,12 @@ pub fn fetch_models(base_url: &str, bearer: &str, timeout: Duration) -> Result<V
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let client = reqwest::blocking::Client::builder()
         .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|err| anyhow!("网络错误：无法创建 HTTP 客户端（{err}）"))?;
-    let response = client
-        .get(&url)
-        .bearer_auth(bearer)
-        .header("Accept", "application/json")
-        .send()
+    let request = client.get(&url).header("Accept", "application/json");
+    let request = if bearer.is_empty() { request } else { request.bearer_auth(bearer) };
+    let response = request.send()
         .map_err(|err| anyhow!("{}", describe_request_error(&err, timeout)))?;
     let status = response.status();
     let text = response.text().unwrap_or_default();
@@ -1262,7 +1280,7 @@ fn resolve_babeldoc(candidate: &Path) -> Option<PathBuf> {
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
-    let extensions: &[&str] = if cfg!(windows) { &["", ".exe", ".cmd", ".bat"] } else { &[""] };
+    let extensions: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat"] } else { &[""] };
     let dirs = std::env::var_os("PATH")
         .map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
         .unwrap_or_default();
@@ -1334,8 +1352,16 @@ fn run_capture(binary: &Path, args: &[&str], timeout: Duration) -> Result<String
         command.creation_flags(0x08000000);
     }
     let mut child = command
+        .env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8")
         .spawn()
         .map_err(|err| anyhow!("无法执行 {}：{err}", binary.display()))?;
+    let mut stdout = child.stdout.take().ok_or_else(|| anyhow!("缺少进程输出管道"))?;
+    let (send, recv) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stdout.read_to_end(&mut bytes).map(|_| String::from_utf8_lossy(&bytes).into_owned());
+        let _ = send.send(result);
+    });
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
@@ -1351,11 +1377,7 @@ fn run_capture(binary: &Path, args: &[&str], timeout: Duration) -> Result<String
             Err(err) => return Err(anyhow!("{err}")),
         }
     }
-    let mut text = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.read_to_string(&mut text);
-    }
-    Ok(text)
+    Ok(recv.recv_timeout(deadline.saturating_duration_since(Instant::now()))??)
 }
 
 // --- Real engine progress ---------------------------------------------------
@@ -1698,11 +1720,12 @@ pub fn run_translation(library: Arc<Library>, job_id: String, paper_id: String, 
                 Ok(())
             });
         }
+        if cancel.load(Ordering::SeqCst) { return Err(anyhow!("cancelled")); }
         library.set_job_status(&job_id, "parsing", None, None);
         // The job timer starts when the engine process starts, not when the
         // first log line arrives.
         let started = Instant::now();
-        let mut child = cmd.spawn().map_err(|err| anyhow!(
+        let mut child = cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8").spawn().map_err(|err| anyhow!(
             "无法启动 BabelDOC（{}）：{err}。请在 设置 → 翻译引擎 检查可执行文件路径",
             babeldoc.display()
         ))?;
@@ -1758,10 +1781,12 @@ pub fn run_translation(library: Arc<Library>, job_id: String, paper_id: String, 
                 Ok(()) => (staged.clone(), true),
                 Err(_) => (output.clone(), false),
             };
-            cleanup_run_dir(&run_dir);
+            if staged_ok { cleanup_run_dir(&run_dir); }
             let attached = library.attach_translation(&paper_id, &prepared, &job_id, source_version_id.as_deref());
             if staged_ok {
                 let _ = std::fs::remove_file(&prepared);
+            } else {
+                cleanup_run_dir(&run_dir);
             }
             match attached {
                 Ok(_) => {},
@@ -1796,11 +1821,17 @@ fn wait_for_engine(
 ) -> Result<std::process::ExitStatus> {
     let (send, recv) = std::sync::mpsc::sync_channel(128);
     std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if send.send(line).is_err() { break; }
+        let mut reader = BufReader::new(stdout);
+        let mut bytes = Vec::new();
+        while let Ok(size) = reader.read_until(b'\n', &mut bytes) {
+            if size == 0 || send.send(String::from_utf8_lossy(&bytes).into_owned()).is_err() { break; }
+            bytes.clear();
         }
     });
     let mut cancelling_since: Option<Instant> = None;
+    let mut exited_at = None;
+    let mut status = None;
+    let mut eof = false;
     loop {
         if cancel.load(Ordering::SeqCst) {
             let first = cancelling_since.is_none();
@@ -1818,14 +1849,24 @@ fn wait_for_engine(
             #[cfg(not(any(unix,windows)))]
             {let _=(first,since);let _=child.kill();}
         }
-        match recv.recv_timeout(Duration::from_millis(50)) {
-            Ok(line) => on_line(line),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {},
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        if eof {
+            std::thread::sleep(Duration::from_millis(50));
+        } else {
+            match recv.recv_timeout(Duration::from_millis(50)) {
+                Ok(line) => on_line(line),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => eof = true,
+            }
         }
-        if child.try_wait()?.is_some() { break; }
+        if status.is_none() { status = child.try_wait()?; }
+        if let Some(status) = status {
+            let exited = exited_at.get_or_insert_with(Instant::now);
+            if eof || exited.elapsed() >= Duration::from_secs(1) {
+                while let Ok(line) = recv.try_recv() { on_line(line); }
+                return Ok(status);
+            }
+        }
     }
-    Ok(child.wait()?)
 }
 
 #[cfg(all(test, unix))]
@@ -2239,7 +2280,10 @@ mod diagnostic_tests {
         assert!(!plain.contains(crate::library::GLOSSARY_MARKER), "no injection outside the fallback window: {plain}");
 
         gateway.set_glossary_fallback(true);
-        chat(&gateway, vec![json!({"role":"system","content":"babeldoc-style prompt"})], 0.0, ThinkingMode::Disabled).unwrap();
+        reqwest::blocking::Client::new().post(format!("{}/chat/completions", gateway.base_url))
+            .bearer_auth(&gateway.token)
+            .json(&json!({"messages":[{"role":"system","content":"babeldoc-style prompt"}]}))
+            .send().unwrap().error_for_status().unwrap();
         let injected = wait_body(&|body| body.contains("babeldoc-style prompt"));
         assert!(injected.contains(crate::library::GLOSSARY_MARKER), "{injected}");
         assert!(injected.contains("Rollout -> 轨迹采样"), "{injected}");
@@ -2255,7 +2299,10 @@ mod diagnostic_tests {
         assert_eq!(untouched.matches(crate::library::GLOSSARY_MARKER).count(), 1, "{untouched}");
 
         // A request without a system message gets one prepended.
-        chat(&gateway, vec![json!({"role":"user","content":"hi"})], 0.0, ThinkingMode::Disabled).unwrap();
+        reqwest::blocking::Client::new().post(format!("{}/chat/completions", gateway.base_url))
+            .bearer_auth(&gateway.token)
+            .json(&json!({"messages":[{"role":"user","content":"hi"}]}))
+            .send().unwrap().error_for_status().unwrap();
         let prepended = wait_body(&|body| body.contains("\"content\":\"hi\""));
         assert!(prepended.contains("\"role\":\"system\""), "{prepended}");
         assert!(prepended.contains(crate::library::GLOSSARY_MARKER), "{prepended}");

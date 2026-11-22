@@ -79,8 +79,8 @@ fn fetch_models(lib: &Arc<Library>, params: &Value) -> Result<Value> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
-        .or_else(|| config.as_ref().map(|config| config.api_key.clone()).filter(|key| !key.is_empty()))
-        .or_else(|| std::env::var("MOONLIGHT_UPSTREAM_KEY").ok().filter(|key| !key.trim().is_empty()))
+        .or_else(|| lib.saved_key_for(&base_url))
+        .or_else(|| engine::is_loopback_upstream(&base_url).then(String::new))
         .ok_or_else(|| anyhow!("缺少 API Key：请先填写 API Key"))?;
     let timeout_ms = params
         .get("timeout_ms")
@@ -154,6 +154,7 @@ fn allowed_lan_method(method: &str) -> bool {
 /// its five hot read methods, then the whitelist is enforced, and only an
 /// allowed method reaches `dispatch`.
 fn lan_handler(lib: Arc<Library>, read_pool: Arc<search::ReadPool>) -> server::Handler {
+    let ai_active = std::sync::atomic::AtomicUsize::new(0);
     Arc::new(move |method: &str, params: &Value| match method {
         "list_papers_page" => read_pool.list_page(params),
         "get_paper" => {
@@ -171,7 +172,25 @@ fn lan_handler(lib: Arc<Library>, read_pool: Arc<search::ReadPool>) -> server::H
         }
         // The whitelist runs before `dispatch`: dangerous/unknown methods never
         // execute any library code and are mapped to HTTP 403 by the server.
-        _ if allowed_lan_method(method) => dispatch(&lib, method, params),
+        "paper_pdf" => {
+            let mut info = dispatch(&lib, method, params)?;
+            if let Some(fields) = info.as_object_mut() { fields.remove("path"); }
+            Ok(info)
+        }
+        _ if allowed_lan_method(method) => {
+            if executor_for(method) != Some(Executor::Network) { return dispatch(&lib, method, params); }
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            if ai_active.fetch_add(1, Ordering::AcqRel) >= 4 {
+                ai_active.fetch_sub(1, Ordering::AcqRel);
+                return Err(anyhow!("问答任务较多，请稍后重试"));
+            }
+            struct Slot<'a>(&'a AtomicUsize);
+            impl Drop for Slot<'_> {
+                fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
+            }
+            let _slot = Slot(&ai_active);
+            dispatch(&lib, method, params)
+        },
         _ => Err(server::LanForbidden.into()),
     })
 }
@@ -270,7 +289,7 @@ fn main() {
 
     // The LAN endpoint reuses `dispatch` verbatim, so the Pad speaks the same
     // protocol as Electron instead of a second implementation.
-    // 平板 HTTP 端的分页检索走独立的只读连接池，不抢唯一的写连接
+    // HTTP 与 stdio 的分页检索共用只读连接池，不抢唯一的写连接
     // （`dispatch` 的 `list_papers_page` 分支依赖 `lib.conn()` 互斥锁）。
     let read_pool = std::sync::Arc::new(search::ReadPool::new(
         lib.root().join("library.db"),
@@ -320,7 +339,7 @@ fn main() {
     let (read_tx, read_rx) = std::sync::mpsc::sync_channel::<Value>(READ_QUEUE);
     let mut workers = spawn_responders("ai-network", NETWORK_WORKERS, network_rx, &lib, &out);
     workers.extend(spawn_responders("local-writer", 1, local_rx, &lib, &out));
-    workers.extend(spawn_readers(READ_WORKERS, read_rx, &lib, &out));
+    workers.extend(spawn_readers(READ_WORKERS, read_rx, &read_pool, &out));
 
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
@@ -362,8 +381,8 @@ fn main() {
     drop(network_tx);
     drop(local_tx);
     drop(read_tx);
+    let _ = lib.shutdown();
     for worker in workers { let _ = worker.join(); }
-    let _=lib.shutdown();
     let until=std::time::Instant::now()+std::time::Duration::from_secs(3);
     while std::time::Instant::now()<until {
         let active:i64=lib.conn().query_row("SELECT count(*) FROM jobs WHERE status NOT IN ('completed','failed','cancelled')",[],|r|r.get(0)).unwrap_or(0);
@@ -391,7 +410,8 @@ fn executor_for(method: &str) -> Option<Executor> {
         | "refresh_metadata" | "check_babeldoc" | "fetch_models" => Some(Executor::Network),
         // 会批量写库或搬运大文件的本地重任务，必须串行。
         "import_pdfs" | "import_pdf_with_metadata" | "zotero_import" | "zotero_api_import" | "export" | "export_annotated_pdf"
-        | "backup_create" | "backup_restore" => Some(Executor::LocalWrite),
+        | "backup_create" | "backup_restore" | "purge_paper" | "empty_trash"
+        | "sync_start" | "sync_test" | "sync_resolve" | "zotero_probe" => Some(Executor::LocalWrite),
         // FEAT-UX-02/03/04: merging rewrites many rows, bibliography import
         // writes a batch of papers and saving the glossary replaces a table —
         // all three belong on the single local writer, never the RPC thread.
@@ -433,39 +453,25 @@ fn spawn_responders(
     }).collect()
 }
 
-/// 只读池：每个 worker 一条独立只读连接，一条请求一个快照。
-///
-/// 连接打开后先注册 `han_bigrams`（幂等、无副作用）：只读连接目前不会执行
-/// 二元组触发器，但这样任何复用该连接执行写路径的代码都不会因缺函数而失败。
+/// 每条读请求从共享池借用连接，在一个 SQLite 快照中完成。
 fn spawn_readers(
     count: usize,
     queue: std::sync::mpsc::Receiver<Value>,
-    lib: &Arc<Library>,
+    read_pool: &Arc<search::ReadPool>,
     out: &Arc<Mutex<std::io::Stdout>>,
 ) -> Vec<std::thread::JoinHandle<()>> {
     let queue = Arc::new(Mutex::new(queue));
     (0..count).map(|index| {
         let queue = Arc::clone(&queue);
         let output = Arc::clone(out);
-        let db = lib.root().join("library.db");
+        let read_pool = Arc::clone(read_pool);
         std::thread::Builder::new()
             .name(format!("read-page-{index}"))
             .spawn(move || {
-                let mut conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                    .and_then(|conn| -> rusqlite::Result<rusqlite::Connection> {
-                        search::register(&conn)?;
-                        Ok(conn)
-                    });
                 loop {
                     let received = { queue.lock().unwrap().recv() };
                     let request = match received { Ok(request) => request, Err(_) => break };
-                    let result: Result<Value> = (|| {
-                        let conn = conn.as_mut().map_err(|e| anyhow!("cannot open read connection: {e}"))?;
-                        let tx = conn.transaction()?;
-                        let value = search::list_page(&tx, &request["params"])?;
-                        tx.commit()?;
-                        Ok(value)
-                    })();
+                    let result = read_pool.list_page(&request["params"]);
                     let id = request.get("id").cloned().unwrap_or(Value::Null);
                     match result {
                         Ok(value) => emit(&output, json!({"protocol":1,"id":id,"ok":true,"result":value})),
@@ -481,7 +487,8 @@ fn respond(lib: &Arc<Library>, out: &Arc<Mutex<std::io::Stdout>>, request: &Valu
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let method = request.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let params = request.get("params").cloned().unwrap_or(json!({}));
-        let result = dispatch(lib, method, &params);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(lib, method, &params)))
+        .unwrap_or_else(|_| Err(anyhow!("请求处理异常，请重试")));
         match result {
             Ok(value) => emit(&out, json!({"protocol": 1, "id": id, "ok": true, "result": value})),
             Err(err) => emit(&out, json!({"protocol": 1, "id": id, "ok": false, "error": err.to_string()})),
@@ -509,8 +516,8 @@ fn dispatch(lib: &Arc<Library>, method: &str, params: &Value) -> Result<Value> {
         })),
         "sync_configure" => sync::configure(lib,params),
         "sync_status" => sync::status(lib),
-        "sync_start" => sync::start(lib,false),
-        "sync_test" => sync::start(lib,true),
+        "sync_start" => sync::start(lib, false, None),
+        "sync_test" => sync::start(lib, true, params.get("profile")),
         "sync_cancel" => Ok(sync::cancel(lib)),
         "sync_conflicts" => sync::conflicts(lib),
         "sync_resolve" => sync::resolve(lib,&param_str(params,"id")?,&param_str(params,"choice")?),
@@ -547,9 +554,13 @@ fn dispatch(lib: &Arc<Library>, method: &str, params: &Value) -> Result<Value> {
         // queue behind an import, and it does not touch `papers.updated_at`.
         "set_reading_position" => lib.set_reading_position(
             &param_str(params, "paper_id")?,
-            params.get("page").and_then(Value::as_i64).unwrap_or(0),
+            match params.get("page") {
+                Some(value) => value.as_i64().ok_or_else(|| anyhow!("阅读页码必须是整数"))?,
+                None => 0,
+            },
             params.get("fraction").and_then(Value::as_f64).unwrap_or(0.0),
             params.get("mode").and_then(Value::as_str).unwrap_or("source"),
+            params.get("version_id").and_then(Value::as_str),
         ),
         "trash_paper" => {
             lib.trash(&param_str(params, "paper_id")?)?;
@@ -663,6 +674,7 @@ fn dispatch(lib: &Arc<Library>, method: &str, params: &Value) -> Result<Value> {
         "list_jobs" => lib.list_jobs(),
         "get_job" => lib.get_job(&param_str(params, "job_id")?),
         "paper_pdf" => lib.paper_pdf(&param_str(params, "paper_id")?, params.get("kind").and_then(|v| v.as_str()).unwrap_or("source"), params.get("version_id").and_then(Value::as_str)),
+        "pdf_stream_path" => Ok(json!({"path": lib.pdf_stream_path(&param_str(params, "version_id")?)?.to_string_lossy()})),
         "version_path" => Ok(json!({"path": lib.version_path(&param_str(params, "version_id")?)?.to_string_lossy()})),
         "set_blocks" => {
             lib.set_blocks(
@@ -735,7 +747,7 @@ fn dispatch(lib: &Arc<Library>, method: &str, params: &Value) -> Result<Value> {
                 .map(str::trim)
                 .filter(|model| !model.is_empty() && model.len() <= 200)
                 .map(str::to_string);
-            let selected = requested.or_else(|| if method == "explain" { lib.chat_model() } else { None });
+            let selected = requested.or_else(|| if method == "explain" { lib.fallback_chat_model() } else { None });
             if let Some(model) = selected {
                 gateway.model = model;
             }
@@ -1085,6 +1097,18 @@ mod tests {
 
         let export = dispatch(&lib, "export", &json!({"paper_ids":["a"],"format":"gbt7714"})).unwrap();
         assert_eq!(export["text"], json!("[1] Batch E Primary[J/OL]."));
+
+        let revision = i64::MAX - 10;
+        lib.conn().execute("UPDATE papers SET updated_at=? WHERE id='a'", [revision]).unwrap();
+        let changed = dispatch(&lib, "bulk_set_status", &json!({"paper_ids":["a","a"],"status":"read"})).unwrap();
+        assert_eq!(changed["updated"], 1);
+        assert_eq!(lib.get_paper("a").unwrap()["updated_at"], revision + 1);
+        lib.trash("a").unwrap();
+        assert_eq!(lib.get_paper("a").unwrap()["updated_at"], revision + 2);
+        let restored = dispatch(&lib, "bulk_restore", &json!({"paper_ids":["a"]})).unwrap();
+        assert_eq!(restored["updated"], 1);
+        assert_eq!(lib.get_paper("a").unwrap()["updated_at"], revision + 3);
+        assert!(lib.restore("b").is_err());
 
         drop(lib);
         std::fs::remove_dir_all(root).unwrap();

@@ -50,11 +50,11 @@
 .theme-btn { color: var(--accent); }
 .pdf-night-pill { display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--line); border-radius: 999px; padding: 3px 8px; font-size: 11px; color: var(--muted); }
 .pdf-night-pill.on { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent); }
-.reader.zen .reader-head { transition: transform 0.18s ease; }
-.reader.zen:not(.head-peek) .reader-head { transform: translateY(-100%); }
-.reader.zen .zen-reveal { position: fixed; top: 0; left: 0; right: 0; height: 12px; z-index: 40; }
-[data-reader-zen="true"] .workspace-tabs { display: none; }
-[data-reader-zen="true"] .library-sidebar { display: none; }
+.reader.zen .reader-head.zen-head { position: absolute; inset: 0 0 auto; z-index: 68; transition: transform 0.18s ease; }
+.reader.zen .zen-head:not(.peek):not(:has(:focus-visible)) { transform: translateY(-100%); visibility: hidden; }
+.reader.zen .zen-reveal { position: absolute; top: 0; left: 0; right: 0; height: 12px; z-index: 40; }
+.reader.zen :is(.side, .side-reopen, .side-resizer) { display: none; }
+.app:has(.workspace-pane:not([hidden]) .reader.zen) .workspace-tabs { display: none; }
 
 /* Shortcuts cheat-sheet. */
 .shortcuts-modal { width: min(760px, 96vw); }

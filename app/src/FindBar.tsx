@@ -7,15 +7,16 @@ type Props = {
   onJump: (page: number, bbox?: number[]) => void;
   onResults: (matches: FindMatch[], index: number) => void;
   onClose: () => void;
-  /** Prefilled query when the reader was opened from a search hit. */
-  initialQuery?: string;
+  query: string;
+  onQueryChange: (query: string) => void;
+  focusRequest: number;
   /** Prefer a hit on this one-based page (the page the user clicked in the library). */
   preferredPage?: number;
+  pages?: ReadonlySet<number>;
 };
 
 /** In-document find bar: debounced search, case option, all-hit highlights. */
-export default function FindBar({ pane, onJump, onResults, onClose, initialQuery = "", preferredPage }: Props) {
-  const [query, setQuery] = useState(initialQuery);
+export default function FindBar({ pane, onJump, onResults, onClose, query, onQueryChange, focusRequest, preferredPage, pages }: Props) {
   const [matches, setMatches] = useState<FindMatch[] | null>(null);
   const [index, setIndex] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -24,14 +25,18 @@ export default function FindBar({ pane, onJump, onResults, onClose, initialQuery
   const input = useRef<HTMLInputElement>(null);
   const token = useRef(0);
   const attempts = useRef(0);
-  const consumedPreferred = useRef(false);
+  const debounceTimer = useRef(0);
   const retryTimer = useRef(0);
+  const scan = useRef<AbortController>();
   const runRef = useRef<(needle: string) => Promise<void>>(async () => undefined);
+  const cancelPending = useCallback(() => {
+    token.current++;
+    scan.current?.abort();
+    window.clearTimeout(debounceTimer.current);
+    window.clearTimeout(retryTimer.current);
+  }, []);
 
-  useEffect(() => () => window.clearTimeout(retryTimer.current), []);
-
-  useEffect(() => { input.current?.focus(); input.current?.select(); }, []);
-  useEffect(() => { if (initialQuery) setQuery(initialQuery); }, [initialQuery]);
+  useEffect(() => { input.current?.focus(); input.current?.select(); }, [focusRequest]);
 
   const land = useCallback((rows: FindMatch[], next: number) => {
     const match = rows[next];
@@ -40,7 +45,11 @@ export default function FindBar({ pane, onJump, onResults, onClose, initialQuery
   }, [onJump, onResults]);
 
   const run = useCallback(async (needle: string) => {
+    window.clearTimeout(debounceTimer.current);
+    window.clearTimeout(retryTimer.current);
+    if (!needle) return;
     const current = ++token.current;
+    scan.current?.abort();
     setBusy(true); setError("");
     // The find bar can mount a few frames before pdf.js registers PaneApi.
     // Retry briefly instead of reporting a false "no match".
@@ -54,41 +63,39 @@ export default function FindBar({ pane, onJump, onResults, onClose, initialQuery
       return;
     }
     attempts.current = 0;
+    const controller = new AbortController();
+    scan.current = controller;
     try {
-      const rows = (await (caseSensitive ? pane.current.find(needle, { caseSensitive: true }) : pane.current.find(needle))) || [];
+      const rows = (await pane.current.find(needle, { caseSensitive, signal: controller.signal, ...(pages && { pages }) })) || [];
       if (current !== token.current) return;
       // A search opened from `p.X 直达` must land on that page's hit, not on the
       // first occurrence (which is often the abstract on page 1).
-      const preferred = !consumedPreferred.current && preferredPage
+      const preferred = preferredPage
         ? rows.findIndex((row) => row.page === preferredPage)
         : -1;
-      consumedPreferred.current = true;
       const next = preferred >= 0 ? preferred : 0;
       setMatches(rows); setIndex(next); land(rows, next);
     } catch (e) {
       if (current !== token.current) return;
       setError((e as Error).message); setMatches([]); onResults([], 0);
     } finally {
+      if (scan.current === controller) scan.current = undefined;
       if (current === token.current) setBusy(false);
     }
-  }, [caseSensitive, pane, land, onResults, preferredPage]);
+  }, [caseSensitive, pane, land, onResults, preferredPage, pages]);
   runRef.current = run;
 
   useEffect(() => {
     const needle = query.trim();
     setMatches(null);
     setIndex(0);
+    setBusy(false);
+    setError("");
     onResults([], 0);
     attempts.current = 0;
-    consumedPreferred.current = false;
-    window.clearTimeout(retryTimer.current);
-    if (!needle) {
-      token.current++;
-      return;
-    }
-    const timer = setTimeout(() => { void runRef.current(needle); }, 300);
-    return () => clearTimeout(timer);
-  }, [query, caseSensitive, onResults, preferredPage]);
+    if (needle) debounceTimer.current = window.setTimeout(() => { void runRef.current(needle); }, 300);
+    return cancelPending;
+  }, [query, caseSensitive, onResults, preferredPage, pages, cancelPending]);
 
   const step = (delta: number) => {
     const rows = matches || [];
@@ -100,12 +107,12 @@ export default function FindBar({ pane, onJump, onResults, onClose, initialQuery
   return <div className="find-bar" role="search" aria-label="文内查找">
     <Search size={14} className="find-icon" />
     <input ref={input} aria-label="文内查找关键词" placeholder="在本文中查找…" value={query}
-      onChange={(event) => setQuery(event.target.value)}
+      onChange={(event) => { cancelPending(); onQueryChange(event.target.value); }}
       onKeyDown={(event) => {
-        if (event.key === "Enter") { event.preventDefault(); if (matches && matches.length) step(event.shiftKey ? -1 : 1); else void run(query.trim()); }
-        if (event.key === "Escape") onClose();
+        if (event.key === "Enter" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) { event.preventDefault(); if (matches && matches.length) step(event.shiftKey ? -1 : 1); else void run(query.trim()); }
+        if (event.key === "Escape") { event.stopPropagation(); onClose(); }
       }} />
-    <button className={caseSensitive ? "icon-btn on" : "icon-btn"} aria-label="区分大小写" aria-pressed={caseSensitive} title="区分大小写" onClick={() => setCaseSensitive((value) => !value)}><CaseSensitive size={15} /></button>
+    <button className={caseSensitive ? "icon-btn on" : "icon-btn"} aria-label="区分大小写" aria-pressed={caseSensitive} title="区分大小写" onClick={() => { cancelPending(); setCaseSensitive((value) => !value); }}><CaseSensitive size={15} /></button>
     <span className="find-count" role="status">
       {busy ? <Loader2 className="spin" size={13} /> : matches === null ? "" : matches.length ? `${index + 1}/${matches.length}` : "无匹配"}
     </span>

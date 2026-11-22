@@ -564,22 +564,23 @@ test('importIdentifier imports a DOI paper through the Crossref PDF link', async
   });
 });
 
-test('importIdentifier rejects a DOI without an open PDF before touching the sidecar', async () => {
+test('importIdentifier saves metadata when a DOI has no open PDF', async () => {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'moonlight-import-test-'));
   try {
     const closed = { message: { DOI, title: [DOI_TITLE], author: [], link: [] } };
-    const sidecar = fakeSidecar({});
-    await assert.rejects(
-      importIdentifier({
-        input: DOI,
-        callSidecar: sidecar.call,
-        fetchImpl: fakeFetch([['api.crossref.org', jsonResponse(closed)]]).fetchImpl,
-        tmpDir: dir,
-        downloadUrl: async () => { throw new Error('must not download'); },
-      }),
-      /该 DOI 没有可下载的开放 PDF/
-    );
-    assert.deepEqual(sidecar.calls, []);
+    const sidecar = fakeSidecar({
+      import_bibliography: () => ({ imported: 1, duplicates: 0, failed: 0 }),
+      list_papers: () => [{ id: 'paper-meta', title: DOI_TITLE, doi: DOI }],
+    });
+    const result = await importIdentifier({
+      input: DOI,
+      callSidecar: sidecar.call,
+      fetchImpl: fakeFetch([['api.crossref.org', jsonResponse(closed)]]).fetchImpl,
+      tmpDir: dir,
+      downloadUrl: async () => { throw new Error('must not download'); },
+    });
+    assert.equal(result.paper_id, 'paper-meta');
+    assert.equal(result.metadata_only, true);
   } finally {
     await fsp.rm(dir, { recursive: true, force: true });
   }

@@ -1,10 +1,10 @@
 import { act, fireEvent, render, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import PdfPane, {extractFiguresFromPage, getEffectiveViewport, matchTextReference, rotateRectFromDisplay, rotateRectToDisplay, type PaneApi, pixelBudget} from '../src/PdfPane';
+import PdfPane, {extractFiguresFromPage, getEffectiveViewport, matchTextReference, resolvePdfDestination, rotateRectFromDisplay, rotateRectToDisplay, type PaneApi, pixelBudget} from '../src/PdfPane';
 const {pdf}=vi.hoisted(()=>({pdf:{getPage:vi.fn(),destroy:vi.fn(),cancel:vi.fn(),cleanup:vi.fn(),textCancel:vi.fn(),getDocument:vi.fn(),numPages:500}}));
 vi.mock('pdfjs-dist',()=>({
   GlobalWorkerOptions:{},Util:{transform:(_a:any,b:any)=>b},
-  getDocument:(options:any)=>{pdf.getDocument(options);return {promise:Promise.resolve({numPages:pdf.numPages,getPage:pdf.getPage}),destroy:pdf.destroy};},
+  getDocument:(options:any)=>pdf.getDocument(options) ?? {promise:Promise.resolve({numPages:pdf.numPages,getPage:pdf.getPage}),destroy:pdf.destroy},
   TextLayer:class {
     private options:any;
     constructor(options:any){this.options=options;}
@@ -32,6 +32,28 @@ beforeEach(()=>{
   }));
 });
 describe('virtual PDF pages',()=>{
+  it('retries a document whose first load failed',async()=>{
+    pdf.getDocument.mockImplementationOnce(()=>({promise:Promise.reject(new Error('临时读取失败')),destroy:pdf.destroy}));
+    const view=render(<PdfPane url="http://localhost/test.pdf" scale={1} annotations={[]} side="source"/>);
+    await view.findByText('无法载入 PDF：临时读取失败');
+    fireEvent.click(view.getByRole('button',{name:'重新加载 PDF'}));
+    await waitFor(()=>expect(view.container.querySelector('canvas[data-rendered=true]')).not.toBeNull());
+    expect(view.queryByRole('alert')).toBeNull();
+  });
+  it('resolves zero-based and named PDF destinations using the cropped page viewport',async()=>{
+    const document={
+      numPages:10,
+      getDestination:vi.fn(async()=>[5,{name:'FitH'},680]),
+      getPage:vi.fn(async()=>({getViewport:()=>({
+        viewBox:[12,20,612,820],height:800,
+        convertToViewportPoint:(x:number,y:number)=>[x-12,820-y],
+      })})),
+    } as unknown as Parameters<typeof resolvePdfDestination>[0];
+    expect(await resolvePdfDestination(document,[3,{name:'XYZ'},null,null,null])).toEqual({page:4,fraction:0});
+    expect(await resolvePdfDestination(document,'chapter-two')).toEqual({page:6,fraction:0.175});
+    expect(await resolvePdfDestination(document,[4,{name:'FitR'},20,400,420,620])).toEqual({page:5,fraction:0.25});
+    expect(await resolvePdfDestination(document,[10,{name:'Fit'}])).toBeNull();
+  });
   it('bounds backing pixels at high zoom on a HiDPI screen without changing layout size',async()=>{
     const old=window.devicePixelRatio;
     Object.defineProperty(window,'devicePixelRatio',{value:2,configurable:true});
@@ -108,7 +130,22 @@ describe('virtual PDF pages',()=>{
     await waitFor(()=>expect(view.container.querySelector('canvas')).not.toBeNull());
     view.rerender(<PdfPane bytes={bytes} scale={2} annotations={[]} side="source"/>);
     await waitFor(()=>expect(pdf.cancel).toHaveBeenCalled());
+    await waitFor(()=>expect(view.container.querySelector('canvas[data-scale="2"]')).not.toBeNull());
+    expect(pdf.textCancel).not.toHaveBeenCalled();
     expect(view.container.querySelectorAll('.page-holder').length).toBeLessThan(8);
+  });
+  it('does not continue scanning pages when in-document find is cancelled',async()=>{
+    const controller=new AbortController();
+    let pane:PaneApi|null=null;
+    const view=render(<PdfPane bytes={new Uint8Array([1])} scale={1} annotations={[]} side="source" registerApi={(api)=>{pane=api;}}/>);
+    await waitFor(()=>expect(view.container.querySelector('canvas[data-rendered=true]')).not.toBeNull());
+    const callsBefore=pdf.getPage.mock.calls.length;
+    pdf.getPage.mockImplementationOnce(async()=>{
+      controller.abort();
+      return {cleanup:pdf.cleanup};
+    });
+    expect(await pane!.find('needle',{signal:controller.signal})).toEqual([]);
+    expect(pdf.getPage.mock.calls.length).toBe(callsBefore+1);
   });
   it('draws a marquee from a single finger without an Alt key in area mode',async()=>{
     const onArea=vi.fn();

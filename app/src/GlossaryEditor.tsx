@@ -154,10 +154,11 @@ export default function GlossaryEditor({ defaultOpen = false, onCountChange }: G
       if (typeof api.glossary !== "function") throw new Error("当前客户端不支持术语表，请升级桌面客户端");
       const result = await api.glossary();
       setRows(toRows(result?.terms ?? []));
+      setLoaded(true);
     } catch (reason) {
       setError((reason as Error).message || "加载术语表失败");
     } finally {
-      setLoaded(true);
+      loadStarted.current = false;
       setLoading(false);
     }
   };
@@ -192,13 +193,14 @@ export default function GlossaryEditor({ defaultOpen = false, onCountChange }: G
   };
 
   const save = async () => {
+    if (!loaded || saving) return;
     setSaving(true);
     setError("");
     setMessage("");
     const terms = normalizeGlossaryTerms(rows);
-    if (!terms.length) {
+    if (!terms.length && rows.some((row) => row.source.trim() || row.target.trim())) {
       setSaving(false);
-      setError("请至少填写一条「原文 → 译法」完整的术语");
+      setError("请至少填写一条完整的术语，或删除未完成的条目");
       return;
     }
     try {
@@ -248,19 +250,11 @@ export default function GlossaryEditor({ defaultOpen = false, onCountChange }: G
     }
   };
 
-  const exportCsv = () => {
+  const exportCsv = async () => {
     setError("");
     try {
-      const csv = glossaryToCsv(rows);
-      const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = "glossary.csv";
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 0);
-      setMessage(`已导出 ${normalizeGlossaryTerms(rows).length} 条术语 CSV`);
+      const result = await api.saveText("glossary.csv", glossaryToCsv(rows)) as { saved?: boolean };
+      if (result.saved) setMessage(`已导出 ${normalizeGlossaryTerms(rows).length} 条术语 CSV`);
     } catch {
       setError("当前环境不支持下载 CSV，请检查桌面客户端权限");
     }
@@ -283,7 +277,7 @@ export default function GlossaryEditor({ defaultOpen = false, onCountChange }: G
             <button className="btn" onClick={importPresets}><Wand2 size={14} />导入 AI/CS 常用预设</button>
             <button className="btn" onClick={() => fileRef.current?.click()}><Upload size={14} />导入 CSV</button>
             <button className="btn" onClick={exportCsv}><Download size={14} />导出 CSV</button>
-            <button className="btn primary" disabled={saving || loading} onClick={() => void save()}>
+            <button className="btn primary" disabled={saving || loading || !loaded} onClick={() => void save()}>
               {saving ? <Loader2 className="spin" size={14} /> : <CheckCircle2 size={14} />}保存术语表
             </button>
             <input
@@ -299,6 +293,7 @@ export default function GlossaryEditor({ defaultOpen = false, onCountChange }: G
               }}
             />
           </div>
+          {!loading && !loaded && error && <button className="btn tiny" onClick={() => void load()}>重试加载</button>}
           {loading && <p className="small muted" role="status">正在加载术语表…</p>}
           {!loading && !rows.length && <p className="small muted">尚未添加术语，可手工添加、导入 CSV 或使用 AI/CS 常用预设。</p>}
           {rows.length > 0 && (

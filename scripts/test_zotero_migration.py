@@ -5,6 +5,7 @@ All source/destination data is created under a temporary directory.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -233,6 +234,33 @@ await doc.destroy();
         report=self.migrate(copy_attachments=False,linked_base_dir=str(self.linked))
         self.assertGreater(report['imported'],0) # Deleted provenance cannot strand a record.
 
+    def test_purge_reclaims_the_snapshot_bundle_after_its_last_reference(self):
+        self.migrate(linked_base_dir=str(self.linked))
+        main = self.main_paper()['id']
+        group = self.call('list_papers_page', query='Group Paper')['items'][0]['id']
+        library = self.base/'library'
+        with sqlite3.connect(library/'library.db') as conn:
+            rel = conn.execute("SELECT rel_path FROM zotero_files WHERE attachment_key='SNAP0001'").fetchone()[0]
+            conn.execute(
+                """INSERT INTO zotero_files(id,paper_id,attachment_key,title,content_type,rel_path,status)
+                   VALUES('shared-snapshot',?,'SNAPSHARED','Shared snapshot','text/html',?,'copied')""",
+                (group, rel),
+            )
+        bundle = (library/rel).parent
+        image = bundle/'assets/figure.png'
+        self.assertTrue(image.is_file())
+        self.call('trash_paper', paper_id=main)
+        self.call('purge_paper', paper_id=main)
+        self.assertTrue(image.is_file(), 'a remaining attachment still owns the bundle')
+
+        self.call('trash_paper', paper_id=group)
+        deleted = self.call('bulk_purge', paper_ids=[group, group])
+        self.assertEqual(deleted['purged'], 1)
+        self.assertEqual(deleted['failed'], [])
+        self.assertEqual(deleted['retained_files'], 0)
+        self.assertFalse(bundle.exists())
+        self.assertTrue((self.source/'storage/SNAP0001/assets/figure.png').is_file())
+
     def test_live_wal_snapshot_includes_committed_rows(self):
         self.db.execute('PRAGMA journal_mode=WAL')
         self.item(100,'WAL00001',title='WAL-only committed paper')
@@ -241,6 +269,58 @@ await doc.destroy();
         self.migrate()
         self.assertEqual(self.call('list_papers_page',query='WAL-only')['total'],1)
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM items WHERE itemID=100').fetchone()[0],1)
+
+    def test_failed_attachment_copy_cleans_up_earlier_files_for_the_item(self):
+        self.db.execute('INSERT OR IGNORE INTO deletedItems(itemID) VALUES(15)')
+        self.db.commit()
+        self.call('ping')
+        files=self.base/'library/files'
+        primary=files/(hashlib.sha256(self.pdf.read_bytes()).hexdigest()+'.pdf')
+        blocked=files/(hashlib.sha256(self.other.read_bytes()).hexdigest()+'.pdf')
+        blocked.mkdir()
+        report=self.call('zotero_import',data_dir=str(self.source),linked_base_dir=str(self.linked))
+        self.assertTrue(any(error.get('item')=='PAPER001' for error in report['errors']))
+        self.assertFalse(primary.exists())
+        self.assertEqual(self.call('list_papers_page',query='Main Paper')['total'],0)
+
+    def test_copied_pdf_reimport_repairs_a_corrupted_managed_copy(self):
+        self.migrate()
+        pid=self.main_paper()['id']
+        info=self.call('paper_pdf',paper_id=pid,kind='source')
+        managed=Path(info['path'])
+        original=managed.read_bytes()
+        managed.write_bytes(self.other.read_bytes())
+        self.assertNotEqual(managed.read_bytes(),original)
+        self.migrate()
+        repaired=self.call('paper_pdf',paper_id=pid,kind='source')
+        self.assertEqual(repaired['version_id'],info['version_id'])
+        self.assertEqual(Path(repaired['path']).read_bytes(),original)
+
+    def test_link_reimport_falls_back_to_the_original_when_the_managed_copy_is_corrupt(self):
+        self.db.execute('INSERT INTO deletedItems(itemID) VALUES(15)')
+        self.db.commit()
+        self.migrate()
+        pid=self.main_paper()['id']
+        current=self.call('paper_pdf',paper_id=pid,kind='source')
+        Path(current['path']).write_bytes(self.other.read_bytes())
+        self.migrate(copy_attachments=False)
+        linked=self.call('paper_pdf',paper_id=pid,kind='source')
+        self.assertEqual(linked['version_id'],current['version_id'])
+        self.assertEqual(Path(linked['path']),self.source/'storage/ATTACH01/primary.pdf')
+
+    def test_link_reimport_keeps_a_copied_html_snapshot(self):
+        self.migrate(copy_attachments=True,linked_base_dir=str(self.linked))
+        with sqlite3.connect(self.base/'library/library.db') as conn:
+            before=conn.execute("SELECT status,rel_path FROM zotero_files WHERE attachment_key='SNAP0001'").fetchone()
+            self.migrate(copy_attachments=False,linked_base_dir=str(self.linked))
+            (self.source/'storage/SNAP0001/index.html').unlink()
+            after=conn.execute("SELECT status,rel_path FROM zotero_files WHERE attachment_key='SNAP0001'").fetchone()
+        self.assertEqual(before,after)
+        self.assertEqual(after[0],'copied')
+        self.assertTrue((self.base/'library'/after[1]).is_file())
+        backup=self.call('backup_create',parent=str(self.base/'backups'))
+        restored=self.call('backup_restore',source=backup['path'],parent=str(self.base/'restores'))
+        self.assertTrue((Path(restored['path'])/after[1]).is_file())
 
     def test_invalid_attachment_preserves_the_record_and_can_be_retried(self):
         bad=self.source/'storage/BAD00001/bad.pdf'
@@ -286,11 +366,13 @@ await doc.destroy();
 
 
 if __name__=='__main__':
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--report',type=Path)
+    args=parser.parse_args()
     suite=unittest.defaultTestLoader.loadTestsFromTestCase(Migration)
     result=unittest.TextTestRunner(verbosity=2).run(suite)
-    if result.wasSuccessful():
-        out=ROOT/'artifacts/validation/zotero-20261101'
-        out.mkdir(parents=True,exist_ok=True)
+    if result.wasSuccessful() and args.report:
+        args.report.parent.mkdir(parents=True,exist_ok=True)
         # Temporary source paths are retained as test evidence, not user paths.
-        (out/'migration.json').write_text(json.dumps({'tests':result.testsRun,'source':'official Zotero userdata.sql, schema 130; synthetic records and PDFs','results':RESULTS},indent=2)+'\n')
+        args.report.write_text(json.dumps({'tests':result.testsRun,'source':'official Zotero userdata.sql, schema 130; synthetic records and PDFs','results':RESULTS},indent=2)+'\n')
     raise SystemExit(not result.wasSuccessful())

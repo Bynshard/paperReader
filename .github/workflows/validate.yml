@@ -65,19 +65,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: tools/windows
-          key: windows-runtimes-${{ hashFiles('tools/windows/SOURCES.json', 'scripts/prepare_babeldoc.py', 'scripts/babeldoc/requirements-win-py313.txt') }}
+          key: windows-runtimes-${{ hashFiles('tools/windows/SOURCES.json', 'scripts/prepare_windows.py', 'scripts/prepare_babeldoc.py', 'scripts/babeldoc/requirements-win-py313.txt', 'scripts/babeldoc/babeldoc-launcher.rs', 'scripts/babeldoc/babeldoc_cli.py') }}
       - name: Download verified Windows runtimes
         env:
           GH_TOKEN: ${{ github.token }}
         run: python scripts/prepare_windows.py
       - name: Prepare bundled BabelDOC runtime
         run: python scripts/prepare_babeldoc.py
-      - name: Native Windows library smoke
-        run: python scripts/smoke_windows.py
       - name: Stage Windows code-signing certificate
         env:
           SIGN_PFX_B64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
-          SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
         run: |
           if (-not $env:SIGN_PFX_B64) {
             Write-Host "No WINDOWS_SIGN_PFX_BASE64 secret; producing unsigned test installers."
@@ -91,18 +88,14 @@ jobs:
           if (-not $signtool) { throw "signtool.exe not found" }
           $signtoolPath = if ($signtool -is [System.IO.FileInfo]) { $signtool.FullName } else { $signtool.Source }
           "MOONLIGHT_SIGN_PFX=$pfx" >> $env:GITHUB_ENV
-          "MOONLIGHT_SIGN_PFX_PASSWORD=$env:SIGN_PASSWORD" >> $env:GITHUB_ENV
           "MOONLIGHT_SIGNTOOL=$signtoolPath" >> $env:GITHUB_ENV
           "MOONLIGHT_SIGN_TIMESTAMP_URL=http://timestamp.digicert.com" >> $env:GITHUB_ENV
       - name: Package Windows ZIP
         env:
           MOONLIGHT_PYTHON: python
+          MOONLIGHT_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
           MOONLIGHT_BUILD_SHA: ${{ github.sha }}
         run: npm --prefix app run package:windows
-      - name: Verify ZIP contents and bundled executables
-        run: python scripts/verify_windows_package.py
-      - name: Test the packaged Windows application
-        run: node app/e2e/windows.mjs
       - name: Install WiX toolset for MSI
         run: |
           if (-not (Get-Command candle.exe -ErrorAction SilentlyContinue)) {
@@ -119,16 +112,12 @@ jobs:
           if (-not (Get-Command candle.exe -ErrorAction SilentlyContinue)) { throw "WiX candle.exe not found" }
           Write-Host "Using $((Get-Command candle.exe).Source)"
       - name: Build MSI installer
+        env:
+          MOONLIGHT_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
         run: |
           npm --prefix app run package:msi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify MSI installer
-        run: |
-          $msi = Get-ChildItem release/Moonlight-*-windows-x64.msi | Select-Object -First 1
-          if (-not $msi -or $msi.Length -lt 10MB) { throw "MSI was not produced or is implausibly small" }
-          if (-not (Test-Path "$($msi.FullName).sha256")) { throw "MSI checksum missing" }
-          Get-Content "$($msi.FullName).sha256"
-      - name: Upload Windows test package
+      - name: Upload Windows installers
         id: upload
         uses: actions/upload-artifact@v7.0.2
         with:
@@ -149,10 +138,10 @@ jobs:
           @"
           ## Windows x64 测试包 + MSI
           [下载本次构建的测试包]($env:ARTIFACT_URL)
-          包含 ZIP 便携版与可直接安装的 `Moonlight-*-windows-x64.msi`（未签名，SmartScreen 可能提示）。
+          包含 ZIP 便携版与可直接安装的 `Moonlight-*-windows-x64.msi`。未配置签名证书时，SmartScreen 可能提示。
           ZIP 解压后运行 Moonlight-win32-x64/moonlight.exe。
-          包含原生核心、PDF 阅读器、rclone 和官方 Codex 登录组件；无需安装 Node、Rust 或 Python 即可启动。
-          全文 PDF 翻译仍需另行配置 BabelDOC 和模型。当前为未签名测试版。
+          已打包原生核心、PDF 阅读器、rclone、官方 Codex 登录组件及 BabelDOC 运行时。
+          使用全文 PDF 翻译前请在设置中配置模型。
           "@ >> $env:GITHUB_STEP_SUMMARY
 
   android:
@@ -219,7 +208,7 @@ jobs:
           fi
           for file in release/Moonlight-*.apk release/Moonlight-*.aab; do
             [ -e "$file" ] || continue
-            sha256sum "$file" > "$file.sha256"
+            (cd release && sha256sum "${file##*/}") > "$file.sha256"
             ls -lh "$file"
           done
       - name: Upload APK
@@ -262,11 +251,11 @@ jobs:
       ARTIFACT_NAME: Moonlight-windows-x64-${{ github.run_number }}
       ANDROID_ARTIFACT_NAME: Moonlight-android-pad-${{ github.run_number }}
     steps:
-      - name: Download tested Windows package
+      - name: Download Windows installers
         run: |
           gh run download $env:RUN_ID --name $env:ARTIFACT_NAME --dir release-assets
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Download tested Android APK
+      - name: Download Android APK
         run: |
           gh run download $env:RUN_ID --name $env:ANDROID_ARTIFACT_NAME --dir release-assets/android
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -18,6 +18,10 @@ const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
+const { lookup } = require('node:dns');
+const https = require('node:https');
+const { BlockList, isIP } = require('node:net');
+const { Readable } = require('node:stream');
 
 const ARXIV_QUERY = 'https://export.arxiv.org/api/query?id_list=';
 const CROSSREF_WORKS = 'https://api.crossref.org/works/';
@@ -115,24 +119,93 @@ function httpError(label, status) {
   return new Error(`${label}请求失败：HTTP ${status || '未知'}${hint}`);
 }
 
-async function openResponse(url, { fetchImpl, label = '请求', headers, signal } = {}) {
-  const fetcher = fetchImpl || globalThis.fetch;
-  if (typeof fetcher !== 'function') throw new Error('当前运行环境不支持网络请求');
-  let response;
-  try {
-    response = await fetcher(url, {
-      method: 'GET',
-      redirect: 'follow',
-      headers: { 'User-Agent': USER_AGENT, Accept: '*/*', ...headers },
+const privateAddresses = new BlockList();
+for (const [address, bits] of [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
+  ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.0.0.0', 24],
+  ['192.168.0.0', 16], ['198.18.0.0', 15], ['224.0.0.0', 4], ['240.0.0.0', 4],
+]) privateAddresses.addSubnet(address, bits);
+const globalIpv6 = new BlockList();
+globalIpv6.addSubnet('2000::', 3, 'ipv6');
+for (const [address, bits] of [['2001::', 32], ['2001:db8::', 32], ['2002::', 16]]) {
+  privateAddresses.addSubnet(address, bits, 'ipv6');
+}
+
+function publicAddress(address, family) {
+  if (family === 4) return !privateAddresses.check(address, 'ipv4');
+  return family === 6 && globalIpv6.check(address, 'ipv6') && !privateAddresses.check(address, 'ipv6');
+}
+
+function publicHttpsFetch(url, { headers, signal }) {
+  return new Promise((resolve, reject) => {
+    const client = https.get(url, {
+      headers: { ...headers, 'Accept-Encoding': 'identity' },
+      agent: false,
       signal,
+      lookup(host, options, callback) {
+        lookup(host, { all: true }, (error, candidates) => {
+          if (error) return callback(error);
+          const addresses = candidates.filter(({ address, family }) => publicAddress(address, family));
+          if (!addresses.length) return callback(new Error('拒绝访问非公网地址'));
+          if (options.all) return callback(null, addresses);
+          const [{ address, family }] = addresses;
+          return callback(null, address, family);
+        });
+      },
+    }, (incoming) => {
+      const status = incoming.statusCode;
+      const headers = new Headers();
+      for (const [key, value] of Object.entries(incoming.headers)) {
+        if (value !== undefined) headers.set(key, String(value));
+      }
+      if (status < 200 || status > 599) {
+        incoming.destroy();
+        reject(new Error('无效的 HTTP 响应'));
+        return;
+      }
+      const hasBody = ![204, 205, 304].includes(status);
+      if (!hasBody) incoming.resume();
+      resolve(new Response(hasBody ? Readable.toWeb(incoming) : null, { status, headers }));
     });
-  } catch (error) {
-    throw transportError(label, error, signal);
+    client.on('error', reject);
+  });
+}
+
+async function openResponse(url, { fetchImpl, label = '请求', headers, signal } = {}) {
+  let target = new URL(url);
+  for (let redirects = 0; redirects <= 5; redirects++) {
+    const host = target.hostname.replace(/^\[|\]$/g, '');
+    const family = isIP(host);
+    if (target.protocol !== 'https:' || target.username || target.password || target.port ||
+        (family && !publicAddress(host, family)) || /(^|\.)(localhost|local|internal)\.?$/i.test(host)) {
+      throw new Error(`${label}拒绝访问非公网 HTTPS 地址`);
+    }
+    let response;
+    try {
+      response = await (fetchImpl || publicHttpsFetch)(target.href, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: { 'User-Agent': USER_AGENT, Accept: '*/*', ...headers },
+        signal,
+      });
+    } catch (error) {
+      throw transportError(label, error, signal);
+    }
+    const status = Number(response?.status) || 0;
+    const location = response?.headers?.get?.('location');
+    if ([301, 302, 303, 307, 308].includes(status) && location) {
+      await response.body?.cancel?.().catch(() => {});
+      target = new URL(location, target);
+      continue;
+    }
+    const ok = typeof response?.ok === 'boolean' ? response.ok : status >= 200 && status < 300;
+    if (!ok) {
+      await response?.body?.cancel?.().catch(() => {});
+      throw httpError(label, status);
+    }
+    return response;
   }
-  const status = Number(response && response.status) || 0;
-  const ok = typeof response?.ok === 'boolean' ? response.ok : status >= 200 && status < 300;
-  if (!ok) throw httpError(label, status);
-  return response;
+  throw new Error(`${label}重定向次数过多`);
 }
 
 /** GET with a hard timeout that also covers a stalled response body. */
@@ -701,7 +774,9 @@ async function completeDuplicateMetadata(callSidecar, paperId, metadata) {
  */
 async function importIdentifier({ input, callSidecar, fetchImpl, tmpDir, download = downloadArxivPdf, downloadUrl = downloadPdfUrl } = {}) {
   if (typeof callSidecar !== 'function') throw new Error('缺少 sidecar 调用函数，无法导入论文');
-  const parsed = parseIdentifier(input);
+  let parsed = parseIdentifier(input);
+  const dataCite = parsed.kind === 'doi' && /^10\.48550\/arxiv\.(.+)$/i.exec(parsed.id);
+  if (dataCite) parsed = parseIdentifier(dataCite[1]);
   const source = sourceOf(parsed.kind);
   const metadata = parsed.kind === 'arxiv'
     ? await resolveArxiv(parsed.version ? parsed.id + parsed.version : parsed.id, { fetchImpl })
@@ -734,7 +809,9 @@ async function importIdentifier({ input, callSidecar, fetchImpl, tmpDir, downloa
       const candidates = Array.isArray(metadata.pdfUrls) && metadata.pdfUrls.length
         ? metadata.pdfUrls
         : (metadata.pdfUrl ? [metadata.pdfUrl] : []);
-      if (!candidates.length) throw new Error('该 DOI 没有可下载的开放 PDF，可在浏览器下载后拖入导入');
+      if (metadata.arxiv && !candidates.includes(`${ARXIV_PDF}${metadata.arxiv}`)) {
+        candidates.push(`${ARXIV_PDF}${metadata.arxiv}`);
+      }
       for (const [index, url] of candidates.entries()) {
         let temporary;
         try {

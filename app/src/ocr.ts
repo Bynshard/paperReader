@@ -2,6 +2,7 @@ import {createWorker,type Worker} from 'tesseract.js';
 export type OcrBlock={bbox:number[];text:string;kind?:string};
 let active=false,worker:Worker|null=null,idle:ReturnType<typeof setTimeout>|undefined;
 export async function recognizePage(image:HTMLCanvasElement,width:number,height:number,progress:(value:string)=>void,signal?:AbortSignal):Promise<OcrBlock[]> {
+  if(signal?.aborted)throw new Error('OCR 已取消');
   if(active)throw new Error('已有 OCR 正在运行，请稍后重试');
   active=true;clearTimeout(idle);
   let ended=false,rejectAbort:(error:Error)=>void=()=>{};
@@ -11,7 +12,6 @@ export async function recognizePage(image:HTMLCanvasElement,width:number,height:
   const timeout=setTimeout(()=>{ended=true;stop();rejectAbort(new Error('OCR 超时，请重试当前页'));},120000);
   signal?.addEventListener('abort',cancel,{once:true});
   try{
-    if(signal?.aborted)cancel();
     return await Promise.race([aborted,(async()=>{
       const base=location.protocol==='file:'?'moonlight-ocr://assets/':new URL('ocr/',document.baseURI).href;
       progress('加载本地 OCR 引擎…');
@@ -24,7 +24,7 @@ export async function recognizePage(image:HTMLCanvasElement,width:number,height:
       const {data}=await worker.recognize(image,{}, {text:true,blocks:true});
       if(ended)throw new Error('OCR 已取消');
       const out:OcrBlock[]=[];
-      for(const block of data.blocks||[])for(const paragraph of block.paragraphs)for(const line of paragraph.lines){
+      for(const block of data.blocks||[])for(const paragraph of block.paragraphs||[])for(const line of paragraph.lines||[]){
         const text=line.text.trim(),b=line.bbox;
         if(!text)continue;
         const bbox=[b.x0/image.width*width,b.y0/image.height*height,b.x1/image.width*width,b.y1/image.height*height];

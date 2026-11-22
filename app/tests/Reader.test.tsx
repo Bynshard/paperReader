@@ -1,10 +1,10 @@
 import { useEffect } from 'react';
 import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import Reader, {claimVerdictLabel, pickReferenceBlock, readNoteDraft, writeNoteDraft} from '../src/Reader';
+import Reader, {claimVerdictLabel, pickReferenceBlock, listNoteDrafts, readNoteDraft, writeNoteDraft} from '../src/Reader';
 import ReaderNav from '../src/ReaderNav';
 import { getRectOverlapArea } from '../src/popoverPosition';
-import type { Paper } from '../src/types';
+import type { JobEvent, Paper } from '../src/types';
 const {mocks, panes}=vi.hoisted(()=>({mocks:{pdf:vi.fn(),annotations:vi.fn(),zoteroFiles:vi.fn(),addAnnotation:vi.fn(),setBlocks:vi.fn(),textStatus:vi.fn(),blocks:vi.fn(),aiRun:vi.fn(),aiHistory:vi.fn(),listJobs:vi.fn(),aiPreferences:vi.fn(),aiAction:vi.fn(),startTranslate:vi.fn(),onEvent:vi.fn(),setReadingPosition:vi.fn(),translateText:vi.fn(),quickExplain:vi.fn(),updatePaper:vi.fn(),updateAnnotation:vi.fn(),saveText:vi.fn(),deleteAnnotation:vi.fn(),aiDigest:vi.fn(),searchBlocks:vi.fn(),claimVerify:vi.fn(),exportPdf:vi.fn(),revealVersion:vi.fn(),appendNote:vi.fn(),exportAnnotatedPdf:vi.fn(),translationAction:vi.fn(),getPaper:vi.fn(),onFlushDrafts:vi.fn()},panes:{current:{} as Record<string,any>}}));
 const {ids}=vi.hoisted(()=>({ids:{n:0}}));
 vi.mock('../src/api',()=>({api:mocks,newRequestId:()=>`req-test-${++ids.n}`}));
@@ -85,11 +85,34 @@ describe('reader regression',()=>{
     // stored mode wins over the implicit "dual when a translation exists".
     expect(panes.current.sourceApi.goTo).toHaveBeenCalledWith(7,.4);
     act(()=>{panes.current.source.onScrollFraction(3,.2);});
-    await waitFor(()=>expect(mocks.setReadingPosition).toHaveBeenCalledWith('paper',2,.2,'source'),{timeout:2000});
+    await waitFor(()=>expect(mocks.setReadingPosition).toHaveBeenCalledWith('paper',2,.2,'source','src'),{timeout:2000});
     // The legacy localStorage copy must be gone for good.
     expect(localStorage.getItem('pos:paper')).toBeNull();
     view.unmount();
     expect(localStorage.getItem('pos:paper')).toBeNull();
+  });
+  it('reopens the last read attachment and restores each attachment position independently', async () => {
+    const multi: Paper = {
+      ...paper,
+      versions: [...paper.versions, { ...paper.versions[0], id: 'supplement', created_at: 2 }],
+      last_read_version_id: 'supplement', last_read_page: 7,
+      reading_positions: [
+        { version_id: 'src', page: 2, fraction: .2, mode: 'source', read_at: 10 },
+        { version_id: 'supplement', page: 7, fraction: .6, mode: 'source', read_at: 20 },
+      ],
+    };
+    render(<Reader paper={multi} onBack={vi.fn()} onChanged={vi.fn()} onToast={vi.fn()}/>);
+    const attachment = await screen.findByLabelText('原文附件');
+    expect(attachment).toHaveProperty('value', 'supplement');
+    expect(panes.current.sourceApi.goTo).toHaveBeenCalledWith(8, .6);
+    act(() => panes.current.source.onScrollFraction(6, .4));
+    fireEvent.change(attachment, { target: { value: 'src' } });
+    await waitFor(() => expect(attachment).toHaveProperty('value', 'src'));
+    expect(panes.current.sourceApi.goTo).toHaveBeenCalledWith(3, .2);
+    expect(mocks.setReadingPosition).toHaveBeenCalledWith('paper', 5, .4, 'source', 'supplement');
+    fireEvent.change(attachment, { target: { value: 'supplement' } });
+    await waitFor(() => expect(attachment).toHaveProperty('value', 'supplement'));
+    expect(panes.current.sourceApi.goTo).toHaveBeenCalledWith(6, .4);
   });
   it('keeps AI and copy actions available after an area (marquee) selection',async()=>{
     render(<Reader paper={paper} onBack={vi.fn()} onChanged={vi.fn()} onToast={vi.fn()}/>);
@@ -121,9 +144,66 @@ describe('reader regression',()=>{
     const input=await screen.findByLabelText('文内查找关键词');
     fireEvent.change(input,{target:{value:'memory'}});
     fireEvent.keyDown(input,{key:'Enter'});
-    await waitFor(()=>expect(panes.current.sourceApi.find).toHaveBeenCalledWith('memory'));
+    await waitFor(()=>expect(panes.current.sourceApi.find).toHaveBeenCalledWith('memory',expect.any(Object)));
     await waitFor(()=>expect(panes.current.sourceApi.goTo).toHaveBeenCalledWith(2,0,[1,2,3,4]));
     expect(await screen.findByText('1/1')).toBeTruthy();
+  });
+  it('ignores results for a query replaced during the debounce',async()=>{
+    const {container}=mount();
+    await screen.findByText('select source');
+    let resolveOld!: (matches:{page:number;bbox:number[]}[])=>void;
+    let oldSignal:AbortSignal|undefined;
+    panes.current.sourceApi.find.mockImplementationOnce((_term:string,options:{signal:AbortSignal})=>new Promise((resolve)=>{oldSignal=options.signal;resolveOld=resolve;}));
+    fireEvent.keyDown(window,{key:'f',ctrlKey:true});
+    const input=await screen.findByLabelText('文内查找关键词');
+    fireEvent.change(input,{target:{value:'old term'}});
+    fireEvent.keyDown(input,{key:'Enter'});
+    fireEvent.change(input,{target:{value:'new term'}});
+    expect(oldSignal?.aborted).toBe(true);
+    await act(async()=>resolveOld([{page:9,bbox:[1,2,3,4]}]));
+    expect(panes.current.sourceApi.goTo).not.toHaveBeenCalledWith(9,0,expect.any(Array));
+    expect(container.querySelector('.find-count .spin')).toBeNull();
+    await waitFor(()=>expect(panes.current.sourceApi.find).toHaveBeenCalledWith('new term',expect.any(Object)));
+  });
+  it('reopens the same search hit in an existing tab and searches the explicitly linked source',async()=>{
+    const props={paper,initialPage:3,initialSearch:'显存瓶颈',initialVersionId:'src',onBack:vi.fn(),onChanged:vi.fn(),onToast:vi.fn()};
+    const view=render(<Reader {...props} jumpId={1}/>);
+    await screen.findByLabelText('文内查找关键词');
+    await waitFor(()=>expect(panes.current.sourceApi.find).toHaveBeenCalledWith('显存瓶颈',expect.any(Object)));
+    expect(panes.current.translatedApi.find).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button',{name:'关闭查找'}));
+    view.rerender(<Reader {...props} jumpId={2}/>);
+    expect((await screen.findByLabelText('文内查找关键词') as HTMLInputElement).value).toBe('显存瓶颈');
+    expect(mocks.pdf.mock.calls.filter(([,kind])=>kind==='source')).toHaveLength(1);
+  });
+  it('binds Ctrl-wheel zoom after the PDF viewport mounts',async()=>{
+    const view=mount();
+    await screen.findByText('select source');
+    const previous=panes.current.source.scale;
+    const wheel=new WheelEvent('wheel',{bubbles:true,cancelable:true,ctrlKey:true,deltaY:-120,clientX:40,clientY:50});
+    act(()=>{view.container.querySelector('.panes')!.dispatchEvent(wheel);});
+    expect(wheel.defaultPrevented).toBe(true);
+    expect(panes.current.source.scale).toBeGreaterThan(previous);
+    expect(panes.current.sourceApi.prepareZoom).toHaveBeenCalledWith({clientX:40,clientY:50});
+  });
+  it('retries an unreadable translation and preserves the selected history after a paper refresh',async()=>{
+    const versions=[...paper.versions,{...paper.versions[1],id:'old-trans',created_at:0}];
+    let attempts=0;
+    mocks.pdf.mockImplementation(async(_id,kind,version)=>{
+      if (version==='old-trans' && ++attempts===1) throw new Error('临时读取失败');
+      return {bytes:new Uint8Array([1]),versionId:version || (kind==='source'?'src':'trans'),pages:10};
+    });
+    const props={paper:{...paper,versions},onBack:vi.fn(),onChanged:vi.fn(),onToast:vi.fn()};
+    const view=render(<Reader {...props}/>);
+    await screen.findByText('select translated');
+    fireEvent.change(screen.getByLabelText('译文版本'),{target:{value:'old-trans'}});
+    expect(await screen.findByText(/打开译文失败：临时读取失败/)).toBeTruthy();
+    expect(screen.queryByText('select translated')).toBeNull();
+    fireEvent.click(screen.getByRole('button',{name:'重新打开译文'}));
+    await screen.findByText('select translated');
+    view.rerender(<Reader {...props} paper={{...props.paper,versions:[...versions],updated_at:2}}/>);
+    expect((screen.getByLabelText('译文版本') as HTMLSelectElement).value).toBe('old-trans');
+    expect(attempts).toBe(2);
   });
   it('loads the PDF outline beside the pages',async()=>{
     mount();await screen.findByText('select source');
@@ -156,6 +236,30 @@ describe('reader regression',()=>{
     await waitFor(()=>expect((screen.getByLabelText('原文附件') as HTMLSelectElement).value).toBe('supplement'));
     fireEvent.click(await screen.findByText(/翻译全文|重新翻译/));
     await waitFor(()=>expect(mocks.startTranslate).toHaveBeenCalledWith('paper',undefined,'supplement',false));
+  });
+  it('opens the new translation when completion arrives before the start reply', async () => {
+    let listener: ((event: JobEvent) => void) | undefined;
+    mocks.onEvent.mockImplementation((callback: (event: JobEvent) => void) => {
+      listener = callback;
+      return () => { if (listener === callback) listener = undefined; };
+    });
+    mocks.startTranslate.mockImplementationOnce(async () => {
+      listener?.({ event: 'job', jobId: 'job-1', status: 'completed', outputVersionId: 'trans' });
+      return { job_id: 'job-1' };
+    });
+    const initial = { ...paper, versions: [paper.versions[0]], reading_mode: 'source' as const };
+    const refreshed = { ...paper, updated_at: 1 };
+    mocks.getPaper.mockResolvedValueOnce(refreshed);
+    const onChanged = vi.fn();
+    const onToast = vi.fn();
+    const view = render(<Reader paper={initial} onBack={vi.fn()} onChanged={onChanged} onToast={onToast} />);
+    await screen.findByText('select source');
+    fireEvent.click(screen.getByRole('button', { name: '翻译全文' }));
+    await waitFor(() => expect(onChanged).toHaveBeenCalledWith(refreshed));
+    view.rerender(<Reader paper={refreshed} onBack={vi.fn()} onChanged={onChanged} onToast={onToast} />);
+    await screen.findByText('select translated');
+    expect(screen.getByText('select source')).toBeTruthy();
+    expect(onToast).toHaveBeenCalledWith('译文已生成');
   });
   it('synchronizes dual-pane scrolling by the nearest paragraph instead of raw fractions',async()=>{
     mocks.blocks.mockImplementation(async(_paper:string,version:string)=>version==='src'
@@ -415,12 +519,12 @@ describe('reader regression',()=>{
   });
   it('searches the translated pane for a Chinese library hit',async()=>{
     render(<Reader paper={paper} initialPage={3} initialSearch="显存瓶颈" onBack={vi.fn()} onChanged={vi.fn()} onToast={vi.fn()}/>);
-    await waitFor(()=>expect(panes.current.translatedApi.find).toHaveBeenCalledWith('显存瓶颈'),{timeout:2500});
+    await waitFor(()=>expect(panes.current.translatedApi.find).toHaveBeenCalledWith('显存瓶颈',expect.any(Object)),{timeout:2500});
     expect(panes.current.sourceApi.find).not.toHaveBeenCalled();
   });
   it('searches the translated pane when the hit is bound to a translated version',async()=>{
     render(<Reader paper={paper} initialPage={3} initialSearch="attention" initialVersionId="trans" onBack={vi.fn()} onChanged={vi.fn()} onToast={vi.fn()}/>);
-    await waitFor(()=>expect(panes.current.translatedApi.find).toHaveBeenCalledWith('attention'),{timeout:2500});
+    await waitFor(()=>expect(panes.current.translatedApi.find).toHaveBeenCalledWith('attention',expect.any(Object)),{timeout:2500});
   });
   it('maps source pages onto a partial translation and shows a translate-this-page mask',async()=>{
     const partial={...paper,versions:[paper.versions[0],{...paper.versions[1],pages:1,page_map:[4]}]};
@@ -880,6 +984,23 @@ describe('repository review fixes: reader / notes / tablet',()=>{
     await waitFor(()=>expect(panes.current.sourceApi.goTo).toHaveBeenLastCalledWith(5,0,undefined));
   });
 
+  it('offers another document’s draft and waits for confirmation before saving it',async()=>{
+    const key='moonlight-note-draft:paper';
+    writeNoteDraft(key,'','Draft from another document','other-document');
+    const view=mount();
+    await screen.findByText('select source');
+    fireEvent.click(screen.getByText('笔记'));
+    expect((screen.getByLabelText('整篇阅读笔记') as HTMLTextAreaElement).value).toBe('');
+    fireEvent.click(screen.getByText(/可恢复草稿/));
+    fireEvent.click(screen.getByRole('button',{name:'恢复为草稿'}));
+    expect((screen.getByLabelText('整篇阅读笔记') as HTMLTextAreaElement).value).toBe('Draft from another document');
+    expect(mocks.updatePaper).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button',{name:'用我的草稿覆盖'}));
+    await waitFor(()=>expect(mocks.updatePaper).toHaveBeenCalledWith('paper',{notes:'Draft from another document'},0,''));
+    view.unmount();
+    localStorage.removeItem(key+':owner:other-document');
+  });
+
   it('R-01: one tab saving its draft never clears another tab’s draft',()=>{
     localStorage.clear();
     const key='moonlight-note-draft:shared-paper';
@@ -888,11 +1009,12 @@ describe('repository review fixes: reader / notes / tablet',()=>{
     // B succeeds and clears only its own entry.
     writeNoteDraft(key,'Common saved note','Common saved note','tab-b');
     expect(readNoteDraft(key,'tab-a')?.text).toBe('Draft from first browser tab');
-    // A reopened in a fresh tab still recovers the orphaned draft.
-    expect(readNoteDraft(key,'tab-new')?.text).toBe('Draft from first browser tab');
+    // A fresh document offers the old draft for explicit recovery.
+    expect(readNoteDraft(key,'tab-new')).toBeNull();
+    expect(listNoteDrafts(key).map(draft=>draft.text)).toEqual(['Draft from first browser tab']);
     // A's own successful save removes its entry without touching others.
     writeNoteDraft(key,'Common saved note','Common saved note','tab-a');
-    expect(readNoteDraft(key,'tab-new')).toBeNull();
+    expect(listNoteDrafts(key)).toEqual([]);
     localStorage.clear();
   });
 });

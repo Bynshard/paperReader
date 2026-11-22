@@ -1,6 +1,7 @@
 """CI release gate: validate the produced ZIP, ASAR and native Windows binaries."""
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import struct
 import subprocess
@@ -41,7 +42,14 @@ def main():
         for record in records:
             data = package.read(prefix + 'resources/bin/' + record['binary'])
             if hashlib.sha256(data).hexdigest() != record['binary_sha256']:
-                raise RuntimeError('Bundled executable checksum mismatch')
+                if not os.environ.get('MOONLIGHT_SIGN_PFX') or (
+                    record['binary'] != 'rclone.exe' and os.environ.get('MOONLIGHT_SIGN_ALL') != '1'
+                ):
+                    raise RuntimeError('Bundled executable checksum mismatch')
+                signed = Path(manifest['directory']) / 'resources' / 'bin' / record['binary']
+                if signed.read_bytes() != data:
+                    raise RuntimeError('Signed runtime differs between ZIP and package')
+                subprocess.run([os.environ['MOONLIGHT_SIGNTOOL'], 'verify', '/pa', '/tw', str(signed)], check=True)
     directory = Path(manifest['directory'])
     core = subprocess.check_output([str(directory/'resources/bin/moonlight-core.exe'), '--version'], text=True, encoding='utf-8', timeout=20).strip()
     rclone = subprocess.check_output([str(directory/'resources/bin/rclone.exe'), '--version'], text=True, encoding='utf-8', timeout=20).splitlines()[0]

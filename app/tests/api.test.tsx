@@ -91,14 +91,22 @@ describe('LAN / PWA bridge', () => {
     const bridge = createHttpBridge();
     const seen: unknown[] = [];
     const off = bridge.onEvent((event) => seen.push(event));
+    const second = vi.fn();
+    const offSecond = bridge.onEvent(second);
 
     expect(sources).toHaveLength(1);
     expect(sources[0].url).toBe('/api/events?token=abc123');
     sources[0].emit(JSON.stringify({ event: 'ai_delta', request_id: 'r-1', answer: '你好' }));
     sources[0].emit('not json');
     expect(seen).toEqual([{ event: 'ai_delta', request_id: 'r-1', answer: '你好' }]);
+    expect(second).toHaveBeenCalledOnce();
 
     off();
+    expect(sources[0].closed).toBe(false);
+    sources[0].emit(JSON.stringify({ event: 'job' }));
+    expect(seen).toHaveLength(1);
+    expect(second).toHaveBeenCalledTimes(2);
+    offSecond();
     expect(sources[0].closed).toBe(true);
   });
 

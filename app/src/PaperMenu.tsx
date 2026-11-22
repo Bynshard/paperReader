@@ -14,7 +14,7 @@ export type PaperMenuActions = {
   onCopyCitation?: (paper: PaperSummary, format: CitationFormat) => void;
   onTrash: (paper: PaperSummary) => void;
   onRestore: (paper: PaperSummary) => void;
-  onPurge: (paper: PaperSummary) => void;
+  onPurge?: (paper: PaperSummary) => void;
   /** Batch G5: one-click full-document translation without deep thinking. */
   onTranslateQuick?: (paper: PaperSummary) => void;
   /** Batch G5: export the translated PDF (only offered when it exists). */
@@ -28,7 +28,7 @@ export function PaperMenuItems({ paper, actions, close }: { paper: PaperSummary;
     return (
       <>
         <button onClick={() => { close(); actions.onRestore(paper); }}><Undo2 size={16} />恢复论文</button>
-        <button className="danger" onClick={() => { close(); actions.onPurge(paper); }}><Trash2 size={16} />永久删除</button>
+        {actions.onPurge && <button className="danger" onClick={() => { close(); actions.onPurge?.(paper); }}><Trash2 size={16} />永久删除</button>}
       </>
     );
   }

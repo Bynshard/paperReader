@@ -52,12 +52,12 @@ test('accelerators stay unique and match the shortcuts the app already shipped',
   assert.equal(byLabel['关闭窗口'],undefined);
 });
 
-test('cut/copy/paste stay page-handled so editable fields and PDF selections keep working',()=>{
+test('cut/copy/paste retain native clipboard accelerators',()=>{
   const items=entries(menus());
   for(const label of ['剪切','复制','粘贴']){
     const item=items.find(candidate=>candidate.label===label);
     assert.ok(item,`缺少菜单项 ${label}`);
-    assert.equal(item.registerAccelerator,false,`${label} 不应抢占页面快捷键`);
+    assert.notEqual(item.registerAccelerator,false,`${label} 应保留系统剪贴板快捷键`);
     assert.ok(item.accelerator,`${label} 仍需显示快捷键提示`);
   }
 });

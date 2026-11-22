@@ -43,7 +43,7 @@ def now() -> str:
 
 
 FORMULA_ONLY = re.compile(r"^[\s\d\.\(\)\[\]\{\}\+\-−=×·,;:/|]+$")
-MATH_FONT = re.compile(r"(?i)(cmmi|cmsy|cmex|cmr|math|stix|symbol|libertinemath|latinmodern-math)")
+MATH_FONT = re.compile(r"(?i)(cmmi|cmsy|cmex|math|stix|symbol|libertinemath|latinmodern-math)")
 ALGO_LINE = re.compile(r"(?m)^\s*(\d+:|Input:|Output:|Procedure|return\b|for all\b|if\b|while\b|for\b)")
 ALGO_CAPTION = re.compile(r"(?i)^\s*Algorithm\s+\d+")
 CITATION = re.compile(r"(?i)^(ACM Reference Format|Cite this article|©|Copyright)")

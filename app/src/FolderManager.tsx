@@ -1,3 +1,4 @@
+import ModalBackdrop from "./ModalBackdrop";
 import { useMemo, useState } from "react";
 import { Merge, Trash2 } from "lucide-react";
 import { api } from "./api";
@@ -72,11 +73,11 @@ export default function FolderManager({ items, onChanged, onClose }: { items: Ca
     });
   };
 
-  return <div className="modal-backdrop" onClick={onClose}>
+  return <ModalBackdrop onClose={onClose} busy={busy}>
     <form className="modal folder-manager" onClick={(event) => event.stopPropagation()} onSubmit={(event) => { event.preventDefault(); void save(); }}>
       <header className="modal-head">
         <div><h2>管理论文目录</h2><p className="muted small">目录可分层，一篇论文可以属于多个目录。父目录会包含子目录的论文。</p></div>
-        <button type="button" className="icon-btn" aria-label="关闭目录管理" onClick={onClose}>×</button>
+        <button type="button" className="icon-btn" aria-label="关闭目录管理" disabled={!!busy} onClick={onClose}>×</button>
       </header>
       <label>选择操作<select aria-label="编辑目录" value={id} disabled={busy} onChange={(event) => select(event.target.value)}><option value="">新建目录</option>{rows.map((row) => <option key={row.id} value={row.id}>{row.path}</option>)}</select></label>
       <label>目录名称<input aria-label="目录名称" disabled={busy} required maxLength={100} value={name} onChange={(event) => setName(event.target.value)} /></label>
@@ -104,5 +105,5 @@ export default function FolderManager({ items, onChanged, onClose }: { items: Ca
         <button className="btn primary" disabled={busy || !name.trim()}>{id ? "保存目录" : "新建目录"}</button>
       </div>
     </form>
-  </div>;
+  </ModalBackdrop>;
 }

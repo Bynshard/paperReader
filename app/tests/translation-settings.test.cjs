@@ -101,10 +101,15 @@ test('test action probes the connection with translation_probe',()=>fixture(asyn
  await store.test({base_url:'https://draft.example/v1',model:'draft-model',api_key:'draft-key'});
  // Batch G4: 换了地址的草稿探测按新地址推断预设，绝不把旧 deepseek 预设带进 OpenAI/Ollama 端点。
  assert.deepEqual(calls[1].params,{base_url:'https://draft.example/v1',model:'draft-model',api_key:'draft-key',provider_preset:'custom'});
+ const before = calls.length;
+ const blocked = await store.test({base_url:'https://other.example/v1',model:'draft-model'});
+ assert.equal(blocked.ok,false);
+ assert.equal((await store.fetchModels({base_url:'https://other.example/v1'})).ok,false);
+ assert.equal(calls.length,before,'the unrelated address must never receive a saved key');
  // Failure diagnostics are values, never throws.
  const failing=recorder({translation_probe:()=>({ok:false,error:'401 Key 无效'})});
  const probe=createTranslationSettings({file:file+'.probe',safeStorage,env:{},call:failing.call});
- assert.deepEqual(await probe.test({}),{ok:false,error:'401 Key 无效'});
+ assert.deepEqual(await probe.test({api_key:'draft-key'}),{ok:false,error:'401 Key 无效'});
  // Without a sidecar channel the action refuses instead of pretending success.
  const offline=createTranslationSettings({file:file+'.offline',safeStorage,env:{}});
  await assert.rejects(offline.test({}),/sidecar 未连接/);
@@ -332,8 +337,8 @@ test('a fresh 1-Key DeepSeek save materialises both default presets and routes Q
  assert.equal(saved.translation_preset_id, 'translation-default');
  assert.equal(saved.qa_preset_id, 'qa-default');
  assert.deepEqual(saved.presets, [
-  {id: 'translation-default', name: 'DeepSeek Flash（极速翻译）', provider_preset: 'deepseek', base_url: deepseekConfig.base_url, model: 'deepseek-flash', supports_thinking: true, key_configured: true},
-  {id: 'qa-default', name: 'DeepSeek V4 Pro（深度思考问答）', provider_preset: 'deepseek', base_url: deepseekConfig.base_url, model: 'deepseek-v4-pro', supports_thinking: true, key_configured: true},
+  {id: 'translation-default', name: 'DeepSeek Flash（极速翻译）', provider_preset: 'deepseek', base_url: deepseekConfig.base_url, model: 'deepseek-flash', supports_thinking: true, key_configured: true, auto: true},
+  {id: 'qa-default', name: 'DeepSeek V4 Pro（深度思考问答）', provider_preset: 'deepseek', base_url: deepseekConfig.base_url, model: 'deepseek-v4-pro', supports_thinking: true, key_configured: true, auto: true},
  ]);
  assert.equal(JSON.stringify(saved).includes(deepseekConfig.api_key), false, '预设摘要只能给出 key_configured');
  // 翻译继续用主配置的 flash；问答被解析成 V4 Pro 且继承同一个 Key（同源，不需要用户再输一次）。
@@ -482,6 +487,21 @@ test('setRolePreset rebinds a role, persists it and reloads the gateway', () => 
  assert.equal(viaHandle.translation_preset_id, 'fast');
 }));
 
+test('default presets follow the new provider while retained independent keys stay private', () => fixture(async (file) => {
+ const {call, calls} = recorder();
+ const store = createTranslationSettings({file, safeStorage, env: {}, call});
+ const saved = await store.save(deepseekConfig);
+ const added = await store.save({...saved, presets: [...saved.presets,
+   {id:'relay',base_url:'https://relay.example/v1',model:'relay',api_key:'relay-private-key'},
+ ]});
+ const updated = await store.save({...added, provider_preset:'custom', base_url:'http://127.0.0.1:11434/v1', model:'local', api_key:''});
+ assert.equal(updated.presets.find((preset) => preset.id === 'translation-default').model, 'local');
+ assert.equal(store.environment().MOONLIGHT_UPSTREAM_KEY, '', 'restart clears any inherited provider credential');
+ assert.equal(updated.presets.find((preset) => preset.id === 'relay').key_configured, true);
+ assert.equal(JSON.stringify(updated).includes('relay-private-key'), false);
+ await store.test({preset_id:'relay',base_url:'https://relay.example/v1', model:'relay'});
+ assert.equal(calls.at(-1).params.api_key, 'relay-private-key');
+}));
 test('customised presets survive a later 1-Key save and keep their own key', () => fixture(async (file) => {
  const {call, calls} = recorder();
  const store = createTranslationSettings({file, safeStorage, env: {}, call});

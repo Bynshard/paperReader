@@ -3,6 +3,7 @@
 No cloud account, external upload or real credentials are used.
 """
 from __future__ import annotations
+import argparse
 import hashlib
 import json
 import os
@@ -98,6 +99,9 @@ class SyncTests(unittest.TestCase):
         self.seed();self.assertEqual(self.get(self.b)['notes'],'baseline note')
         pdf=self.b.call('paper_pdf',paper_id=self.id,kind='source')
         self.assertEqual(hashlib.sha256(Path(pdf['path']).read_bytes()).hexdigest(),self.get(self.b)['versions'][0]['sha256'])
+        text_status=self.b.call('document_text_status',paper_id=self.id,version_id=self.version)
+        self.assertGreater(text_status['indexed_pages'],0)
+        self.assertEqual(self.b.call('list_papers_page',query='layer normalization')['total'],1)
         self.a.call('update_paper',paper_id=self.id,fields={'title':'Changed on A'})
         self.b.call('update_paper',paper_id=self.id,fields={'notes':'Changed on B'})
         changed=self.a.sync();self.assertEqual(changed['report']['metadata_candidates'],1)
@@ -113,6 +117,30 @@ class SyncTests(unittest.TestCase):
             text=path.read_text();self.assertNotIn('test-password',text);self.assertNotIn('sync_base',text)
         self.assertFalse(any(p.name=='library.db' for p in self.server.root.rglob('*')))
         REPORT['webdav']={'commits':len(commits),'unchanged_sync':status['report']}
+    def test_merge_keeps_the_receiver_attachment_text_and_local_ocr(self):
+        first = self.seed()
+        other = self.a.call('import_pdfs', paths=[str(ROOT/'corpus/raw/hybridflow.pdf')])[0]
+        target, moved = sorted([first, other['paper_id']])
+        version = self.version if moved == first else other['version_id']
+        self.a.sync()
+        self.b.sync()
+        self.b.call('set_blocks', paper_id=moved, version_id=version, page=2,
+                    blocks=[{'text':'local ocr moonlightmergezephyr unique evidence',
+                             'kind':'ocr','bbox':[0,0,100,10]}])
+        self.assertEqual(self.b.call('list_papers_page',query='moonlightmergezephyr')['total'],1)
+
+        self.a.call('merge_papers', primary_id=target, secondary_ids=[moved])
+        self.a.sync()
+        self.b.sync()
+
+        current=self.b.call('list_papers_page',query='moonlightmergezephyr')
+        self.assertEqual([row['id'] for row in current['items']], [target])
+        self.assertEqual(self.b.call('sync_status')['conflicts'],0)
+        self.assertGreater(self.b.call('document_text_status',paper_id=target,version_id=version)['indexed_pages'],1)
+        self.assertEqual(self.b.call('blocks',paper_id=target,version_id=version,page=2)[0]['kind'], 'ocr')
+        self.b.sync()
+        self.assertEqual(self.b.call('list_papers_page',query='moonlightmergezephyr')['total'],1)
+
     def test_nested_folders_and_short_notes_survive_roundtrip_and_tree_reversal(self):
         self.seed()
         parent=self.a.call('save_category',name='Research root')['id']
@@ -134,6 +162,30 @@ class SyncTests(unittest.TestCase):
         self.assertIsNone(folders[child]['parent_id'])
         self.assertEqual(folders[parent]['parent_id'],child)
         self.assertEqual(self.b.call('sync_status')['conflicts'],0)
+
+    def test_concurrent_directory_cycles_can_keep_either_layout_without_blocking_sync(self):
+        self.seed()
+        for resolution in ['local','remote']:
+            with self.subTest(resolution=resolution):
+                a=self.a.call('save_category',name=f'A {resolution}')['id']
+                b=self.a.call('save_category',name=f'B {resolution}')['id']
+                self.a.sync();self.b.sync()
+                self.a.call('save_category',id=a,name=f'A {resolution}',parent_id=b)
+                self.b.call('save_category',id=b,name=f'B {resolution}',parent_id=a)
+                self.a.call('update_paper',paper_id=self.id,fields={'notes':f'Sync beside the {resolution} conflict'})
+                self.a.sync();self.b.sync();self.b.sync()
+                self.assertEqual(self.get(self.b)['notes'],f'Sync beside the {resolution} conflict')
+                [conflict]=self.b.call('sync_conflicts')
+                self.assertEqual(conflict['directory']['local_parent'],'顶层目录')
+                self.assertEqual(conflict['directory']['remote_parent'],f'B {resolution}')
+                self.assertEqual(self.a.call('sync_conflicts'),[])
+                self.b.call('sync_resolve',id=conflict['id'],choice=resolution)
+                self.b.sync();self.a.sync();self.b.sync()
+                for client in [self.a,self.b]:
+                    folders={row['id']:row for row in client.call('list_taxonomy')['categories']}
+                    self.assertEqual(folders[a]['parent_id'],b if resolution=='remote' else None)
+                    self.assertEqual(folders[b]['parent_id'],a if resolution=='local' else None)
+                    self.assertEqual(client.call('sync_conflicts'),[])
 
     def test_note_conflict_is_retained_and_resolvable(self):
         self.seed()
@@ -162,6 +214,36 @@ class SyncTests(unittest.TestCase):
         self.b.call('sync_start');status=self.b.wait()
         self.assertEqual(status['status'],'failed');self.assertIn('校验失败',status['error'])
         self.assertEqual(self.b.call('list_papers_page')['total'],0)
+    def test_purge_reclaims_peer_cache(self):
+        self.seed()
+        info=self.b.call('paper_pdf',paper_id=self.id,kind='source')
+        path=Path(info['path'])
+        digest=hashlib.sha256(path.read_bytes()).hexdigest()
+        self.assertTrue(list((self.b.root/'.sync').rglob(digest)))
+        self.a.call('trash_paper',paper_id=self.id)
+        self.a.call('purge_paper',paper_id=self.id)
+        self.a.sync()
+        self.b.sync()
+        self.assertFalse(path.exists())
+        self.assertFalse(list((self.b.root/'.sync').rglob(digest)))
+
+    def test_resolving_file_conflict_repairs_its_damaged_cache(self):
+        path='imports/attachment.txt'
+        cloud=b'valid remote attachment'
+        for client,content in ((self.a,cloud),(self.b,b'local copy')):
+            file=client.root/path
+            file.parent.mkdir(parents=True,exist_ok=True)
+            file.write_bytes(content)
+        self.a.sync()
+        self.b.sync()
+        [conflict]=[entry for entry in self.b.call('sync_conflicts') if entry['key']=='file:'+path]
+        cached=next((self.b.root/'.sync').rglob(conflict['remote']['hash']))
+        cached.write_bytes(b'damaged cache')
+        self.b.call('sync_resolve',id=conflict['id'],choice='remote')
+        self.assertEqual((self.b.root/path).read_bytes(),cloud)
+        self.assertEqual(cached.read_bytes(),cloud)
+        self.assertFalse(self.b.call('sync_conflicts'))
+
     def test_background_request_remains_responsive_and_can_cancel(self):
         self.a.call('sync_configure',**{**self.profile,'endpoint':'http://127.0.0.1:1/'})
         self.a.call('sync_start')
@@ -197,9 +279,12 @@ class SyncTests(unittest.TestCase):
         finally:server.close()
 
 if __name__=='__main__':
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--report',type=Path)
+    args=parser.parse_args()
     suite=unittest.defaultTestLoader.loadTestsFromTestCase(SyncTests)
     result=unittest.TextTestRunner(verbosity=2).run(suite)
-    if result.wasSuccessful():
-        out=ROOT/'artifacts/validation/cloud-sync-20261101';out.mkdir(parents=True,exist_ok=True)
-        (out/'report.json').write_text(json.dumps({'tests':result.testsRun,'transport':'real rclone with authenticated loopback WebDAV and Moto S3','results':REPORT},indent=2)+'\n')
+    if result.wasSuccessful() and args.report:
+        args.report.parent.mkdir(parents=True,exist_ok=True)
+        args.report.write_text(json.dumps({'tests':result.testsRun,'transport':'real rclone with authenticated loopback WebDAV and Moto S3','results':REPORT},indent=2)+'\n')
     raise SystemExit(not result.wasSuccessful())

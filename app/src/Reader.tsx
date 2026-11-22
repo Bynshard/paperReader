@@ -1,10 +1,12 @@
+import { writeClipboard } from "./clipboard";
+import { hasOpenDialog } from "./ModalBackdrop";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ComponentType, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import {
   ArrowDown, ArrowLeft, BookOpen, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, Cpu, Crop, Download, FileText,
   FolderOpen, Hand, Keyboard, Languages, Lightbulb, ListTree, Loader2, Lock, Maximize2, Menu, MessageSquareQuote, Minimize2, Minus, Moon, MoreHorizontal, MoveHorizontal, NotebookPen, Palette, PanelRightClose,
   PanelRightOpen, Pencil, Plus, RotateCcw, RotateCw, ScanText, Search, Send, Settings, Sparkles, Square, Sun, Trash2, Undo2, Redo2, Unlock, X,
 } from "lucide-react";
-import type { Annotation, Block, ImportedAttachment, Paper, PdfBytes, Source } from "./types";
+import type { Annotation, Block, ImportedAttachment, JobEvent, Paper, PdfBytes, Source } from "./types";
 import PaperEditor from "./PaperEditor";
 import MarkdownAnswer from "./MarkdownAnswer";
 import DocumentParsing from "./DocumentParsing";
@@ -25,6 +27,7 @@ import type { AnchorRect } from "./popoverPosition";
 type Mode = "source" | "translated" | "dual";
 
 type Props = {
+  registerNoteFlush?: (paperId: string, flush: (() => Promise<ReaderDraftStatus>) | null) => void;
   paper: Paper;
   onBack: () => void;
   onChanged: (p: Paper) => void;
@@ -37,15 +40,12 @@ type Props = {
   initialSearch?: string;
   /** Version that produced the search hit (translated hits must search the translated pane). */
   initialVersionId?: string;
+  jumpId?: number;
   /** False while this reader is a hidden Multi-Tab; global shortcuts must pause. */
   active?: boolean;
   /** Jumps straight into Settings (translation engine / AI assistant) from a first-run hint. */
   onOpenSettings?: (tab: "translation" | "ai") => void;
-  /**
-   * Batch G7: `Ctrl+W` closes the current reader tab. App owns the tab strip,
-   * so it passes this; without it the shortcut falls back to 「返回论文库」.
-   */
-  onCloseTab?: () => void;
+  desktopActions?: boolean;
 };
 
 /**
@@ -140,27 +140,20 @@ const Answer = MarkdownAnswer as unknown as ComponentType<AnswerProps>;
 type PaneWithToolsProps = ComponentProps<typeof PdfPane> & { rotation?: Rotation; handMode?: boolean };
 const PaneWithTools = PdfPane as unknown as ComponentType<PaneWithToolsProps>;
 
-/**
- * Reads the server-side reading position (Schema v3). `get_paper` always
- * returns the four `last_read_*` keys, `null` until the paper is first opened.
- * The backend stores a zero-based page; the reader works with one-based pages.
- */
-function savedReadingPosition(paper: Paper) {
-  const row = paper as Paper & {
-    last_read_page?: number | null; last_read_fraction?: number | null;
-    last_read_mode?: string | null; last_read_at?: number | null;
-  };
-  const rawPage = Number(row.last_read_page);
-  const rawFraction = Number(row.last_read_fraction);
-  const storedMode = row.last_read_mode;
+/** The backend stores zero-based pages. Legacy cursors belong to the main PDF. */
+function savedReadingPosition(paper: Paper, versionId: string | undefined, primaryId: string | undefined) {
+  const legacy = !paper.last_read_version_id && versionId === primaryId && paper.last_read_page != null;
+  const position = legacy ? null : paper.reading_positions?.find((row) => row.version_id === versionId);
+  const rawPage = legacy ? paper.last_read_page : position?.page;
+  const rawFraction = (legacy ? paper.last_read_fraction : position?.fraction) ?? 0;
+  const storedMode = legacy ? paper.last_read_mode : position?.mode;
   const mode: Mode | null = storedMode === "source" || storedMode === "translated" || storedMode === "dual" ? storedMode : null;
-  const page = Number.isFinite(rawPage) && rawPage >= 0 ? Math.floor(rawPage) + 1 : 1;
+  const stored = typeof rawPage === "number" && Number.isFinite(rawPage) && rawPage >= 0;
   return {
-    page,
+    page: stored ? Math.floor(rawPage) + 1 : 1,
     fraction: Number.isFinite(rawFraction) ? Math.max(0, Math.min(1, rawFraction)) : 0,
     mode,
-    /** False when this paper has never been opened: nothing to restore. */
-    stored: Number.isFinite(rawPage) && rawPage >= 0,
+    stored,
   };
 }
 
@@ -286,76 +279,99 @@ export function pickReferenceBlock(reference: TextReference, blocks: Block[], pa
   return best?.block ?? null;
 }
 
+export type ReaderDraftStatus = "saved" | "draft" | "blocked";
 type NoteDraft = { base: string; text: string };
-type NoteDraftEntry = NoteDraft & { updated_at: number };
+type NoteDraftEntry = NoteDraft & { updated_at: number; review?: boolean };
+type RecoverableDraft = NoteDraftEntry & { owner: string };
 
-/** R-01: a browser-wide key made two tabs overwrite/clear each other’s draft.
- * Each tab owns one entry inside a per-paper map; a tab only deletes its own
- * entry on a successful save, and a new tab can recover the newest orphan. */
-const NOTE_TAB_ID = (() => {
+// A new document gets its own writer even if the browser clones sessionStorage.
+const NOTE_TAB_ID = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+const draftKey = (key: string, owner: string) => `${key}:owner:${owner}`;
+const validDraft = (entry: unknown): entry is NoteDraftEntry =>
+  !!entry && typeof entry === "object" && "base" in entry && typeof entry.base === "string"
+    && "text" in entry && typeof entry.text === "string";
+
+export function readNoteDraft(key: string, tabId: string = NOTE_TAB_ID): NoteDraftEntry | null {
   try {
-    const existing = sessionStorage.getItem("moonlight-note-tab");
-    if (existing) return existing;
-    const id = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    sessionStorage.setItem("moonlight-note-tab", id);
-    return id;
-  } catch { return `${Date.now()}-${Math.random().toString(36).slice(2)}`; }
-})();
+    const entry: unknown = JSON.parse(localStorage.getItem(draftKey(key, tabId)) ?? "null");
+    return validDraft(entry) ? entry : null;
+  } catch { return null; }
+}
 
-function readDraftMap(key: string): Record<string, NoteDraftEntry> {
+export function listNoteDrafts(key: string): RecoverableDraft[] {
   try {
     const raw = JSON.parse(localStorage.getItem(key) ?? "null");
-    // Backward compatibility with the previous single-draft format.
-    if (raw && typeof raw.base === "string" && typeof raw.text === "string") {
-      return { legacy: { ...raw, updated_at: 0 } };
+    const legacy = validDraft(raw) ? { legacy: raw } : raw;
+    const drafts: RecoverableDraft[] = [];
+    for (const [id, entry] of Object.entries(legacy ?? {})) {
+      if (validDraft(entry)) drafts.push({ ...entry, owner: `legacy:${id}`, updated_at: entry.updated_at ?? 0 });
     }
-    return raw && typeof raw === "object" ? raw as Record<string, NoteDraftEntry> : {};
-  } catch { return {}; }
+    const prefix = draftKey(key, "");
+    for (let i = 0; i < localStorage.length; i++) {
+      const slot = localStorage.key(i);
+      if (!slot?.startsWith(prefix)) continue;
+      const owner = slot.slice(prefix.length);
+      if (owner === NOTE_TAB_ID) continue;
+      try {
+        const entry: unknown = JSON.parse(localStorage.getItem(slot) ?? "null");
+        if (validDraft(entry)) drafts.push({ ...entry, owner });
+      } catch { /* Ignore an unreadable individual draft. */ }
+    }
+    return drafts.sort((left, right) => right.updated_at - left.updated_at);
+  } catch { return []; }
 }
 
-function writeDraftMap(key: string, map: Record<string, NoteDraftEntry>) {
+export function writeNoteDraft(key: string, base: string, text: string, tabId: string = NOTE_TAB_ID, review = false) {
   try {
-    if (Object.keys(map).length === 0) localStorage.removeItem(key);
-    else localStorage.setItem(key, JSON.stringify(map));
-  } catch { /* The editor still holds the draft if storage is unavailable. */ }
+    const slot = draftKey(key, tabId);
+    if (base === text) localStorage.removeItem(slot);
+    else localStorage.setItem(slot, JSON.stringify({ base, text, updated_at: Date.now(), review }));
+    return true;
+  } catch { return false; }
 }
 
-export function readNoteDraft(key: string, tabId: string = NOTE_TAB_ID): NoteDraft | null {
-  const map = readDraftMap(key);
-  const own = map[tabId];
-  if (own && typeof own.text === "string" && typeof own.base === "string") return own;
-  // A closed/reopened tab gets a new id: recover the newest draft another tab
-  // left behind instead of silently dropping it.
-  const orphan = Object.values(map)
-    .filter((entry) => entry && typeof entry.base === "string" && typeof entry.text === "string")
-    .sort((left, right) => Number(right.updated_at) - Number(left.updated_at))[0];
-  return orphan ?? null;
+function clearRecoveredDraft(key: string, draft: RecoverableDraft) {
+  try {
+    const same = (entry: unknown) => validDraft(entry) && entry.text === draft.text
+      && entry.base === draft.base && (entry.updated_at ?? 0) === draft.updated_at;
+    if (!draft.owner.startsWith("legacy:")) {
+      const slot = draftKey(key, draft.owner);
+      if (same(JSON.parse(localStorage.getItem(slot) ?? "null"))) localStorage.removeItem(slot);
+      return;
+    }
+    const raw = JSON.parse(localStorage.getItem(key) ?? "null");
+    if (validDraft(raw)) {
+      if (same(raw)) localStorage.removeItem(key);
+    } else if (raw && same(raw[draft.owner.slice(7)])) {
+      delete raw[draft.owner.slice(7)];
+      if (Object.keys(raw).length) localStorage.setItem(key, JSON.stringify(raw));
+      else localStorage.removeItem(key);
+    }
+  } catch { /* Leave the recovery copy in place. */ }
 }
 
-export function writeNoteDraft(key: string, base: string, text: string, tabId: string = NOTE_TAB_ID) {
-  const map = readDraftMap(key);
-  if (base === text) delete map[tabId];
-  else map[tabId] = { base, text, updated_at: Date.now() };
-  writeDraftMap(key, map);
-}
-
-export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav, initialPage, initialSearch, initialVersionId, active = true, onOpenSettings, onCloseTab }: Props) {
+export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav, initialPage, initialSearch, initialVersionId, jumpId, active = true, onOpenSettings, registerNoteFlush, desktopActions = true }: Props) {
   const askConfirm = useConfirm();
-  // Reading progress lives in the library database (Schema v3) and is written
-  // through `set_reading_position`; only per-device UI settings stay local.
+  const sourceVersions = useMemo(() => paper.versions.filter((version) => version.kind === "source")
+    .sort((a, b) => Number(!!a.historical) - Number(!!b.historical) || a.created_at - b.created_at || a.id.localeCompare(b.id)), [paper.versions]);
+  const primarySourceId = (sourceVersions.find((version) => version.available !== false) ?? sourceVersions[0])?.id;
+  const resumeSource = useRef(paper.last_read_version_id);
+  const initialVersion = paper.versions.find((version) => version.id === initialVersionId);
+  const resumeSourceId = !initialPage && !initialVersionId ? sourceVersions.find((version) => version.id === resumeSource.current && version.available !== false)?.id : undefined;
+  const initialSourceId = (initialVersion?.kind === "source" ? initialVersion.id : initialVersion?.source_version_id) || resumeSourceId || primarySourceId;
   const initialReading = useMemo(() => {
-    const saved = savedReadingPosition(paper);
+    const saved = savedReadingPosition(paper, initialSourceId, primarySourceId);
     // A search hit / task deep link wins over the stored cursor exactly once.
     return initialPage && initialPage > 0 ? { ...saved, page: initialPage, fraction: 0, stored: true } : saved;
-  }, [paper.id, initialPage]);
+  }, [paper.id, initialPage, initialSourceId, primarySourceId]);
   const initialPosition = useMemo(() => ({ page: initialReading.page, fraction: initialReading.fraction }), [initialReading]);
   // A library full-text hit may come from the translated PDF. Chinese queries
   // (or a snippet explicitly bound to a translated version) must search that
   // pane, otherwise FindBar would report "no match" against the English source.
   const paperHasTranslation = paper.versions.some((version) => version.kind === "translated");
-  const initialVersionIsTranslated = !!initialVersionId && paper.versions.some((version) => version.id === initialVersionId && version.kind === "translated");
+  const initialVersionIsTranslated = initialVersion?.kind === "translated";
   const initialSearchIsChinese = /[\u4e00-\u9fff]/.test(initialSearch ?? "");
-  const searchOnTranslatedSide = !!initialSearch && paperHasTranslation && (initialVersionIsTranslated || initialSearchIsChinese);
+  const searchOnTranslatedSide = initialVersionIsTranslated || (!!initialSearch && paperHasTranslation && !initialVersionId && initialSearchIsChinese);
   const [textRevision, setTextRevision] = useState(0);
   const [scope, setScope] = useState("related");
   const [includeHistory, setIncludeHistory] = useState(true);
@@ -376,10 +392,29 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const [page, setPage] = useState(initialPosition.page);
   const positionRef = useRef(initialPosition);
   const persistTimer = useRef<ReturnType<typeof setTimeout>>();
+  const positionSource = useRef(initialSourceId);
+  const dirtyPosition = useRef(false);
+  const attachmentPositions = useRef(new Map<string, { page: number; fraction: number; mode: Mode | null }>());
   const [source, setSource] = useState<PdfBytes | null>(null);
-  const [translated, setTranslated] = useState<PdfBytes | null>(null);
+  const [loadedTranslation, setTranslated] = useState<PdfBytes | null>(null);
+  const [translationError, setTranslationError] = useState("");
+  const [translationRetry, retryTranslation] = useState(0);
+  const [sourceRetry, retrySource] = useState(0);
+  const translatedVersions = useMemo(() => paper.versions.filter((version) => version.kind === "translated").sort((a, b) => b.created_at - a.created_at || b.id.localeCompare(a.id)), [paper.versions]);
+  const translatedForSource = useMemo(() => translatedVersions.filter((version) =>
+    (version.source_version_id || sourceVersions[0]?.id) === (source?.versionId ?? initialSourceId)
+  ), [translatedVersions, source?.versionId, initialSourceId, sourceVersions]);
+  const [selectedTranslationId, setTranslatedVersionId] = useState(initialVersionIsTranslated ? initialVersionId : undefined);
+  const translatedVersion = translatedForSource.find((version) => version.id === selectedTranslationId) ?? translatedForSource[0];
+  const translated = loadedTranslation?.versionId === translatedVersion?.id ? loadedTranslation : null;
   /** Mirrors translatedVersion.page_map; readable by callbacks defined before it. */
   const pageMapRef = useRef<number[] | null | undefined>(null);
+  const translatedPages = useMemo(() => translatedVersion?.translation_coverage
+    ? new Set(translatedVersion.translation_coverage.map((page) => page + 1))
+    : undefined, [translatedVersion?.translation_coverage]);
+  const translatedPagesRef = useRef(translatedPages);
+  translatedPagesRef.current = translatedPages;
+
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
   const [files, setFiles] = useState<ImportedAttachment[]>([]);
   const sourceRequest = useRef(0);
@@ -461,8 +496,6 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   /** Mirrors for window-level handlers (attached once, must not go stale). */
   const zenRef = useRef(zenMode); zenRef.current = zenMode;
   const shortcutsRef = useRef(shortcutsOpen); shortcutsRef.current = shortcutsOpen;
-  const closeTabRef = useRef(onCloseTab); closeTabRef.current = onCloseTab;
-  const onBackRef = useRef(onBack); onBackRef.current = onBack;
   /** Tablet portrait/narrow layout (vivo Pad 5 Pro: 917dp wide when portrait). */
   const [narrow, setNarrow] = useState(false);
   const [sheetFull, setSheetFull] = useState(false);
@@ -488,6 +521,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   // Colour chosen while composing an annotation. Direct colour-dot clicks keep
   // saving immediately; only the "write annotation" flow uses this draft.
   const [draftColor, setDraftColor] = useState("yellow");
+  const finishedJobs = useRef(new Map<string, JobEvent>());
   const [job, setJob] = useState<{ id: string; status: string; phase?: string; progress?: number; detail?: string; startedAt: number } | null>(null);
   const [tab, setTab] = useState<"notes" | "ai">("ai");
   const [editing, setEditing] = useState(false);
@@ -516,6 +550,8 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const [quickResult, setQuickResult] = useState<{
     kind: "translate" | "explain" | "claim"; quote: string; answer: string;
     loading: boolean; error?: string; x: number; y: number; imageDataUrl?: string;
+    sources?: Source[];
+    reasoning?: string;
     /** Viewport rect of the selection: the bubble is fitted around it (G3). */
     anchorRect?: AnchorRect;
     /** FEAT-AI-05: three-state verdict of 「核查原文依据」. */
@@ -524,6 +560,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     requestId?: string;
   } | null>(null);
   const quickRequest = useRef<string | null>(null);
+  const selectionToolbarRef = useRef<HTMLDivElement | null>(null);
   // Sioyek-style internal-link preview + a pinned corner portal.
   const [preview, setPreview] = useState<{ page: number; fraction: number; src: string; loading: boolean; x: number; y: number; side: "source" | "translated" } | null>(null);
   const [pinned, setPinned] = useState<{ page: number; fraction: number; src: string; x: number; y: number; side: "source" | "translated" } | null>(null);
@@ -539,6 +576,9 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const [clock, setClock] = useState(Date.now());
   // UX-BUG-04: the notes tab is a live Markdown editor with 600 ms autosave.
   const draftStorageKey = `moonlight-note-draft:${paper.id}`;
+  const [recoverableDrafts, setRecoverableDrafts] = useState<RecoverableDraft[]>([]);
+  const noteReviewRequired = useRef(false);
+  const recoveredDraft = useRef<RecoverableDraft | null>(null);
   const [noteConflict, setNoteConflict] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState(paper.notes || "");
   const noteDraftRef = useRef(noteDraft); noteDraftRef.current = noteDraft;
@@ -564,12 +604,19 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const [navTab, setNavTab] = useState<"outline" | "pages" | "figures" | null>(null);
   /** First-run guidance banner when a credential / BabelDOC error is actionable. */
   const [settingsHint, setSettingsHint] = useState<{ message: string; tab: "translation" | "ai" } | null>(null);
-  const noteSettingsHint = (message: string) => {
+  const noteSettingsHint = (message: string, task?: "translation") => {
     if (!onOpenSettings) return;
     const tab = settingsTabForError(message);
-    if (tab) setSettingsHint({ message, tab });
+    if (tab) setSettingsHint({ message, tab: task ?? tab });
   };
   const [findOpen, setFindOpen] = useState(false);
+  const [findFocusRequest, setFindFocusRequest] = useState(0);
+  const [findQuery, setFindQuery] = useState("");
+  const [findPreferredPage, setFindPreferredPage] = useState<number>();
+  const [findJump, setFindJump] = useState(0);
+  const navigation = useMemo(() => ({ page: initialPage, query: initialSearch, versionId: initialVersionId }),
+    [initialPage, initialSearch, initialVersionId, jumpId]);
+  const handledNavigation = useRef<typeof navigation>();
   const dragging = useRef(false);
   /** Bottom-sheet drag: pulling the grip switches between half and full height. */
   const sheetDrag = useRef<{ y0: number } | null>(null);
@@ -591,17 +638,28 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   };
 
   useEffect(() => {
+    const refresh = () => setRecoverableDrafts(listNoteDrafts(draftStorageKey));
+    const update = (event: StorageEvent) => {
+      if (event.key === null || event.key === draftStorageKey || event.key.startsWith(draftKey(draftStorageKey, ""))) refresh();
+    };
+    refresh();
+    window.addEventListener("storage", update);
+    return () => window.removeEventListener("storage", update);
+  }, [draftStorageKey]);
+  useEffect(() => {
     const current = paper.notes || "";
     const recovered = readNoteDraft(draftStorageKey);
     const draft = recovered && recovered.text !== current ? recovered : null;
+    noteReviewRequired.current = !!draft?.review;
+    recoveredDraft.current = null;
     if (recovered && !draft) writeNoteDraft(draftStorageKey, current, current);
     noteDraftRef.current = draft?.text ?? current;
     setNoteDraft(noteDraftRef.current);
     savedNote.current = draft?.base ?? current;
     noteRevision.current = Number(paper.updated_at) || 0;
-    setNoteConflict(draft && draft.base !== current ? current : null);
+    setNoteConflict(draft && (draft.review || draft.base !== current) ? current : null);
     setNoteState(draft && draft.base !== current ? "error" : "idle");
-    if (draft && draft.base === current) {
+    if (draft && !draft.review && draft.base === current) {
       noteTimer.current = setTimeout(() => { void flushNoteDraft(); }, 600);
     }
   }, [paper.id]);
@@ -615,8 +673,10 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         writeNoteDraft(draftStorageKey, incoming, incoming);
         setNoteState("idle");
       }
+      noteReviewRequired.current = false;
+      recoveredDraft.current = null;
       setNoteConflict(null);
-    } else if (incoming !== savedNote.current) {
+    } else if (noteReviewRequired.current || incoming !== savedNote.current) {
       setNoteConflict(incoming);
       setNoteState("error");
     }
@@ -647,7 +707,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         const reasoning = rawReasoning === undefined || rawReasoning === null ? undefined : String(rawReasoning);
         if (msg.request_id === aiRequest.current) setLive((current) => current ? { ...current, answer, ...(reasoning !== undefined ? { reasoning } : {}) } : current);
         // The quick look-up bubble streams too, without touching `live`.
-        if (msg.request_id === quickRequest.current) setQuickResult((current) => current ? { ...current, answer } : current);
+        if (msg.request_id === quickRequest.current) setQuickResult((current) => current ? { ...current, answer, reasoning: reasoning ?? current.reasoning } : current);
       }
     });
     return () => { alive = false; off(); if (aiRequest.current) void api.aiAction("cancel", { request_id: aiRequest.current }).catch(() => undefined); if (quickRequest.current) void api.aiAction("cancel", { request_id: quickRequest.current }).catch(() => undefined); };
@@ -727,6 +787,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   };
 
   const sourceApi = useRef<PaneApi | null>(null);
+  const pendingSourceBbox = useRef<number[] | undefined>();
   const transApi = useRef<PaneApi | null>(null);
   const activePane = useRef<"source" | "translated">(searchOnTranslatedSide || mode === "translated" ? "translated" : "source");
   // A freshly mounted pane has no measured width yet; bumping the tick re-runs
@@ -735,7 +796,11 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     sourceApi.current = pane;
     if (!pane) return;
     setPaneReadyTick((tick) => tick + 1);
-    pane.goTo(positionRef.current.page, positionRef.current.fraction);
+    const { page, fraction } = positionRef.current;
+    const bbox = pendingSourceBbox.current;
+    pendingSourceBbox.current = undefined;
+    if (bbox) pane.goTo(page, fraction, bbox);
+    else pane.goTo(page, fraction);
   }, []);
   const registerTranslated = useCallback((pane: PaneApi | null) => {
     transApi.current = pane;
@@ -743,9 +808,14 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     setPaneReadyTick((tick) => tick + 1);
     // Partial translations have fewer pages: never clamp the source page onto
     // the wrong translated page; fall back to the first translated page.
-    pane.goTo(translatedPageNumber(pageMapRef.current, positionRef.current.page) ?? 1, positionRef.current.fraction);
+    const { page, fraction } = positionRef.current;
+    const coverage = translatedPagesRef.current;
+    const target = coverage && !coverage.has(page) ? coverage.values().next().value : page;
+    pane.goTo(translatedPageNumber(pageMapRef.current, target ?? 1) ?? 1, fraction);
   }, []);
-  const toTranslatedPage = (sourcePageOne: number) => translatedPageNumber(pageMapRef.current, sourcePageOne);
+  const toTranslatedPage = (sourcePageOne: number) =>
+    translatedPagesRef.current && !translatedPagesRef.current.has(sourcePageOne)
+      ? null : translatedPageNumber(pageMapRef.current, sourcePageOne);
   const goToTranslated = (sourcePageOne: number, fraction = 0, bbox?: number[]) => {
     const target = toTranslatedPage(sourcePageOne);
     if (target != null) {
@@ -761,17 +831,23 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   // Cross-device reading position (Schema v3). Writes are debounced because a
   // scroll emits a position per animation frame; `set_reading_position` never
   // touches `papers.updated_at`, so this cannot reorder the library.
-  const persistPosition = (position: { page: number; fraction: number }, targetMode: Mode) => {
-    try {
-      void api.setReadingPosition?.(paper.id, Math.max(0, position.page - 1), Math.max(0, Math.min(1, position.fraction)), targetMode)?.catch?.(() => undefined);
-    } catch { /* an older desktop build without the RPC must not break scrolling */ }
+  const persistPosition = () => {
+    clearTimeout(persistTimer.current);
+    const versionId = positionSource.current;
+    if (!dirtyPosition.current || !versionId) return;
+    dirtyPosition.current = false;
+    const { page, fraction } = positionRef.current;
+    const targetMode = modeRef.current;
+    attachmentPositions.current.set(versionId, { page, fraction, mode: targetMode });
+    return api.setReadingPosition?.(paper.id, Math.max(0, page - 1), Math.max(0, Math.min(1, fraction)), targetMode, versionId)?.catch(() => undefined);
   };
-  const remember = (p: number, fraction: number) => {
+  const remember = (p: number, fraction: number, versionId = positionSource.current) => {
+    positionSource.current = versionId;
     positionRef.current = { page: p, fraction };
     setPage(p);
     clearTimeout(persistTimer.current);
-    const snapshot = { page: p, fraction: Math.max(0, Math.min(1, fraction)) };
-    persistTimer.current = setTimeout(() => persistPosition(snapshot, modeRef.current), 250);
+    dirtyPosition.current = true;
+    persistTimer.current = setTimeout(persistPosition, 250);
   };
   const navigate = (p: number, fraction = 0) => {
     remember(p, fraction);
@@ -811,51 +887,54 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   // Deep links (search hit / task centre): scroll to the page and, when a query
   // was supplied, open the find bar prefilled so the phrase is highlighted.
   useEffect(() => {
-    if (!initialPage || initialPage < 1) return;
-    // Wait for the requested source attachment (DS-11) so the jump lands in
-    // that document rather than the primary PDF.
-    if (initialVersionId && source && source.versionId !== initialVersionId) {
-      const targetIsSource = paper.versions.some((version) => version.id === initialVersionId && version.kind === "source");
-      if (targetIsSource) return;
+    if (!active || handledNavigation.current === navigation || !navigation.page || !source) return;
+    if (source.versionId !== initialSourceId) return;
+    if (initialVersionIsTranslated && translatedVersion?.id !== navigation.versionId) {
+      setTranslatedVersionId(navigation.versionId);
+      return;
     }
-    jumpTo(initialPage, 0, undefined, false);
+    const useTranslation = searchOnTranslatedSide && !!translatedVersion;
+    if (useTranslation && !translated) {
+      setMode((current) => current === "source" ? "dual" : current);
+      chooseActive("translated");
+      return;
+    }
+    handledNavigation.current = navigation;
+    const targetPage = Math.max(1, Math.min(source.pages, navigation.page));
+    if (useTranslation) {
+      setMode((current) => current === "source" ? "dual" : current);
+      chooseActive("translated");
+    } else if (navigation.query || initialVersion?.kind === "source") {
+      setMode((current) => current === "translated" ? "source" : current);
+      chooseActive("source");
+    }
+    jumpTo(targetPage, 0, undefined, false);
+    if (navigation.query) {
+      setFindQuery(navigation.query);
+      setFindPreferredPage(targetPage);
+      setFindJump((value) => value + 1);
+    }
+    setFindOpen(!!navigation.query);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialPage, source?.versionId, translated?.versionId]);
-  useEffect(() => {
-    if (initialSearch) setFindOpen(true);
-  }, [initialSearch]);
-  const translatedVersions = useMemo(() => paper.versions.filter((version) => version.kind === "translated").sort((a, b) => b.created_at - a.created_at), [paper.versions]);
-  const sourceVersions = useMemo(() => paper.versions.filter((version) => version.kind === "source")
-    .sort((a, b) => Number(!!a.historical) - Number(!!b.historical) || a.created_at - b.created_at || a.id.localeCompare(b.id)), [paper.versions]);
-  const translatedForSource = useMemo(() => translatedVersions.filter((version) => {
-    if (!source) return true;
-    return (version.source_version_id || sourceVersions[0]?.id) === source.versionId;
-  }), [translatedVersions, source?.versionId, sourceVersions]);
-  const [translatedVersionId, setTranslatedVersionId] = useState<string | undefined>(() => initialVersionIsTranslated ? initialVersionId : translatedVersions.find((version) => (version.source_version_id || sourceVersions[0]?.id) === sourceVersions[0]?.id)?.id);
-  const translatedVersion = translatedVersions.find((version) => version.id === translatedVersionId);
-  pageMapRef.current = translatedVersion?.page_map ?? null;
+  }, [active, navigation, initialSourceId, source?.versionId, translatedVersion?.id, translated?.versionId]);
+  pageMapRef.current = translated ? translatedVersion?.page_map ?? null : null;
   const translatedPageMissing = mode !== "source" && !!translated && toTranslatedPage(page) == null;
   useEffect(() => {
-    if (!source) return;
-    // Keep the version that produced a translated search hit; otherwise fall
-    // back to the newest translation matching the current source attachment.
-    const preferred = initialVersionIsTranslated && translatedForSource.some((version) => version.id === initialVersionId)
-      ? initialVersionId
-      : translatedForSource[0]?.id;
-    setTranslatedVersionId(preferred);
-    if (!preferred) { setTranslated(null); setMode((current) => current === "source" ? current : "source"); }
-  }, [source?.versionId, translatedForSource, initialVersionIsTranslated, initialVersionId]);
+    if (source && !translatedVersion) {
+      setMode("source");
+      chooseActive("source");
+    }
+  }, [source?.versionId, translatedVersion?.id]);
   const loadOcr = useCallback(async (pageNumber: number) => source ? (await api.blocks(paper.id, source.versionId, pageNumber)).filter((block) => block.kind === "ocr") : [], [paper.id, source?.versionId]);
   // READ-04: the translated pane needs its own OCR loader, otherwise Ctrl+F on
   // a translated scan reports no hits even though the OCR text layer is drawn.
-  const loadTranslatedOcr = useCallback(async (pageNumber: number) => translated ? (await api.blocks(paper.id, translated.versionId, pageNumber)).filter((block) => block.kind === "ocr") : [], [paper.id, translated?.versionId]);
+  const loadTranslatedOcr = useCallback(async (pageNumber: number) => translated ? (await api.blocks(paper.id, translated.versionId, sourcePageForTranslated(pageMapRef.current, pageNumber))).filter((block) => block.kind === "ocr") : [], [paper.id, translated?.versionId]);
   const sourceAnnotations = useMemo(() => annotations.filter((annotation) => annotation.version_kind === "source" && (!annotation.version_id || annotation.version_id === source?.versionId)), [annotations, source?.versionId]);
   const translatedAnnotations = useMemo(() => annotationsOnTranslatedPages(
     annotations.filter((annotation) => annotation.version_kind === "translated" && (!annotation.version_id || annotation.version_id === translated?.versionId)),
     translatedVersion?.page_map,
   ), [annotations, translated?.versionId, translatedVersion?.page_map]);  const visibleAnnotations = useMemo(() => colorFilter ? annotations.filter((annotation) => annotation.color === colorFilter) : annotations, [annotations, colorFilter]);
 
-  const loadTranslated = useCallback(async () => { if (!translatedVersion) return; setTranslated(await api.pdf(paper.id, "translated", translatedVersion.id)); }, [paper.id, translatedVersion]);
 
   const loadBlocks = useCallback(async (versionId: string, pageNumber: number): Promise<Block[]> => {
     const key = `${versionId}:${pageNumber}:${textRevision}:${translatedBlockRevision}`;
@@ -873,6 +952,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     setAligned(null);
     if (mode !== "dual" || !source || !translated) { setPageBlocks(null); return; }
     const pageIndex = page - 1;
+    if (toTranslatedPage(page) == null) { setPageBlocks(null); return; }
     void Promise.all([loadBlocks(source.versionId, pageIndex), loadBlocks(translated.versionId, pageIndex)]).then(([sourceBlocks, translatedBlocks]) => {
       if (alive) setPageBlocks({ page, source: sourceBlocks, translated: translatedBlocks });
     });
@@ -880,6 +960,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   }, [mode, page, source?.versionId, translated?.versionId, loadBlocks, translatedBlockRevision]);
 
   const syncScroll = (side: "source" | "translated", p: number, fraction: number) => {
+    if (source?.versionId !== positionSource.current) return;
     // A translated pane reports subset pages; the reader cursor is always the
     // 0-based SOURCE page (annotations/history/database all use that space).
     const sourcePage = side === "translated" ? sourcePageForTranslated(pageMapRef.current, p - 1) + 1 : p;
@@ -889,9 +970,10 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     const token = ++scrollToken.current;
     void (async () => {
       const pageIndex = sourcePage - 1;
+      const translatedPage = toTranslatedPage(sourcePage);
       const [sourceRows, translatedRows] = await Promise.all([
         source ? loadBlocks(source.versionId, pageIndex) : Promise.resolve([]),
-        translated ? loadBlocks(translated.versionId, pageIndex) : Promise.resolve([]),
+        translated && translatedPage != null ? loadBlocks(translated.versionId, pageIndex) : Promise.resolve([]),
       ]);
       if (token !== scrollToken.current) return;
       const other: "source" | "translated" = side === "source" ? "translated" : "source";
@@ -946,27 +1028,39 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   };
 
   useEffect(() => {
+    if (!error && source && source.versionId === initialSourceId) {
+      setLoading(false);
+      return;
+    }
     let cancelled = false;
+    const request = ++sourceRequest.current;
     setLoading(true);
+    setError(null);
     (async () => {
       try {
-        // DS-11: a supplementary search hit must open the attachment it came
-        // from, not always the primary source PDF.
-        const target = paper.versions.find((version) => version.id === initialVersionId);
-        const initialSource = target?.kind === "source" ? target.id : target?.source_version_id ?? undefined;
-        const available = sourceVersions.some((version) => version.available !== false);
-        const bytes = available ? await api.pdf(paper.id, "source", initialSource) : null;
-        if (cancelled) return;
+        const targetId = initialSourceId;
+        const target = sourceVersions.find((version) => version.id === targetId);
+        const bytes = target && target.available !== false ? await api.pdf(paper.id, "source", target.id) : null;
+        if (cancelled || request !== sourceRequest.current) return;
+        if (bytes && positionSource.current !== bytes.versionId) {
+          persistPosition();
+          positionSource.current = bytes.versionId;
+          positionRef.current = initialPosition;
+          setPage(initialPosition.page);
+          historyBack.current = [];
+          historyForward.current = [];
+        }
         setSource(bytes);
+        setNativeText({});
       } catch (e) {
-        setError(String((e as Error).message || e));
+        if (!cancelled && request === sourceRequest.current) setError(String((e as Error).message || e));
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && request === sourceRequest.current) setLoading(false);
       }
     })();
     return () => { cancelled = true; sourceRequest.current++; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [paper.id, initialVersionId, sourceVersions[0]?.id]);
+  }, [paper.id, initialSourceId, navigation, sourceRetry]);
 
   useEffect(() => {
     let active = true;
@@ -975,22 +1069,38 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   }, [paper]);
   useEffect(() => {
     let active = true;
-    if (!translatedVersion) { setTranslated(null); return; }
-    void api.pdf(paper.id, "translated", translatedVersion.id).then((bytes) => { if (active) { setTranslated(bytes); setMode((current) => (restoredMode.current || current !== "source") ? current : "dual"); } }).catch(() => undefined);
+    setTranslationError("");
+    if (!translatedVersion || !source) { setTranslated(null); return; }
+    void api.pdf(paper.id, "translated", translatedVersion.id).then((bytes) => {
+      if (active) {
+        setTranslated(bytes);
+        setMode((current) => (restoredMode.current || current !== "source") ? current : "dual");
+      }
+    }).catch((error) => { if (active) setTranslationError(String((error as Error).message || error)); });
     return () => { active = false; };
-  }, [paper.id, translatedVersion?.id]);
+  }, [paper.id, source?.versionId, translatedVersion?.id, translationRetry]);
 
-  const chooseSource = async (versionId: string, targetPage = 1, fraction = 0) => {
+  const chooseSource = async (versionId: string, targetPage?: number, fraction?: number, bbox?: number[], keepDual = false) => {
     const request = ++sourceRequest.current;
     try {
       const bytes = await api.pdf(paper.id, "source", versionId);
       if (request !== sourceRequest.current) return false;
-      remember(targetPage, fraction);
-      setSource(bytes); setMode("source"); chooseActive("source"); setSelection(null); setNativeText({}); setError(null); setShowTranslateMenu(false);
+      persistPosition();
+      const saved = attachmentPositions.current.get(versionId) ?? savedReadingPosition(paper, versionId, primarySourceId);
+      const hasTranslation = translatedVersions.some((item) => (item.source_version_id || sourceVersions[0]?.id) === versionId);
+      const nextMode = keepDual ? "dual" : targetPage == null && hasTranslation ? saved.mode ?? "source" : "source";
+      remember(Math.min(bytes.pages || 1, targetPage ?? saved.page), fraction ?? (targetPage == null ? saved.fraction : 0), versionId);
+      restoredMode.current = nextMode;
+      historyBack.current = [];
+      historyForward.current = [];
+      setHistoryTick((tick) => tick + 1);
+      pendingSourceBbox.current = bbox;
+      setSource(bytes); setMode(nextMode); chooseActive(nextMode === "translated" ? "translated" : "source"); setSelection(null); setNativeText({}); setError(null); setLoading(false); setShowTranslateMenu(false);
       return true;
     } catch (e) {
       if (request === sourceRequest.current) {
         const message = String(e);
+        setLoading(false);
         onToast(`打开附件失败：${message}`);
         noteSettingsHint(message);
       }
@@ -1011,14 +1121,21 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   useEffect(() => () => {
     // Leaving the reader flushes the debounce so a quick page turn still lands
     // in the database, and drops the legacy localStorage copy for good.
-    clearTimeout(persistTimer.current);
-    persistPosition(positionRef.current, modeRef.current);
+    persistPosition();
   }, [paper.id]);
 
   useEffect(() => {
-    return api.onEvent((event) => {
-      if (!("jobId" in event)) return;
-      if (!job || event.jobId !== job.id) return;
+    const handleJob = (event: JobEvent) => {
+      if (!job || event.jobId !== job.id) {
+        if (["completed", "failed", "cancelled"].includes(event.status ?? "")) {
+          const finished = finishedJobs.current;
+          finished.set(event.jobId, event);
+          const oldest = finished.keys().next().value;
+          if (finished.size > 32 && oldest !== undefined) finished.delete(oldest);
+        }
+        return;
+      }
+      finishedJobs.current.delete(event.jobId);
       if (event.status || event.phase || event.progress != null || event.detail) setJob((current) => current ? {
         ...current,
         status: event.status || current.status,
@@ -1029,22 +1146,27 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       if (event.status === "completed") {
         onToast("译文已生成");
         setJob(null);
-        api.getPaper(paper.id).then(async (fresh) => {
-          onChanged(fresh);
-          if (fresh.versions.some((version) => version.kind === "translated")) {
-            const newest = fresh.versions.filter((version) => version.kind === "translated" && (version.source_version_id || fresh.versions.find((row) => row.kind === "source")?.id) === source?.versionId).sort((a, b) => b.created_at - a.created_at)[0];
-            if (newest) { setTranslatedVersionId(newest.id); setTranslated(await api.pdf(paper.id, "translated", newest.id)); }
-            else setTranslated(null);
-            setMode((current) => current === "source" ? "dual" : current);
+        void api.getPaper(paper.id).then((fresh) => {
+          const version = fresh.versions.find((item) => item.id === event.outputVersionId) ?? fresh.versions
+            .filter((item) => item.kind === "translated" && (item.source_version_id || primarySourceId) === (source?.versionId ?? initialSourceId))
+            .sort((a, b) => b.created_at - a.created_at || b.id.localeCompare(a.id))[0];
+          if (version && (version.source_version_id || primarySourceId) === (source?.versionId ?? initialSourceId)) {
+            setTranslatedVersionId(version.id);
+            restoredMode.current = "dual";
+            setMode("dual");
           }
-        });
+          onChanged(fresh);
+        }).catch(() => onToast("译文已生成，重新打开论文可查看"));
       } else if (event.status === "failed" || event.status === "cancelled") {
         onToast(event.error ? `翻译失败：${event.error}` : event.status === "cancelled" ? "翻译已取消" : "翻译失败");
-        if (event.error) noteSettingsHint(event.error);
+        if (event.error) noteSettingsHint(event.error, "translation");
         setJob(null);
       }
-    });
-  }, [job, onChanged, onToast, paper.id]);
+    };
+    const buffered = job && finishedJobs.current.get(job.id);
+    if (buffered) handleJob(buffered);
+    return api.onEvent((event) => { if ("jobId" in event) handleJob(event); });
+  }, [job, onChanged, onToast, paper.id, source?.versionId, initialSourceId, primarySourceId]);
 
   useEffect(() => {
     const move = (event: PointerEvent) => {
@@ -1159,6 +1281,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   }, [active, zoomMode, applyFit]);
 
   useEffect(() => {
+    if (!active) return;
     const element = panesRef.current;
     if (!element) return;
     const wheel = (event: WheelEvent) => {
@@ -1173,21 +1296,18 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     element.addEventListener("wheel", wheel, { passive: false });
     return () => element.removeEventListener("wheel", wheel);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [active, loading, error]);
 
   useEffect(() => {
     if (!active) return;
     const key = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+        hasOpenDialog()) return;
       const target = event.target as HTMLElement | null;
       const typing = isEditableTarget(target);
-      // Batch G7: Ctrl+W closes the reader tab (menu accelerator stays intact in
-      // Electron; this covers the web/shortcut path and non-menu builds).
-      if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "w") {
-        event.preventDefault();
-        if (closeTabRef.current) closeTabRef.current(); else onBackRef.current();
-        return;
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
+        event.preventDefault(); setFindOpen(true); setFindFocusRequest((value) => value + 1); return;
       }
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") { event.preventDefault(); setFindOpen(true); return; }
       if (event.altKey && event.key === "ArrowLeft") { event.preventDefault(); goBack(); return; }
       if (event.altKey && event.key === "ArrowRight") { event.preventDefault(); goForward(); return; }
       if (event.key === "Escape") {
@@ -1218,7 +1338,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         }
       }
       // Batch G3: W (and Ctrl/Cmd+0) snap back to fit-width.
-      if (event.key === "w" || event.key === "W") { event.preventDefault(); setZoomMode("fit-width"); return; }
+      if (!event.ctrlKey && !event.metaKey && !event.altKey && (event.key === "w" || event.key === "W")) { event.preventDefault(); setZoomMode("fit-width"); return; }
       if (event.ctrlKey || event.metaKey) {
         if (event.key === "+" || event.key === "=") { event.preventDefault(); zoomTo(scale * 1.2); return; }
         if (event.key === "-") { event.preventDefault(); zoomTo(scale / 1.2); return; }
@@ -1252,13 +1372,10 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     return positionRef.current;
   };
 
-  const switchMode = async (next: Mode) => {
+  const switchMode = (next: Mode) => {
     // An explicit mode choice overrides the restored one for good.
-    restoredMode.current = null;
+    restoredMode.current = next;
     const position = savePosition();
-    if (next !== "source" && !translated) {
-      try { await loadTranslated(); } catch { onToast("还没有可用的译文版本"); return; }
-    }
     setMode(next);
     if (next === "translated") chooseActive("translated");
     else if (next === "source") chooseActive("source");
@@ -1315,12 +1432,13 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     } catch (e) {
       const message = String((e as Error).message || e);
       onToast(`无法启动翻译：${message}`);
-      noteSettingsHint(message);
+      noteSettingsHint(message, "translation");
     }
   };
   /** Batch G3: the translate menu is anchored to the real button rect, not the screen corner. */
   const openTranslateMenu = () => {
-    const rect = translateBtnRef.current?.getBoundingClientRect();
+    const translateRect = translateBtnRef.current?.getBoundingClientRect();
+    const rect = translateRect?.width ? translateRect : moreBtnRef.current?.getBoundingClientRect();
     const width = window.innerWidth || 1024;
     setTranslateMenuAnchor(rect && rect.width > 0
       ? { x: rect.right - TRANSLATE_MENU_WIDTH / 2, y: rect.bottom }
@@ -1427,6 +1545,8 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const flushNoteDraft = (replaceBase?: string): Promise<boolean> => {
     clearTimeout(noteTimer.current);
     const task = noteSaveChain.current.catch(() => undefined).then(async () => {
+      const recovery = recoveredDraft.current;
+      if (noteReviewRequired.current && replaceBase === undefined) return false;
       const text = noteDraftRef.current;
       if (text === savedNote.current && replaceBase === undefined) return true;
       const base = replaceBase ?? savedNote.current;
@@ -1435,7 +1555,13 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         const fresh = await api.updatePaper(paper.id, { notes: text }, noteRevision.current, base);
         noteRevision.current = Number(fresh.updated_at) || noteRevision.current;
         savedNote.current = text;
+        noteReviewRequired.current = false;
         writeNoteDraft(draftStorageKey, text, noteDraftRef.current);
+        if (recovery) {
+          clearRecoveredDraft(draftStorageKey, recovery);
+          recoveredDraft.current = null;
+          setRecoverableDrafts(listNoteDrafts(draftStorageKey));
+        }
         setNoteConflict(null);
         onChanged(fresh);
         if (noteDraftRef.current === text) setNoteState("saved");
@@ -1449,7 +1575,8 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
             noteRevision.current = Number(fresh.updated_at) || noteRevision.current;
             setNoteConflict(fresh.notes ?? "");
           }
-          onToast("笔记已在其他窗口修改，已保留本地草稿");
+          const stored = writeNoteDraft(draftStorageKey, savedNote.current, noteDraftRef.current, undefined, noteReviewRequired.current);
+          onToast(stored ? "笔记已在其他窗口修改，已保留本地草稿" : "笔记发生冲突，本机也无法写入草稿。请先处理冲突或复制当前文本。");
         } else {
           onToast(`笔记保存失败：${message}`);
         }
@@ -1461,13 +1588,25 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   };
   const scheduleNoteSave = (text: string) => {
     noteDraftRef.current = text;
-    writeNoteDraft(draftStorageKey, savedNote.current, text);
+    writeNoteDraft(draftStorageKey, savedNote.current, text, undefined, noteReviewRequired.current);
     clearTimeout(noteTimer.current);
     if (noteConflict !== null) return;
     setNoteState("saving");
     noteTimer.current = setTimeout(() => { void flushNoteDraft(); }, 600);
   };
-  useEffect(() => api.onFlushDrafts?.(async () => { await flushNoteDraft(); }), [paper.id]);
+  const flushLatestNote = useRef(flushNoteDraft);
+  flushLatestNote.current = flushNoteDraft;
+  useEffect(() => {
+    const flushReader = async (): Promise<ReaderDraftStatus> => {
+      await Promise.all([persistPosition(), flushLatestNote.current()]);
+      if (noteDraftRef.current === savedNote.current) return "saved";
+      return writeNoteDraft(draftStorageKey, savedNote.current, noteDraftRef.current, undefined, noteReviewRequired.current)
+        ? "draft" : "blocked";
+    };
+    registerNoteFlush?.(paper.id, flushReader);
+    const off = api.onFlushDrafts?.(async () => (await flushReader()) !== "blocked");
+    return () => { off?.(); registerNoteFlush?.(paper.id, null); };
+  }, [paper.id, draftStorageKey, registerNoteFlush]);
 
   const acceptAppendedNote = (fresh: Paper) => {
     const notes = fresh.notes ?? "";
@@ -1484,9 +1623,32 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     onChanged(fresh);
   };
 
+  const draftsToRecover = recoverableDrafts.filter((entry) => entry.text !== (paper.notes ?? ""));
+  const noteDraftRecovery = draftsToRecover.length > 0 && !recoveredDraft.current && <details className="note-conflict">
+    <summary>可恢复草稿（{draftsToRecover.length}）</summary>
+    {draftsToRecover.map((entry) => <div key={entry.owner}>
+      <pre>{entry.text}</pre>
+      <button className="btn tiny" disabled={noteDraft !== savedNote.current} onClick={() => {
+        clearTimeout(noteTimer.current);
+        recoveredDraft.current = entry;
+        noteReviewRequired.current = true;
+        const current = savedNote.current;
+        noteDraftRef.current = entry.text;
+        setNoteDraft(entry.text);
+        setNoteConflict(current);
+      }}>恢复为草稿</button>
+    </div>)}
+  </details>;
   const noteConflictActions = noteConflict !== null && <div className="note-conflict">
-    <details open><summary>库中笔记已更新</summary><pre>{noteConflict || "（空笔记）"}</pre></details>
+    <details open><summary>{noteReviewRequired.current ? "核对库中笔记" : "库中笔记已更新"}</summary><pre>{noteConflict || "（空笔记）"}</pre></details>
     <button className="btn tiny" onClick={() => {
+      noteReviewRequired.current = false;
+      const recovery = recoveredDraft.current;
+      if (recovery) {
+        clearRecoveredDraft(draftStorageKey, recovery);
+        setRecoverableDrafts(listNoteDrafts(draftStorageKey));
+      }
+      recoveredDraft.current = null;
       savedNote.current = noteConflict;
       noteDraftRef.current = noteConflict;
       setNoteDraft(noteConflict);
@@ -1560,8 +1722,11 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     // Closing the bubble (or starting another ask) invalidates the old id, so a
     // late failure can never paint into the new bubble; success explicitly
     // clears any error so a stale message can never mask the translation.
+    const previousRequest = quickRequest.current;
     const requestId = newRequestId();
     quickRequest.current = requestId;
+    if (previousRequest) await api.aiAction("cancel", { request_id: previousRequest, wait_for_idle: true }).catch(() => undefined);
+    if (quickRequest.current !== requestId) return;
     setQuickResult({ kind, quote, answer: "", loading: true, x: anchor.x, y: anchor.y, imageDataUrl, anchorRect: selection.anchorRect, requestId });
     if (kind === "translate") {
       try {
@@ -1579,10 +1744,10 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     try {
       const result = await api.quickExplain({
         request_id: requestId, paper_id: paper.id, question: questionOverride ?? `解释这段原文：${quote}`,
-        page: sourcePageZero, kind: "explain", version_id: source?.versionId, include_history: false, image_data_url: imageDataUrl,
+        page: sourcePageZero, scope: "page", kind: "explain", version_id: source?.versionId, include_history: false, thinking: false, image_data_url: imageDataUrl,
       });
       setQuickResult((current) => current && current.requestId === requestId
-        ? { ...current, answer: result.answer || current.answer, loading: false, error: undefined } : current);
+        ? { ...current, answer: result.answer || current.answer, sources: result.sources, reasoning: result.reasoning ?? current.reasoning, loading: false, error: undefined } : current);
     } catch (e) {
       setQuickResult((current) => current && current.requestId === requestId
         ? { ...current, loading: false, error: String((e as Error).message || e) } : current);
@@ -1618,7 +1783,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       const raw = String(result?.verdict ?? "").trim().toLowerCase() as ClaimVerdict;
       const verdict = raw in CLAIM_VERDICT_LABELS ? raw : undefined;
       setQuickResult((current) => current && current.requestId === requestId ? {
-        ...current, loading: false, verdict, answer: String(result?.answer ?? "").trim(), error: undefined,
+        ...current, loading: false, verdict, answer: String(result?.answer ?? "").trim(), sources: result?.sources, error: undefined,
       } : current);
     } catch (e) {
       setQuickResult((current) => current && current.requestId === requestId
@@ -1718,7 +1883,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   };
   const copyQuick = async () => {
     if (!quickResult?.answer.trim()) return;
-    try { await navigator.clipboard.writeText(quickResult.answer); onToast("已复制"); }
+    try { await writeClipboard(quickResult.answer); onToast("已复制"); }
     catch { onToast("复制失败"); }
   };
   const saveQuickAsAnnotation = async () => {
@@ -1861,7 +2026,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     if (!selection) return;
     const text = selectionText || selection.quote;
     if (!text.trim()) return;
-    try { await navigator.clipboard.writeText(text); onToast(selection.area ? "已复制框选文字" : "已复制选段"); }
+    try { await writeClipboard(text); onToast(selection.area ? "已复制框选文字" : "已复制选段"); }
     catch { onToast("复制失败，请手动选择复制"); }
     setSelection(null);
   };
@@ -1871,7 +2036,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const jumpToSource = async (sourceItem: Source) => {
     const target = sourceItem.page + 1;
     if (sourceItem.version_id && sourceItem.version_id !== source?.versionId) {
-      await chooseSource(sourceItem.version_id, target);
+      await chooseSource(sourceItem.version_id, target, 0, sourceItem.bbox, mode === "dual");
       return;
     }
     jumpTo(target, 0, sourceItem.bbox);
@@ -1891,10 +2056,10 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     const fraction = annotation.rects[0]?.y ?? 0;
     if (annotation.version_kind === "source") {
       if (annotation.version_id && annotation.version_id !== source?.versionId) {
-        await chooseSource(annotation.version_id, target, fraction);
+        await chooseSource(annotation.version_id, target, fraction, undefined, mode === "dual");
         return;
       }
-      setMode("source");
+      setMode((current) => current === "dual" ? current : "source");
       chooseActive("source");
       jumpTo(target, fraction);
       return;
@@ -1902,17 +2067,17 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     const version = translatedVersions.find((item) => item.id === (annotation.version_id ?? translatedVersion?.id));
     if (!version) return;
     if (version.source_version_id && version.source_version_id !== source?.versionId) {
-      if (!await chooseSource(version.source_version_id, target, fraction)) return;
+      if (!await chooseSource(version.source_version_id, target, fraction, undefined, mode === "dual")) return;
     }
     if (version.id !== translatedVersion?.id) chooseTranslatedVersion(version.id);
     remember(target, fraction);
-    setMode("translated");
+    setMode((current) => current === "dual" ? current : "translated");
     chooseActive("translated");
     if (version.id === translatedVersion?.id) goToTranslated(target, fraction);
   };
 
   const copyAnswer = async (text: string) => {
-    try { await navigator.clipboard.writeText(text); onToast("回答已复制"); } catch { onToast("复制失败"); }
+    try { await writeClipboard(text); onToast("回答已复制"); } catch { onToast("复制失败"); }
   };
   const saveAnswer = async (text: string, sources: Source[]) => {
     try {
@@ -1961,12 +2126,15 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     try { element.scrollTo({ top: element.scrollHeight, behavior: "smooth" }); }
     catch { element.scrollTop = element.scrollHeight; }
   }, [aiHistory.length, live?.answer, live?.reasoning, aiBusy]);
-  // Batch G7: zen mode hides the App-owned workspace tab strip via this flag.
   useEffect(() => {
-    if (typeof document === "undefined") return;
-    document.documentElement.dataset.readerZen = zenMode ? "true" : "false";
-    return () => { delete document.documentElement.dataset.readerZen; };
-  }, [zenMode]);
+    if (active) return;
+    setSelection(null);
+    setQuickResult(null);
+    setShowTranslateMenu(false);
+    setMoreOpen(false);
+    setShortcutsOpen(false);
+    setSpaceHand(false);
+  }, [active]);
   // Rotating re-runs fit-width once the pane has re-measured the new viewport.
   useEffect(() => {
     if (!active) return;
@@ -1978,7 +2146,8 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   useEffect(() => {
     if (!active) return;
     const down = (event: KeyboardEvent) => {
-      if (event.key !== " " || event.repeat) return;
+      if (event.key !== " " || event.repeat || event.isComposing || event.keyCode === 229 ||
+        hasOpenDialog()) return;
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       if (isEditableTarget(event.target as HTMLElement | null)) return;
       if (!source) return;
@@ -1989,8 +2158,14 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       if (event.key === " ") setSpaceHand(false);
     };
     window.addEventListener("keydown", down);
+    const blur = () => setSpaceHand(false);
     window.addEventListener("keyup", up);
-    return () => { window.removeEventListener("keydown", down); window.removeEventListener("keyup", up); };
+    window.addEventListener("blur", blur);
+    return () => {
+      window.removeEventListener("keydown", down);
+      window.removeEventListener("keyup", up);
+      window.removeEventListener("blur", blur);
+    };
   }, [active, source]);
   const contextAnchorOf = () => { const rect = contextButton.current?.getBoundingClientRect(); if (rect) setContextAnchor({ x: rect.left + rect.width / 2, y: rect.bottom }); };
   const handleFindResults = useCallback((matches: FindMatch[], index: number) => { setFindMatches(matches); setFindIndex(index); }, []);
@@ -2021,11 +2196,14 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         <button className="btn ghost" onClick={onBack}><ArrowLeft size={16} />论文库</button>
         <button className="btn tiny" onClick={() => setEditing(true)}><Pencil size={14} />编辑资料</button>
       </header>
-      {editing && <PaperEditor paper={paper} onClose={() => setEditing(false)} onSaved={(fresh) => { onChanged(fresh); setEditing(false); }} />}
+      {editing && <PaperEditor paper={paper} desktopActions={desktopActions} onClose={() => setEditing(false)} onSaved={(fresh) => { onChanged(fresh); setEditing(false); }} />}
       <div className="metadata-body">
         <h2>{paper.title}</h2>
         <p className="muted">{paper.authors}</p>
-        {error ? <p role="alert">打开 PDF 失败：{error}</p> : <p className="muted">此条目没有可用的 PDF，元数据和笔记已保存。</p>}
+        {error ? <>
+          <p role="alert">打开 PDF 失败：{error}</p>
+          <button className="btn tiny" onClick={() => retrySource((value) => value + 1)}>重新打开原文</button>
+        </> : <p className="muted">此条目没有可用的 PDF，元数据和笔记已保存。</p>}
         {paper.short_note && <p className="paper-short-note">速记：{paper.short_note}</p>}
         {paper.abstract && <p>{paper.abstract}</p>}
         <section className="note-workspace">
@@ -2033,6 +2211,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
             <h3>整篇阅读笔记</h3>
             <span className={`note-state ${noteState}`} role="status">{noteState === "saving" ? "保存中…" : noteState === "saved" ? "已保存" : noteState === "error" ? "保存失败" : "600ms 自动保存"}</span>
           </div>
+          {noteDraftRecovery}
           {noteConflictActions}
           <div className="note-tools">
             <button className="btn tiny" onClick={applyNoteTemplate}>+ 套用精读模板</button>
@@ -2048,11 +2227,15 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   }
 
   return (
-    <div className={`reader${zenMode ? " zen" : ""}`} data-zen={zenMode ? "true" : "false"} data-rotation={rotation} data-hand={handMode ? "true" : "false"} data-tool={tool}>
+    <div className={`reader${zenMode ? " zen" : ""}`} data-zen={zenMode ? "true" : "false"} data-rotation={rotation} data-hand={handMode ? "true" : "false"} data-tool={tool}
+      onPointerMove={zenMode && zenPeek ? (event) => {
+        if (event.target instanceof Element && !event.target.closest(".reader-head, .zen-reveal")) setZenPeek(false);
+      } : undefined}
+      onPointerLeave={zenMode && zenPeek ? () => setZenPeek(false) : undefined}>
       {editing && <PaperEditor paper={paper} onClose={() => setEditing(false)} onSaved={(fresh) => { onChanged(fresh); setEditing(false); }} />}
       {/* Batch G7: 12px top hot-zone reveals the header while in 禅模式. */}
-      {zenMode && <div className="zen-reveal" aria-hidden="true" onPointerEnter={() => setZenPeek(true)} />}
-      <header className={`reader-head head-3${zenMode ? " zen-head" : ""}${zenMode && zenPeek ? " peek" : ""}`} onPointerLeave={() => { if (zenMode) setZenPeek(false); }}>
+      {zenMode && <button className="zen-reveal" aria-label="显示阅读工具栏" onPointerEnter={() => setZenPeek(true)} onClick={() => setZenPeek(true)} />}
+      <header className={`reader-head head-3${zenMode ? " zen-head" : ""}${zenMode && zenPeek ? " peek" : ""}`}>
         {/* ---- left zone: navigation · title · version · status ---- */}
         <div className="head-zone head-left">
           {onToggleNav && <button className="icon-btn" aria-label="打开论文库导航" onClick={onToggleNav}><Menu size={17} /></button>}
@@ -2087,7 +2270,20 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
             onClick={() => setSyncLock((value) => !value)}>{syncLock ? <Lock size={14} /> : <Unlock size={14} />}</button>}
           <div className="page-nav">
             <button className="icon-btn" aria-label="上一页" onClick={() => navigate(Math.max(1, page - 1))}><ChevronLeft size={16} /></button>
-            <input aria-label="跳转页码" value={pageInput} onChange={(event) => setPageInput(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") navigate(Math.max(1, Math.min(source.pages, Number(pageInput) || 1))); }} />
+            <input aria-label="跳转页码" inputMode="numeric" value={pageInput} onChange={(event) => setPageInput(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key !== "Enter" || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+                const raw = pageInput.trim();
+                const target = Number(raw);
+                if (!/^\d+$/.test(raw) || !Number.isSafeInteger(target) || target < 1 || target > source.pages) {
+                  onToast(`请输入 1 到 ${source.pages} 之间的整数页码`);
+                  setPageInput(String(page));
+                  event.currentTarget.select();
+                  return;
+                }
+                setPageInput(String(target));
+                navigate(target);
+              }} />
             <span className="muted">/ {source.pages}</span>
             <button className="icon-btn" aria-label="下一页" onClick={() => navigate(Math.min(source.pages, page + 1))}><ChevronRight size={16} /></button>
           </div>
@@ -2117,33 +2313,33 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
 
         {/* ---- right zone: efficiency + AI actions ---- */}
         <div className="head-zone head-right">
-          <button className={autoTranslateSelection ? "pill-toggle on" : "pill-toggle"}
+          <button className={`reader-extra-tool pill-toggle${autoTranslateSelection ? " on" : ""}`}
             aria-label="划词即译" aria-pressed={autoTranslateSelection}
             title="选中 2~1800 字后自动弹出快速译文（走快速通路，不写入对话记录）"
             onClick={() => { setAutoTranslateSelection((value) => !value); autoTranslatedSelectionKeyRef.current = ""; }}>
             <Languages size={13} /><span>划词即译</span>
           </button>
-          <div className="translate-wrap" ref={translateWrapRef}>
+          <div className="translate-wrap reader-extra-tool" ref={translateWrapRef}>
             <button ref={translateBtnRef} className="btn primary" title="翻译当前原文附件" onClick={() => (translated ? toggleTranslateMenu() : void startTranslate(undefined))} disabled={!!job}>
               <Languages size={15} />{job ? phaseLabel(job) : translated ? "重新翻译" : "翻译全文"}
             </button>
             <button className="icon-btn translate-chevron" aria-label="翻译选项" title="翻译选项：当前页 / 指定页码范围 / 全文" aria-expanded={showTranslateMenu} onClick={toggleTranslateMenu} disabled={!!job}><ChevronDown size={15} /></button>
           </div>
           {job && <button className="btn tiny ghost" onClick={() => job && api.cancelJob(job.id)}><Square size={13} />取消</button>}
-          <button className={tool === "area" ? "btn tiny on frame-btn" : "btn tiny frame-btn"} aria-label={areaLocked ? "连续框选已锁定" : "框选模式"} aria-pressed={tool === "area"} title={areaLocked ? "连续框选已锁定：再次点击或按 Esc 退出" : "框选模式：单击开启单次框选，双击锁定连续框选（Alt+拖拽与手写笔侧键仍可用）"} onClick={toggleAreaTool}>{areaLocked ? <Lock size={13} /> : <Square size={13} />}{areaLocked ? "连续框选" : "框选"}</button>
+          <button className={tool === "area" ? "btn tiny on frame-btn reader-extra-tool" : "btn tiny frame-btn reader-extra-tool"} aria-label={areaLocked ? "连续框选已锁定" : "框选模式"} aria-pressed={tool === "area"} title={areaLocked ? "连续框选已锁定：再次点击或按 Esc 退出" : "框选模式：单击开启单次框选，双击锁定连续框选（Alt+拖拽与手写笔侧键仍可用）"} onClick={toggleAreaTool}>{areaLocked ? <Lock size={13} /> : <Square size={13} />}{areaLocked ? "连续框选" : "框选"}</button>
           {/* Batch G7: hand pan · 90° rotation · zen mode · cheat-sheet · theme. */}
-          <button className={handMode ? "btn tiny on hand-btn" : "btn tiny hand-btn"} aria-label="抓手工具" aria-pressed={handMode}
+          <button className={handMode ? "btn tiny on hand-btn reader-extra-tool" : "btn tiny hand-btn reader-extra-tool"} aria-label="抓手工具" aria-pressed={handMode}
             title={handMode ? "抓手已开启：拖拽平移页面（H 关闭 / 空格临时）" : "抓手平移（H 切换 / 按住空格临时）"}
             onClick={() => setTool(tool === "hand" ? "select" : "hand")}><Hand size={13} />抓手</button>
-          <button className="icon-btn" aria-label="向右旋转 90°" title={`向右旋转 90°（R）· 当前 ${rotation}°`} onClick={() => setRotation((current) => ((current + 90) % 360) as Rotation)}><RotateCw size={15} /></button>
-          <button className={zenMode ? "icon-btn on zen-btn" : "icon-btn zen-btn"} aria-label="禅模式" aria-pressed={zenMode} title="专注阅读：隐藏标签页、目录与侧栏（F 切换 / Esc 退出）" onClick={() => setZenMode((value) => !value)}>{zenMode ? <Minimize2 size={15} /> : <Maximize2 size={15} />}</button>
-          <button className="icon-btn shortcuts-btn" aria-label="键盘快捷键" title="键盘快捷键（?）" onClick={() => setShortcutsOpen(true)}><Keyboard size={15} /></button>
-          <button className="icon-btn theme-btn" aria-label="切换配色主题" title={`配色主题：${THEME_MODE_LABELS[theme.mode]}（点击循环：浅色 → 护眼暖纸 → 深色 → 跟随系统）`}
+          <button className="icon-btn reader-extra-tool" aria-label="向右旋转 90°" title={`向右旋转 90°（R）· 当前 ${rotation}°`} onClick={() => setRotation((current) => ((current + 90) % 360) as Rotation)}><RotateCw size={15} /></button>
+          <button className={zenMode ? "icon-btn on zen-btn reader-extra-tool" : "icon-btn zen-btn reader-extra-tool"} aria-label="禅模式" aria-pressed={zenMode} title="专注阅读：隐藏标签页、目录与侧栏（F 切换 / Esc 退出）" onClick={() => setZenMode((value) => !value)}>{zenMode ? <Minimize2 size={15} /> : <Maximize2 size={15} />}</button>
+          <button className="icon-btn shortcuts-btn reader-extra-tool" aria-label="键盘快捷键" title="键盘快捷键（?）" onClick={() => setShortcutsOpen(true)}><Keyboard size={15} /></button>
+          <button className="icon-btn theme-btn reader-extra-tool" aria-label="切换配色主题" title={`配色主题：${THEME_MODE_LABELS[theme.mode]}（点击循环：浅色 → 护眼暖纸 → 深色 → 跟随系统）`}
             onClick={theme.cycleMode}>{theme.resolved === "dark" ? <Moon size={15} /> : theme.resolved === "sepia" ? <Palette size={15} /> : <Sun size={15} />}</button>
-          {theme.resolved === "dark" && <button className={theme.effectivePdfNight ? "pill-toggle on pdf-night-btn" : "pill-toggle pdf-night-btn"} aria-label="PDF 夜间反色" aria-pressed={theme.effectivePdfNight}
+          {theme.resolved === "dark" && <button className={theme.effectivePdfNight ? "pill-toggle on pdf-night-btn reader-extra-tool" : "pill-toggle pdf-night-btn reader-extra-tool"} aria-label="PDF 夜间反色" aria-pressed={theme.effectivePdfNight}
             title="Zotero 7 同款 PDF 柔光反色（仅深色主题；高亮颜色不受影响）" onClick={theme.togglePdfNight}><Moon size={13} /><span>PDF 夜间</span></button>}
           <button className="icon-btn" aria-label={sideOpen ? "收起侧栏" : "展开侧栏"} title={sideOpen ? "收起侧栏" : "展开侧栏"} onClick={() => setSideOpen((value) => !value)}>{sideOpen ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}</button>
-          {onOpenSettings && <button className="icon-btn" aria-label="打开设置" title="设置：模型与 API" onClick={() => onOpenSettings("translation")}><Settings size={16} /></button>}
+          {onOpenSettings && <button className="icon-btn reader-extra-tool" aria-label="打开设置" title="设置：模型与 API" onClick={() => onOpenSettings("translation")}><Settings size={16} /></button>}
           <button ref={moreBtnRef} className={moreOpen ? "btn tiny on" : "btn tiny"} aria-label="更多工具" aria-expanded={moreOpen} title="更多工具：文内查找 / 阅读回溯 / 裁白边 / 框选 / OCR / 编辑资料 / 导出译文" onClick={openMoreMenu}><MoreHorizontal size={15} /><span>更多</span></button>
         </div>
       </header>
@@ -2164,18 +2360,27 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
           <div className="progress"><div className={`bar ${job.status}`} style={job.progress != null ? { width: `${job.progress}%`, animation: "none" } : undefined} /></div>
         </div>;
       })()}
-      {findOpen && <FindBar key={`${activeSide}:${source.versionId}:${translated?.versionId ?? ""}`} pane={activeSide === "translated" ? transApi : sourceApi}
-        initialQuery={initialSearch}
-        preferredPage={activeSide === "translated" && initialPage ? (translatedPageNumber(pageMapRef.current, initialPage) ?? initialPage) : initialPage}
+      {translationError && <div className="jobbar" role="alert">
+        <span>打开译文失败：{translationError}</span>
+        <button className="btn tiny" onClick={() => retryTranslation((value) => value + 1)}>重新打开译文</button>
+      </div>}
+      {findOpen && <FindBar key={`${findJump}:${activeSide}:${activeSide === "translated" ? translated?.versionId : source.versionId}`} pane={activeSide === "translated" ? transApi : sourceApi}
+        query={findQuery}
+        focusRequest={findFocusRequest}
+        pages={activeSide === "translated" ? translatedPages : undefined}
+        onQueryChange={(value) => { setFindQuery(value); setFindPreferredPage(undefined); }}
+        preferredPage={activeSide === "translated" && findPreferredPage ? translatedPageNumber(pageMapRef.current, findPreferredPage) ?? undefined : findPreferredPage}
         onResults={handleFindResults}
         onJump={(target, bbox) => {
           if (activeSide === "translated") {
             const sourcePage = sourcePageForTranslated(pageMapRef.current, target - 1) + 1;
             remember(sourcePage, 0);
             transApi.current?.goTo(target, 0, bbox);
+            if (mode === "dual" && syncLock) sourceApi.current?.goTo(sourcePage, 0);
           } else {
             remember(target, 0);
             sourceApi.current?.goTo(target, 0, bbox);
+            if (mode === "dual" && syncLock) goToTranslated(target);
           }
         }}
         onClose={() => { setFindOpen(false); setFindMatches([]); setFindIndex(0); }} />}
@@ -2198,8 +2403,8 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         })()}
         <div className={`panes mode-${mode} active-${activeSide}`} ref={panesRef}>
           {(mode === "source" || mode === "dual") && (
-            <div className="pane-slot" style={mode === "dual" ? { flex: `0 1 ${splitRatio * 100}%` } : undefined}>
-            <PaneWithTools key="source" bytes={source.bytes} url={source.url} scale={scale} annotations={sourceAnnotations}
+            <div className="pane-slot pane-slot-source" style={mode === "dual" ? { flex: `0 1 ${splitRatio * 100}%` } : undefined}>
+            <PaneWithTools key={source.versionId} bytes={source.bytes} url={source.url} scale={scale} annotations={sourceAnnotations}
               initialPage={page} initialFraction={positionRef.current.fraction} side="source" loadOcr={loadOcr} textRevision={textRevision} registerApi={registerSource}
               rotation={rotation} handMode={handMode} annotationStyle={annotationStyle}
               autoCrop={autoCrop} areaMode={tool === "area"} onPinchScale={pinchScale} onCropChange={noteCrop}
@@ -2220,9 +2425,11 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
           {mode === "dual" && <div className="pane-splitter" role="separator" aria-orientation="vertical" aria-label="拖动调整原文与译文宽度"
             onPointerDown={(event) => { const rect = panesRef.current?.getBoundingClientRect(); if (rect) { event.preventDefault(); splitDrag.current = { left: rect.left, width: rect.width }; } }}
             onDoubleClick={() => { setSplitRatio(0.5); try { localStorage.setItem("moonlight-reader-split", "0.5"); } catch { /* ignore */ } }} />}
+          {mode !== "source" && translatedVersion && !translated && !translationError &&
+            <div className="pane-slot pane-slot-translated"><div className="pane-loading" role="status">正在打开译文…</div></div>}
           {(mode === "translated" || mode === "dual") && translated && (
-            <div className="pane-slot" style={mode === "dual" ? { flex: "1 1 auto" } : undefined}>
-            <PaneWithTools key="translated" bytes={translated.bytes} url={translated.url} scale={scale} annotations={translatedAnnotations}
+            <div className="pane-slot pane-slot-translated" style={mode === "dual" ? { flex: "1 1 auto" } : undefined}>
+            <PaneWithTools key={translated.versionId} bytes={translated.bytes} url={translated.url} scale={scale} annotations={translatedAnnotations}
               initialPage={toTranslatedPage(page) ?? 1} initialFraction={positionRef.current.fraction} side="translated" loadOcr={loadTranslatedOcr} textRevision={textRevision} registerApi={registerTranslated}
               rotation={rotation} handMode={handMode} annotationStyle={annotationStyle}
               autoCrop={autoCrop} areaMode={tool === "area"} onPinchScale={pinchScale} onCropChange={noteCrop}
@@ -2246,8 +2453,8 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
           )}
         </div>
 
-        {selection && (
-          <FloatingLayer x={selectionToolbarAnchor.x} y={selectionToolbarAnchor.y} placement={selectionToolbarAnchor.placement} anchorRect={selection.anchorRect} boundsTop={56} onClose={quickResult ? undefined : () => { setSelection(null); setAnnotating(false); }} className="selection-toolbar" label="选区操作">
+        {active && selection && (
+          <FloatingLayer panelRef={selectionToolbarRef} x={selectionToolbarAnchor.x} y={selectionToolbarAnchor.y} placement={selectionToolbarAnchor.placement} anchorRect={selection.anchorRect} boundsTop={56} onClose={quickResult ? undefined : () => { setSelection(null); setAnnotating(false); }} className="selection-toolbar" label="选区操作">
             <div className="selection-row">
               {HIGHLIGHT_COLORS.map((color) => {
                 const selected = annotating && draftColor === color.key;
@@ -2296,8 +2503,9 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
           </FloatingLayer>
         )}
 
-        {quickResult && (
-          <FloatingLayer x={quickResult.x} y={quickResult.y + 18} placement="auto" gap={8} anchorRect={quickResult.anchorRect} boundsTop={FLOATING_BOUNDS_TOP}
+        {active && quickResult && (
+          <FloatingLayer x={quickResult.x} y={quickResult.y + 18} placement="auto" gap={8}
+            anchorRect={quickResult.anchorRect} avoid={selectionToolbarRef} boundsTop={FLOATING_BOUNDS_TOP}
             onClose={closeQuick} className="quick-answer" label={quickTitle}>
             <div className="quick-answer-head">
               <Sparkles size={14} />
@@ -2306,6 +2514,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
               <button className="icon-btn" aria-label="关闭浮窗" onClick={closeQuick}><X size={13} /></button>
             </div>
             <div className="quick-answer-body">
+              <ThinkingBlock reasoning={quickResult.reasoning} streaming={quickResult.loading && !quickResult.answer} />
               {quickResult.kind === "claim" && !quickResult.error && (quickResult.verdict || !quickResult.loading) && (
                 <div className="claim-verdict" data-verdict={quickResult.verdict ?? "unknown"} role="status"
                   style={{ ...claimVerdictStyle(quickResult.verdict), padding: "3px 8px", borderRadius: 6, display: "inline-block", marginBottom: 6, fontSize: 12, fontWeight: 600 }}>
@@ -2319,7 +2528,11 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
                 : quickResult.answer
                   // Batch G3 · C05: render the answer as Markdown so 「公式→LaTeX」
                   // really shows KaTeX and 「表格→MD」 really shows a table.
-                  ? <MarkdownAnswer text={quickResult.answer + (quickResult.loading ? " ▍" : "")} onPageRef={(target) => jumpTo(target, 0)} />
+                  ? <MarkdownAnswer text={quickResult.answer + (quickResult.loading ? " ▍" : "")} onPageRef={(target) => jumpTo(target, 0)}
+                    sources={quickResult.sources} onSourceRef={(number) => {
+                      const source = quickResult.sources?.find((entry) => entry.n === number);
+                      if (source) void jumpToSource(source);
+                    }} />
                   : <p className="muted small">{quickPlaceholder}</p>}
             </div>
             <div className="quick-answer-actions">
@@ -2330,7 +2543,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
           </FloatingLayer>
         )}
 
-        {preview && (
+        {active && preview && (
           <FloatingLayer x={preview.x} y={preview.y} placement="auto" boundsTop={56} onClose={() => setPreview(null)} className="smart-preview" label="引用位置预览">
             <div className="smart-preview-head">
               <span>第 {preview.page} 页 · 位置预览</span>
@@ -2346,7 +2559,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
           </FloatingLayer>
         )}
 
-        {pinned && (
+        {active && pinned && (
           <div className="pinned-portal" style={{ left: pinned.x, top: pinned.y }} role="dialog" aria-label="钉选对照窗">
             <div className="pinned-head" onPointerDown={startPinDrag}>
               <span>p.{pinned.page} · 钉选</span>
@@ -2357,7 +2570,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
           </div>
         )}
 
-        {activeAnnotation && (
+        {active && activeAnnotation && (
           <FloatingLayer x={activeAnnotation.x} y={activeAnnotation.y} placement="auto" onClose={() => setActiveAnnotation(null)} className="annotation-popover" label="高亮批注">
             <div className="annotation-head"><span className={`color-dot ${activeAnnotation.annotation.color}`} /><span className="small">第 {(activeAnnotation.annotation.source_page ?? activeAnnotation.annotation.page) + 1} 页</span><button className="icon-btn" aria-label="关闭批注" onClick={() => setActiveAnnotation(null)}><X size={13} /></button></div>
             <p className="annotation-quote">“{activeAnnotation.annotation.quote.slice(0, 160)}…”</p>
@@ -2399,6 +2612,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
                       {noteState === "saving" ? "保存中…" : noteState === "saved" ? "已保存" : noteState === "error" ? "保存失败" : "600ms 自动保存"}
                     </span>
                   </div>
+                  {noteDraftRecovery}
                   {noteConflictActions}
                   <div className="note-tools">
                     <button className="btn tiny" onClick={applyNoteTemplate}>+ 套用精读模板</button>
@@ -2407,7 +2621,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
                     <button className="btn tiny" onClick={() => void exportReadingNotes()}>导出精读笔记 .md</button>
                   </div>
                   {notePreview
-                    ? <div className="note-preview"><MarkdownAnswer text={(noteDraft || "_（暂无笔记）_").replace(/\[p\.(\d+)\]/g, "[p.$1](#p-$1)")} onPageRef={(target) => jumpTo(target, 0)} /></div>
+                    ? <div className="note-preview"><MarkdownAnswer compactPageRefs text={noteDraft || "_（暂无笔记）_"} onPageRef={(target) => jumpTo(target, 0)} /></div>
                     : <textarea ref={noteArea} className="note-editor" aria-label="整篇阅读笔记" rows={9} value={noteDraft}
                       placeholder="边读边写…支持 Markdown，停止输入 600ms 后自动保存"
                       onChange={(event) => { setNoteDraft(event.target.value); scheduleNoteSave(event.target.value); }} />}
@@ -2466,7 +2680,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
                       <button className="icon-btn" aria-label="重新生成结构化导读" title="重新生成会消耗一次模型额度" disabled={digestBusy} onClick={() => void generateDigest(true)}>{digestBusy ? <Loader2 className="spin" size={13} /> : <RotateCcw size={13} />}</button>
                     </div>
                     {!digestCollapsed && <>
-                      <div className="paper-digest-body"><MarkdownAnswer text={digest.markdown.replace(/\[p\.(\d+)\]/g, "[p.$1](#p-$1)")} onPageRef={(target) => jumpTo(target, 0)} /></div>
+                      <div className="paper-digest-body"><MarkdownAnswer compactPageRefs text={digest.markdown} onPageRef={(target) => jumpTo(target, 0)} /></div>
                       <p className="muted small">生成于 {new Date(digest.generated_at).toLocaleString()}{digest.model ? ` · ${digest.model}` : ""} · 已缓存，重新打开无需再花额度</p>
                     </>}
                   </section>
@@ -2477,7 +2691,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
                   </button>
                 )}
 
-                {contextAnchor && (
+                {active && contextAnchor && (
                   <FloatingLayer x={contextAnchor.x} y={contextAnchor.y} onClose={() => setContextAnchor(null)} ignore={contextButton} className="context-menu-panel" label="上下文设置">
                     <label className="small">提问上下文
                       <select aria-label="提问上下文" value={scope} disabled={aiBusy} onChange={(event) => { setScope(event.target.value); setContextPreview(null); }}>
@@ -2495,10 +2709,10 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
                   </FloatingLayer>
                 )}
 
-                <div className="chat" aria-label="对话记录">
-                  {messages.map((message) => <Exchange key={message.id} message={message} onJump={jumpToSource} onCopy={copyAnswer} onSave={saveAnswer} onExport={exportAnswer}
+                <div className="chat" ref={chatRef} onScroll={handleChatScroll} aria-label="对话记录">
+                  {messages.map((message) => <Exchange key={message.id} message={message} onJump={jumpToSource} onPageRef={(target) => jumpTo(target, 0)} onCopy={copyAnswer} onSave={saveAnswer} onExport={exportAnswer}
                     onDelete={(id) => void deleteExchange(id)} onRegenerate={(question) => { setAiQuestion(question); void ask("ask", question); }} />)}
-                  {live && <Exchange message={{ id: "live", kind: "ask", question: live.question, answer: live.answer, sources: live.sources, warnings: live.warnings, reasoning: live.reasoning }} busy={aiBusy} onJump={jumpToSource} onCopy={copyAnswer} onSave={saveAnswer} onExport={exportAnswer} />}
+                  {live && <Exchange message={{ id: "live", kind: "ask", question: live.question, answer: live.answer, sources: live.sources, warnings: live.warnings, reasoning: live.reasoning }} busy={aiBusy} onJump={jumpToSource} onPageRef={(target) => jumpTo(target, 0)} onCopy={copyAnswer} onSave={saveAnswer} onExport={exportAnswer} />}
                   {showJumpToBottom && <button className="chat-jump" aria-label="回到底部" title="回到底部并继续跟随新回答" onClick={() => scrollChatToBottom()}><ChevronDown size={13} />回到底部</button>}
                   {messages.length === 0 && !live && <div className="chat-empty"><Sparkles size={26} /><p>就这篇论文提问，或从选段直接发起解释与翻译。</p><span className="muted small">回答只依据论文原文片段；引用编号可点击回到原文。</span>
                     {onOpenSettings && <button className="btn tiny settings-cta" aria-label="前往配置 API 或登录 Codex" onClick={() => onOpenSettings("ai")}>前往配置 API / 登录 Codex →</button>}
@@ -2507,9 +2721,9 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
 
                 <div className="composer">
                   {selection && <div className="quote-bar"><MessageSquareQuote size={13} /><span>引用选段：{selection.quote.slice(0, 60)}{selection.quote.length > 60 ? "…" : ""}</span><button className="icon-btn" aria-label="取消引用" onClick={() => setSelection(null)}><X size={12} /></button></div>}
-                  <textarea ref={composer} aria-label="论文提问" value={aiQuestion} placeholder="就这篇论文提问，例如：HybridFlow 的 3D 并行如何拆分数据？" rows={2}
+                  <textarea ref={composer} aria-label="论文提问" value={aiQuestion} placeholder="输入关于论文的问题" rows={2}
                     onChange={(event) => setAiQuestion(event.target.value)}
-                    onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void ask("ask"); } }} />
+                    onKeyDown={(event) => { if (event.key === "Enter" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229 && !event.shiftKey) { event.preventDefault(); void ask("ask"); } }} />
                   <div className="composer-controls">
                     <ModelPresetPicker presets={modelPresets} value={qaPresetId} onChange={chooseQaPreset}
                       onManage={onOpenSettings ? () => onOpenSettings("translation") : undefined} disabled={aiBusy} />
@@ -2554,7 +2768,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
               <input aria-label="翻译页码范围" placeholder="如 1-5, 8" inputMode="numeric" value={translateRange}
                 autoFocus
                 onChange={(event) => { setTranslateRange(event.target.value); setTranslateRangeError(""); }}
-                onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); startRangeTranslation(); } }} />
+                onKeyDown={(event) => { if (event.key === "Enter" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) { event.preventDefault(); startRangeTranslation(); } }} />
               <button className="btn tiny primary" onClick={startRangeTranslation}>开始</button>
             </div>
           ) : (
@@ -2565,7 +2779,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
           {translated?.versionId && <>
             <div className="menu-sep" />
             <button onClick={() => void exportTranslatedPdf()}><Download size={14} />导出译文 PDF</button>
-            <button onClick={() => void revealTranslatedPdf()}><FolderOpen size={14} />在文件夹中显示译文</button>
+            {desktopActions && <button onClick={() => void revealTranslatedPdf()}><FolderOpen size={14} />在文件夹中显示译文</button>}
           </>}
         </FloatingLayer>
       )}
@@ -2574,15 +2788,31 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         <FloatingLayer x={moreAnchor.x} y={moreAnchor.y} placement="below" gap={6} boundsTop={FLOATING_BOUNDS_TOP}
           onClose={() => setMoreOpen(false)} className="menu more-tools" label="更多工具菜单" ignore={moreBtnRef}>
           <button onClick={() => { setMoreOpen(false); setFindOpen(true); }}><Search size={14} />文内查找（Ctrl+F）</button>
+          <button className="reader-compact-tool" disabled={!!job} onClick={openTranslateMenu}><Languages size={14} />翻译选项</button>
+          <button className="reader-compact-tool" aria-pressed={autoTranslateSelection} onClick={() => { setAutoTranslateSelection((value) => !value); autoTranslatedSelectionKeyRef.current = ""; setMoreOpen(false); }}><Languages size={14} />划词即译</button>
+          <button className="reader-compact-tool" aria-pressed={handMode} onClick={() => { setTool(tool === "hand" ? "select" : "hand"); setMoreOpen(false); }}><Hand size={14} />抓手工具</button>
+          <button className="reader-compact-tool" onClick={() => { setRotation((value) => ((value + 90) % 360) as Rotation); setMoreOpen(false); }}><RotateCw size={14} />向右旋转 90°</button>
+          <button className="reader-compact-tool" onClick={() => { setZenMode((value) => !value); setMoreOpen(false); }}><Maximize2 size={14} />禅模式</button>
+          <button className="reader-compact-tool" onClick={() => { theme.cycleMode(); setMoreOpen(false); }}><Palette size={14} />切换配色主题</button>
+          {theme.resolved === "dark" && <button className="reader-compact-tool" aria-pressed={theme.effectivePdfNight} onClick={() => { theme.togglePdfNight(); setMoreOpen(false); }}><Moon size={14} />PDF 夜间反色</button>}
+          <button className="reader-compact-tool" onClick={() => { setShortcutsOpen(true); setMoreOpen(false); }}><Keyboard size={14} />键盘快捷键</button>
+          {onOpenSettings && <button className="reader-compact-tool" onClick={() => { setMoreOpen(false); onOpenSettings("translation"); }}><Settings size={14} />打开设置</button>}
           <button onClick={() => { setMoreOpen(false); goBack(); }} disabled={!historyBack.current.length}><Undo2 size={14} />上次阅读位置（Alt+←）</button>
           <button onClick={() => { setMoreOpen(false); goForward(); }} disabled={!historyForward.current.length}><Redo2 size={14} />下次阅读位置（Alt+→）</button>
           <button className={autoCrop ? "on" : ""} aria-pressed={autoCrop} onClick={() => setAutoCrop((value) => !value)}><Crop size={14} />自动裁白边{autoCrop ? "（已开）" : ""}</button>
           <button className={tool === "area" ? "on" : ""} aria-pressed={tool === "area"} onClick={() => { setMoreOpen(false); toggleAreaTool(); }}><Square size={14} />框选工具</button>
+          <button className="reader-compact-tool" aria-pressed={areaLocked} onClick={() => {
+            clearTimeout(areaTap.current);
+            areaTap.current = 0;
+            setTool(areaLocked ? "select" : "area");
+            setAreaLocked(!areaLocked);
+            setMoreOpen(false);
+          }}><Lock size={14} />{areaLocked ? "退出连续框选" : "连续框选"}</button>
           <div className="menu-sep" />
           <button onClick={() => void ocrCurrentPage()}><ScanText size={14} />强制 OCR 当前页</button>
           <button onClick={() => { setParsePillPinned((value) => !value); setMoreOpen(false); }} aria-pressed={parsePillPinned}><ListTree size={14} />{parsePillPinned ? "隐藏索引状态胶囊" : "显示索引状态胶囊"}</button>
           <button onClick={() => { setMoreOpen(false); setEditing(true); }}><Pencil size={14} />编辑论文资料</button>
-          <button onClick={() => void exportAnnotatedPdf()}><Download size={14} />导出带批注 PDF…</button>
+          {desktopActions && <button onClick={() => void exportAnnotatedPdf()}><Download size={14} />导出带批注 PDF…</button>}
           {translated?.versionId && <>
             <div className="menu-sep" />
             <button onClick={() => void exportTranslatedPdf()}><Download size={14} />导出译文 PDF</button>
@@ -2612,9 +2842,9 @@ function ThinkingBlock({ reasoning, streaming }: { reasoning?: string; streaming
   );
 }
 
-function Exchange({ message, busy, onJump, onCopy, onSave, onExport, onDelete, onRegenerate }: {
+function Exchange({ message, busy, onJump, onPageRef, onCopy, onSave, onExport, onDelete, onRegenerate }: {
   message: ChatMessage; busy?: boolean;
-  onJump: (source: Source) => void; onCopy: (text: string) => void;
+  onJump: (source: Source) => void; onPageRef: (page: number) => void; onCopy: (text: string) => void;
   onSave: (text: string, sources: Source[]) => void; onExport: (text: string, sources: Source[]) => void;
   onDelete?: (id: string) => void; onRegenerate?: (question: string) => void;
 }) {
@@ -2638,7 +2868,7 @@ function Exchange({ message, busy, onJump, onCopy, onSave, onExport, onDelete, o
         </div>
         {message.warnings?.map((warning) => <p role="alert" key={warning}>{warning}</p>)}
         <ThinkingBlock reasoning={message.reasoning} streaming={!!busy && !message.answer} />
-        {message.answer ? <MarkdownAnswer text={message.answer} sources={sources} onSourceRef={(n) => { const source = sources.find((item) => item.n === n); if (source) onJump(source); }} /> : <div className="muted small"><Loader2 className="spin" size={13} /> 模型正在阅读原文…</div>}
+        {message.answer ? <MarkdownAnswer text={message.answer} onPageRef={onPageRef} sources={sources} onSourceRef={(n) => { const source = sources.find((item) => item.n === n); if (source) onJump(source); }} /> : <div className="muted small"><Loader2 className="spin" size={13} /> 模型正在阅读原文…</div>}
         {sources.length > 0 && <div className="citation-row">{sources.map((source) => <button key={source.block_id} className="citation-pill" title={source.text.slice(0, 160)} onClick={() => onJump(source)}>[{source.n}] p.{source.page + 1}</button>)}</div>}
       </div>
     </div>

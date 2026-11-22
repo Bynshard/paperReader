@@ -68,6 +68,7 @@ export default function TranslationSettings({ onChanged }: { onChanged?: () => v
   const applyPreset = (next: ProviderPreset) => {
     setFetchNote("");
     setModels([]);
+    if (next !== "custom" && PRESET_DEFAULTS[next].base_url !== settings?.base_url) setKey("");
     setSettings((current) => {
       if (!current) return current;
       if (next === "custom") return { ...current, provider_preset: "custom" };
@@ -123,7 +124,7 @@ export default function TranslationSettings({ onChanged }: { onChanged?: () => v
   const updatePreset = (id: string, field: keyof ModelPresetSetting, value: string | boolean) =>
     setSettings((current) => current ? {
       ...current,
-      presets: (current.presets || []).map((preset) => preset.id === id ? { ...preset, [field]: value } : preset),
+      presets: (current.presets || []).map((preset) => preset.id === id ? { ...preset, [field]: value, auto: false, ...(field === "base_url" ? { api_key: "", key_configured: false } : {}) } : preset),
     } : current);
   const addPreset = () => setSettings((current) => {
     if (!current) return current;
@@ -154,7 +155,7 @@ export default function TranslationSettings({ onChanged }: { onChanged?: () => v
     setPresetNote((current) => ({ ...current, [preset.id]: "正在连接…" }));
     try {
       const result = await api.translationAction("test", {
-        base_url: preset.base_url, model: preset.model, api_key: "", provider_preset: preset.provider_preset,
+        base_url: preset.base_url, model: preset.model, api_key: preset.api_key ?? "", provider_preset: preset.provider_preset, preset_id: preset.id,
       }) as Diagnostic;
       setPresetNote((current) => ({ ...current, [preset.id]: result?.ok ? `连接成功${result.model ? ` · ${result.model}` : ""}` : `失败：${result?.error || "未知错误"}` }));
     } catch (e) {
@@ -169,7 +170,7 @@ export default function TranslationSettings({ onChanged }: { onChanged?: () => v
     setChecking(`models:${preset.id}`);
     setPresetNote((current) => ({ ...current, [preset.id]: "正在拉取模型列表…" }));
     try {
-      const result = await api.translationAction("fetchModels", { base_url: preset.base_url, api_key: "" }) as { ok?: boolean; models?: string[]; error?: string };
+      const result = await api.translationAction("fetchModels", { base_url: preset.base_url, api_key: preset.api_key ?? "", ...(preset.base_url !== settings?.base_url ? { preset_id: preset.id } : {}) }) as { ok?: boolean; models?: string[]; error?: string };
       const list = result && Array.isArray(result.models) ? result.models.filter((entry) => typeof entry === "string" && entry.trim()) : [];
       if (result?.ok && list.length) {
         setPresetModels((current) => ({ ...current, [preset.id]: list }));
@@ -201,7 +202,7 @@ export default function TranslationSettings({ onChanged }: { onChanged?: () => v
       </p>}
       {preset === "openai" && <p className="small muted">OpenAI 官方地址默认填好，可改为任何兼容 OpenAI 协议的中转站；模型 ID 以服务商文档为准。</p>}
       {preset === "custom" && <p className="small muted">适合 Ollama / vLLM / 第三方代理：填写完整 Base URL（通常以 <span className="mono">/v1</span> 结尾）与模型 ID，本地服务可填 <span className="mono">http://127.0.0.1:11434/v1</span>。</p>}
-      <label>API Base URL<input aria-label="翻译 API 地址" type="url" placeholder="https://api.deepseek.com/v1" value={settings.base_url} onChange={(e) => change("base_url", e.target.value)} /></label>
+      <label>API Base URL<input aria-label="翻译 API 地址" type="url" placeholder="https://api.deepseek.com/v1" value={settings.base_url} onChange={(e) => { setKey(""); change("base_url", e.target.value); }} /></label>
       <label>API Key<input aria-label="翻译 API Key" type="password" autoComplete="off" value={key} placeholder={settings.key_configured ? "已配置；留空保留当前 Key" : "请输入 API Key"} onChange={(e) => setKey(e.target.value)} /></label>
       <label>模型 ID<input aria-label="翻译模型 ID" list="translation-model-options" placeholder="填写服务提供的准确模型 ID，例如 deepseek-flash" value={settings.model} onChange={(e) => change("model", e.target.value)} /></label>
       <datalist id="translation-model-options">{modelOptions.map((id) => <option key={id} value={id} />)}</datalist>
@@ -239,6 +240,7 @@ export default function TranslationSettings({ onChanged }: { onChanged?: () => v
               </select>
               <input aria-label={`预设地址 ${preset.name}`} value={preset.base_url || ""} placeholder="https://…/v1" onChange={(event) => updatePreset(preset.id, "base_url", event.target.value)} />
               <input aria-label={`预设模型 ${preset.name}`} list={`preset-model-options-${preset.id}`} value={preset.model} placeholder="模型 ID" onChange={(event) => updatePreset(preset.id, "model", event.target.value)} />
+              <input type="password" autoComplete="off" aria-label={`预设 API Key ${preset.name}`} placeholder={preset.key_configured ? "已配置，留空保留" : "独立地址的 API Key"} value={preset.api_key ?? ""} onChange={(event) => updatePreset(preset.id, "api_key", event.target.value)} />
               <datalist id={`preset-model-options-${preset.id}`}>{(presetModels[preset.id] || []).map((id) => <option key={id} value={id} />)}</datalist>
             </div>
             <div className="preset-row-actions">

@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
 
-const mocks = vi.hoisted(() => ({paperPage:vi.fn(),taxonomy:vi.fn(),appInfo:vi.fn(),getPaper:vi.fn(),zoteroProbe:vi.fn(),zoteroImport:vi.fn(),pickDirectory:vi.fn(),saveText:vi.fn(),syncStatus:vi.fn(),listJobs:vi.fn(),onEvent:vi.fn(()=>()=>{}),pickPdfs:vi.fn(),refreshMetadata:vi.fn()}));
+const mocks = vi.hoisted(() => ({paperPage:vi.fn(),taxonomy:vi.fn(),appInfo:vi.fn(),getPaper:vi.fn(),zoteroProbe:vi.fn(),zoteroImport:vi.fn(),pickDirectory:vi.fn(),saveText:vi.fn(),syncStatus:vi.fn(),listJobs:vi.fn(),onEvent:vi.fn(()=>()=>{}),pickPdfs:vi.fn(),refreshMetadata:vi.fn(),isDesktop:vi.fn()}));
 vi.mock('../src/api', () => ({api:mocks}));
 vi.mock('../src/Reader', () => ({default:({paper,active}:any) => <div data-active={active !== false}><span>Reading {paper.title}</span><span data-versions={paper.versions?.length ?? 0} /></div>}));
 vi.mock('../src/SettingsModal', () => ({default:(props:any) => <div data-testid="settings-modal" data-tab={props.initialTab}>settings:{props.initialTab}</div>}));
@@ -19,12 +19,28 @@ function mount() {
 }
 beforeEach(()=>{
   vi.clearAllMocks();
+  mocks.isDesktop.mockReturnValue(true);
   mocks.taxonomy.mockResolvedValue({categories:[],tags:[]});
   mocks.appInfo.mockResolvedValue({});
   mocks.syncStatus.mockResolvedValue({configured:false,running:false});
   mocks.listJobs.mockResolvedValue([]);
 });
 describe('library asynchronous requests',()=>{
+  it('offers existing taxonomy on LAN while keeping desktop management and sync calls out', async () => {
+    mocks.isDesktop.mockReturnValue(false);
+    mocks.appInfo.mockResolvedValue({ headless: true });
+    mocks.taxonomy.mockResolvedValue({categories:[{id:'c',name:'Existing folder'}],tags:[{id:'t',name:'Existing tag'}]});
+    mocks.paperPage.mockResolvedValue({items:[paper('A')],total:1,offset:0,limit:100});
+    mount();
+    const folder = await screen.findByRole('button', { name: 'Existing folder' });
+    expect(screen.queryByRole('button', { name: '新建 / 管理' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '管理', exact: true })).toBeNull();
+    fireEvent.contextMenu(folder);
+    expect(screen.queryByRole('dialog',{name:'目录操作'})).toBeNull();
+    fireEvent.click(folder);
+    await waitFor(() => expect(mocks.paperPage).toHaveBeenCalledWith(expect.objectContaining({ category: 'c' })));
+    expect(mocks.syncStatus).not.toHaveBeenCalled();
+  });
   it('allows a custom Zotero directory and passes migration choices to the backend',async()=>{
     mocks.paperPage.mockResolvedValue({items:[],total:0,offset:0,limit:100});
     mocks.zoteroProbe.mockResolvedValueOnce({found:false,collections:[]}).mockResolvedValue({found:true,data_dir:'/custom/Zotero',source:'sqlite',items:20,collections:[{id:1,key:'1:COLL0001',name:'Research',items:20}]});
@@ -91,9 +107,10 @@ describe('library asynchronous requests',()=>{
     fireEvent.click(screen.getByRole('tab',{name:/Paper A/}));
     expect(screen.getByText('Reading Paper A').closest('.workspace-pane')?.hasAttribute('hidden')).toBe(false);
     expect(screen.getByText('Reading Paper A').parentElement?.getAttribute('data-active')).toBe('true');
-    fireEvent.click(screen.getByRole('button',{name:'关闭 Paper A'}));
+    fireEvent.keyDown(window,{key:'w',ctrlKey:true});
     await waitFor(()=>expect(screen.queryByText('Reading Paper A')).toBeNull());
     expect(screen.getByText('Reading Paper B')).toBeTruthy();
+    expect(screen.getByRole('tab',{name:/Paper B/}).getAttribute('aria-selected')).toBe('true');
   });
   it('refreshes every open tab when a background job completes',async()=>{
     let listener:(event:any)=>void=()=>undefined;
@@ -171,13 +188,13 @@ describe('Batch G6 job progress badges (library-ui)', () => {
 });
 
 describe('Batch H review fixes (library/app)', () => {
-  it('TR-02: wires task-center human errors to the AI settings pane', async () => {
+  it('routes a rejected translation key to the translation settings pane', async () => {
     mocks.paperPage.mockResolvedValue({items:[],total:0,offset:0,limit:100});
     mocks.listJobs.mockResolvedValue([{id:'j1',paper_id:'A',status:'failed',error:'401 Unauthorized: invalid api key',created_at:1,title:'Paper A'}]);
     mount();
     fireEvent.click(await screen.findByRole('button',{name:/任务中心/}));
     fireEvent.click(await screen.findByRole('button',{name:'前往设置填写 Key'}));
-    expect((await screen.findByTestId('settings-modal')).getAttribute('data-tab')).toBe('ai');
+    expect((await screen.findByTestId('settings-modal')).getAttribute('data-tab')).toBe('translation');
   });
 
   it('TR-02: wires the BabelDOC check action to the translation settings pane', async () => {

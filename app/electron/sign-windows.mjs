@@ -24,20 +24,19 @@ function signingConfig() {
 }
 
 async function signOne(config, file) {
-  try {
-    await run(config.signtool, [
-      "sign", "/fd", "sha256", "/td", "sha256",
-      "/tr", config.timestamp,
-      "/f", config.pfx, "/p", config.password,
-      file,
-    ], { windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
-  } catch (error) {
-    console.warn(`[sign] timestamped signing failed for ${path.basename(file)}, retrying without TSA: ${error.message}`);
-    await run(config.signtool, [
-      "sign", "/fd", "sha256",
-      "/f", config.pfx, "/p", config.password,
-      file,
-    ], { windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await run(config.signtool, [
+        "sign", "/fd", "sha256", "/td", "sha256",
+        "/tr", config.timestamp,
+        "/f", config.pfx, "/p", config.password,
+        file,
+      ], { windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
+      break;
+    } catch {
+      if (attempt === 3) throw new Error(`无法对 ${path.basename(file)} 完成带时间戳的代码签名`);
+      await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
+    }
   }
   console.log(`[sign] ${path.basename(file)}`);
 }
@@ -70,7 +69,8 @@ export async function signWindowsApp(appDirectory) {
   } else {
     const main = path.join(appDirectory, "moonlight.exe");
     const core = path.join(appDirectory, "resources", "bin", "moonlight-core.exe");
-    for (const file of [main, core]) {
+    const resources = path.join(appDirectory, "resources", "bin");
+    for (const file of [main, core, path.join(resources, "rclone.exe"), path.join(resources, "babeldoc", "babeldoc.exe")]) {
       try { await fs.access(file); targets.push(file); } catch { /* optional */ }
     }
   }

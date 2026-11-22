@@ -1,3 +1,4 @@
+import { hasOpenDialog } from "./ModalBackdrop";
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { CheckCircle2, ChevronDown, Columns3, FileDown, FileUp, Inbox, LayoutGrid, MoreHorizontal, Search, Star, Table2, Trash2, Undo2, Upload, X } from "lucide-react";
@@ -24,15 +25,18 @@ export const QUICK_FILTERS: { key: LibraryFilterKind; label: string }[] = [
 ];
 
 type Props = {
+  active?: boolean;
   papers: PaperSummary[];
   total: number; loading: boolean; error?: string;
   sort: PaperSort; onSort: (sort: PaperSort) => void;
   offset: number; pageSize: number; onOffset: (offset: number) => void;
   query: string; onQuery: (q: string) => void;
+  resultQuery?: string;
   title?: string;
   /** Batch G5: active quick-filter pill (undefined = a tree/trash filter is active). */
   filterKind?: LibraryFilterKind;
   onFilter?: (kind: LibraryFilterKind) => void;
+  unfiltered?: boolean;
   /** Batch G5: onboarding step 1 reads the live credential status. */
   appInfo?: AppInfo | null;
   onConfigureApiKey?: () => void;
@@ -50,7 +54,7 @@ type Props = {
   onToggleFavorite: (p: PaperSummary) => void;
   onTrash: (p: PaperSummary) => void;
   onRestore: (p: PaperSummary) => void;
-  onPurge: (p: PaperSummary) => void;
+  onPurge?: (p: PaperSummary) => void;
   onExport: (p: PaperSummary, fmt: "bibtex" | "ris") => void;
   onCopyCitation?: (p: PaperSummary, fmt: CitationFormat) => void;
   onBulkExport?: (ids: string[], fmt: "bibtex" | "ris") => void;
@@ -108,6 +112,7 @@ const PRESETS: Record<string, Record<string, boolean>> = {
 export default function Library(props: Props) {
   const { papers, total, loading, error, sort, onSort, offset, pageSize, onOffset, query, onQuery, onOpen, onInspect, inspectedId, onCloseInspect, onImport, onImportBibliography, onImported, onZotero, onToggleFavorite, onTrash, onRestore, onPurge, onExport, onCopyCitation, onBulkExport, onEdit, onOrganize, onSynthesize, onAgent, onShortNote, onRefreshCitations, onTag, onCycleStatus, onMarkMany, onTranslateMany, onTrashMany, onRestoreMany, onPurgeMany, onEmptyTrash, trashed, importing, importProgress } = props;
   const { filterKind, onFilter, appInfo, onConfigureApiKey, jobProgress } = props;
+  const resultQuery = props.resultQuery ?? query;
   /** PAD-02: browser/LAN/unpaired clients must not offer the desktop-only picker. */
   const localImport = props.localImport !== false;
   const [view, setView] = useState<"table" | "cards">(() => { try { return localStorage.getItem("moonlight-library-view-v1") === "cards" ? "cards" : "table"; } catch { return "table"; } });
@@ -147,6 +152,16 @@ export default function Library(props: Props) {
   const search = useRef<HTMLInputElement>(null);
   const stop = useRef(false);
   const alive = useRef(true);
+
+  useEffect(() => {
+    if (props.active !== false) return;
+    clearTimeout(inspectTimer.current);
+    setMenu(null);
+    setImportMenu(null);
+    setColumnsMenu(null);
+    setStatusMenu(null);
+    setBatchMore(null);
+  }, [props.active]);
 
   useEffect(() => { alive.current = true; return () => { alive.current = false; stop.current = true; }; }, []);
   useEffect(() => { const present = new Set(papers.map((paper) => paper.id)); setSelected((old) => new Set([...old].filter((id) => present.has(id)))); }, [papers]);
@@ -201,6 +216,7 @@ export default function Library(props: Props) {
     const key = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       const typing = target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable);
+      if (search.current?.closest("[hidden]") || hasOpenDialog()) return;
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") { event.preventDefault(); search.current?.focus(); search.current?.select(); return; }
       if (event.key === "/" && !typing) { event.preventDefault(); search.current?.focus(); }
     };
@@ -216,16 +232,19 @@ export default function Library(props: Props) {
   };
   const anchorOf = (element: HTMLElement | null) => { const rect = element?.getBoundingClientRect(); return rect ? { x: rect.left + rect.width / 2, y: rect.bottom } : { x: 12, y: 60 }; };
 
-  const toggleAll = (checked: boolean) => setSelected(checked ? new Set(papers.map((paper) => paper.id)) : new Set());
-  const lastPicked = useRef<number | null>(null);
+  const lastPicked = useRef<string | null>(null);
+  const toggleAll = (checked: boolean) => {
+    lastPicked.current = null;
+    setSelected(checked ? new Set(papers.map((paper) => paper.id)) : new Set());
+  };
   const toggleOne = (id: string, checked: boolean, shiftKey = false) => {
     const index = papers.findIndex((paper) => paper.id === id);
     // Capture the anchor before setState: its updater runs later, and updating
     // `lastPicked` first would make the range collapse to the current row.
-    const anchor = lastPicked.current;
+    const anchor = papers.findIndex((paper) => paper.id === lastPicked.current);
     setSelected((old) => {
       const next = new Set(old);
-      if (shiftKey && anchor !== null && index >= 0) {
+      if (shiftKey && anchor >= 0 && index >= 0) {
         const [from, to] = [anchor, index].sort((a, b) => a - b);
         for (let i = from; i <= to; i++) {
           const paper = papers[i];
@@ -236,7 +255,7 @@ export default function Library(props: Props) {
       else next.delete(id);
       return next;
     });
-    if (index >= 0) lastPicked.current = index;
+    if (index >= 0) lastPicked.current = id;
   };
 
   const tableActions: PaperTableActions = {
@@ -259,7 +278,7 @@ export default function Library(props: Props) {
   const crossPaperDisabled = selected.size < 2 || selected.size > 20;
   const markSelected = (status: "read" | "unread") => { onMarkMany?.([...selected], status); setStatusMenu(null); };
   /** Batch G5: onboarding only when the library is genuinely empty and unfiltered. */
-  const showOnboarding = !loading && total === 0 && !query.trim() && !trashed && (!filterKind || filterKind === "all") && !error;
+  const showOnboarding = !loading && total === 0 && !query.trim() && !trashed && (props.unfiltered ?? (!filterKind || filterKind === "all")) && !error;
 
   const noteEditor = (paper: PaperSummary) => quick?.id === paper.id && (
     <form className="quick-note" onClick={(event) => event.stopPropagation()} onSubmit={(event) => { event.preventDefault(); void saveNote(paper); }}>
@@ -290,6 +309,7 @@ export default function Library(props: Props) {
           <option value="citations">引用量（从高到低）</option>
         </select>
         <div className="library-actions">
+          {trashed && total > 0 && onEmptyTrash && <button className="btn tiny danger" onClick={onEmptyTrash}>清空回收站</button>}
           {localImport && <button ref={importButton} className="btn primary import-button" aria-label="导入论文" aria-haspopup="menu" aria-expanded={!!importMenu} disabled={importing} onClick={() => setImportMenu(anchorOf(importButton.current))}>
             <Upload size={15} /><span>{importing ? `导入中${importProgress ? ` ${importProgress}` : "…"}` : "导入"}</span><ChevronDown size={14} />
           </button>}
@@ -349,7 +369,7 @@ export default function Library(props: Props) {
                 <p>翻译、解释与问答都走你自己的 Key；加密保存在本机，不上传、不进日志。</p>
                 {appInfo?.credentialConfigured
                   ? <span className="step-done" role="status"><CheckCircle2 size={15} />已完成</span>
-                  : <button className="btn primary tiny" disabled={!onConfigureApiKey} onClick={() => onConfigureApiKey?.()}>立即配置</button>}
+                  : onConfigureApiKey ? <button className="btn primary tiny" onClick={onConfigureApiKey}>立即配置</button> : <span className="muted small">请在桌面端配置</span>}
               </div>
             </li>
             <li className="onboarding-step">
@@ -392,10 +412,10 @@ export default function Library(props: Props) {
             : <p className="remote-import-hint">伴读端不能打开本机文件选择器，请在桌面端导入 PDF。</p>}
         </div>
       ) : view === "table" ? (
-        <PaperTable {...tableActions} papers={papers} total={total} offset={offset} query={query} sort={sort} selected={selected} inspectedId={inspectedId}
-          onCloseInspect={onCloseInspect} onTrashMany={onTrashMany} jobProgress={jobProgress}
+        <PaperTable {...tableActions} papers={papers} total={total} offset={offset} query={resultQuery} sort={sort} selected={selected} inspectedId={inspectedId}
+          onCloseInspect={onCloseInspect} onTrashMany={onTrashMany} onPurgeMany={onPurgeMany} trashed={trashed} jobProgress={jobProgress}
           onSelect={toggleOne} onSelectAll={toggleAll} onSort={onSort} onNote={(paper) => { setQuick({ id: paper.id, text: paper.short_note || "", updatedAt: paper.updated_at }); setNoteError(""); }} noteId={quick?.id} renderNote={noteEditor}
-          refreshing={refreshing} onRefresh={(id) => void refresh([id], true)} visibility={visibility} onVisibilityChange={changeVisibility} sizing={sizing} onColumnSizingChange={setSizing} />
+          refreshing={refreshing} onRefresh={onRefreshCitations ? (id) => void refresh([id], true) : undefined} visibility={visibility} onVisibilityChange={changeVisibility} sizing={sizing} onColumnSizingChange={setSizing} />
       ) : (
         <>
           <div className="cards-tools">
@@ -415,7 +435,8 @@ export default function Library(props: Props) {
                       onClick={(event) => { if (event.detail > 1) return; if ((event.target as HTMLElement).closest("button,input,form,a,select,textarea")) return; previewLater(paper); }}
                       onDoubleClick={(event) => { if ((event.target as HTMLElement).closest("button,input,form,a,select,textarea")) return; clearTimeout(inspectTimer.current); onOpen(paper); }}
                       onContextMenu={(event) => { event.preventDefault(); setMenu({ paper, x: event.clientX, y: event.clientY }); }}>
-                      {<input type="checkbox" aria-label={`选择论文 ${paper.title}`} checked={selected.has(paper.id)} onChange={(event) => toggleOne(paper.id, event.target.checked)} />}
+                      <input type="checkbox" aria-label={`选择论文 ${paper.title}`} checked={selected.has(paper.id)} readOnly
+                        onClick={(event) => toggleOne(paper.id, !selected.has(paper.id), event.shiftKey)} />
                       <button className={`icon-btn star ${paper.favorite ? "on" : ""}`} aria-label={paper.favorite ? "取消星标" : "星标"} title="星标" onClick={() => onToggleFavorite(paper)}><Star size={16} fill={paper.favorite ? "currentColor" : "none"} /></button>
                       <div className="paper-main">
                         <div className="paper-title">{paper.title}</div>
@@ -427,8 +448,8 @@ export default function Library(props: Props) {
                           {paper.arxiv && <span className="mono">arXiv:{paper.arxiv}</span>}
                         </div>
                         {paper.match_snippet && <div className="card-match" title={paper.match_snippet.text}>
-                          <Snippet text={paper.match_snippet.text} query={query} />
-                          <button className="match-jump" onClick={(event) => { event.stopPropagation(); onOpen(paper, { page: paper.match_snippet!.page + 1, query, versionId: paper.match_snippet!.version_id ?? undefined }); }}>p.{paper.match_snippet.page + 1} 直达</button>
+                          <Snippet text={paper.match_snippet.text} query={resultQuery} />
+                          <button className="match-jump" onClick={(event) => { event.stopPropagation(); onOpen(paper, { page: paper.match_snippet!.page + 1, query: resultQuery, versionId: paper.match_snippet!.version_id ?? undefined }); }}>p.{paper.match_snippet.page + 1} 直达</button>
                         </div>}
                         {paper.short_note && quick?.id !== paper.id && <div className="paper-short-note" title={paper.short_note}>{paper.short_note}</div>}
                         {noteEditor(paper)}
@@ -465,18 +486,17 @@ export default function Library(props: Props) {
         <div className="batch-bar" role="toolbar" aria-label="批量操作">
           <span className="batch-count">已选 {selected.size} 篇</span>
           {trashed ? <>
-            <button className="btn tiny" disabled={!onRestoreMany} onClick={() => { onRestoreMany?.([...selected]); setSelected(new Set()); }}><Undo2 size={13} />恢复所选</button>
-            <button className="btn tiny danger" disabled={!onPurgeMany} onClick={() => { onPurgeMany?.([...selected]); setSelected(new Set()); }}><Trash2 size={13} />永久删除</button>
-            <button className="btn tiny danger" disabled={!onEmptyTrash} onClick={() => { onEmptyTrash?.(); setSelected(new Set()); }}>清空回收站</button>
+            <button className="btn tiny" disabled={!onRestoreMany} onClick={() => onRestoreMany?.([...selected])}><Undo2 size={13} />恢复所选</button>
+            {onPurgeMany && <button className="btn tiny danger" onClick={() => onPurgeMany([...selected])}><Trash2 size={13} />永久删除</button>}
           </> : <>
             {/* Batch G5: four高频 primary actions keep the floating bar one line tall. */}
             <button className="btn tiny primary" disabled={!onTranslateMany} onClick={() => onTranslateMany?.([...selected])}>批量翻译</button>
             <button className="btn tiny" disabled={!onOrganize} onClick={() => onOrganize?.([...selected])}>分类 / 标签</button>
             <button ref={statusButton} className="btn tiny icon-text" disabled={!onMarkMany} aria-haspopup="menu" aria-expanded={!!statusMenu} onClick={() => setStatusMenu(statusMenu ? null : anchorOf(statusButton.current))}>标记状态<ChevronDown size={12} /></button>
-            <button className="btn tiny danger" disabled={!onTrashMany} onClick={() => { onTrashMany?.([...selected]); setSelected(new Set()); }}><Trash2 size={13} />移到回收站</button>
+            <button className="btn tiny danger" disabled={!onTrashMany} onClick={() => onTrashMany?.([...selected])}><Trash2 size={13} />移到回收站</button>
             <button ref={moreButton} className="btn tiny icon-text" aria-label="更多批量操作" aria-haspopup="menu" aria-expanded={!!batchMore} title="更多批量操作" onClick={() => setBatchMore(batchMore ? null : anchorOf(moreButton.current))}>⋯ 更多</button>
           </>}
-          <button className="btn tiny ghost" onClick={() => setSelected(new Set())}>取消选择</button>
+          <button className="btn tiny ghost" onClick={() => toggleAll(false)}>取消选择</button>
         </div>
       )}
 

@@ -60,7 +60,8 @@ test('API provider can use a separate chat model and persists it without changin
  assert.equal(svc.preferences().chat_model,'reasoner');
  await svc.run({paper_id:'p',question:'q',kind:'ask',request_id:'r-1'});
  assert.equal(calls.at(-1)[0],'explain');
- assert.equal(calls.at(-1)[1].model,'reasoner');
+ assert.equal(calls.at(-1)[1].model, undefined);
+ assert.ok(calls.some(([method, params]) => method === 'set_chat_model' && params.model === 'reasoner'));
  const again=createAiService({directory:dir,client,emit:()=>{},openExternal:()=>{},call});
  await again.load();
  assert.equal(again.preferences().chat_model,'reasoner');

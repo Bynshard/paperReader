@@ -1,3 +1,4 @@
+import ModalBackdrop from "./ModalBackdrop";
 import { useEffect, useState, type ReactNode } from "react";
 import { Cloud, Copy, CopyCheck, DatabaseBackup, Languages, LibraryBig, Sparkles, Tablet, X } from "lucide-react";
 import AiSettings from "./AiSettings";
@@ -65,8 +66,9 @@ function presetLabel(preset?: string): string {
   return "—";
 }
 
-export default function SettingsModal({ info, onClose, onChanged, onOpenPaper, initialTab }: { info: AppInfo | null; onClose: () => void; onChanged: () => void; onOpenPaper?: (paper: Paper) => void; /** FEAT-UX-01: open directly on a specific settings pane (defaults to general). */ initialTab?: TabKey }) {
-  const [tab, setTab] = useState<TabKey>(initialTab ?? "general");
+export default function SettingsModal({ info, onClose, onChanged, onOpenPaper, initialTab, desktopActions = true }: { info: AppInfo | null; onClose: () => void; onChanged: () => void; onOpenPaper?: (paper: Paper) => void; initialTab?: TabKey; desktopActions?: boolean }) {
+  const [desktopTab, setTab] = useState<TabKey>(initialTab ?? "general");
+  const tab = desktopActions ? desktopTab : "general";
   const [duplicates, setDuplicates] = useState(false);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   // 「通用与论文库」要显示刚保存的模型/凭据：保存后立刻重新拉一次 app_info，
@@ -85,15 +87,15 @@ export default function SettingsModal({ info, onClose, onChanged, onOpenPaper, i
     catch { setCopyState("failed"); }
   };
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <section className="modal settings-modal" onClick={(event) => event.stopPropagation()} aria-label="设置与状态">
+    <ModalBackdrop onClose={onClose}>
+      <section className="modal settings-modal" role="dialog" aria-modal="true" onClick={(event) => event.stopPropagation()} aria-label="设置与状态">
         <header className="modal-head">
           <h2>设置与状态</h2>
           <button className="icon-btn" aria-label="关闭设置" onClick={onClose}><X size={18} /></button>
         </header>
         <div className="settings-body">
           <nav className="settings-nav" aria-label="设置分类">
-            {TABS.map((item) => (
+            {TABS.filter((item) => desktopActions || item.key === "general").map((item) => (
               <button key={item.key} className={tab === item.key ? "on" : ""} aria-current={tab === item.key ? "page" : undefined} onClick={() => setTab(item.key)}>
                 {item.icon}<span>{item.label}</span>
               </button>
@@ -127,7 +129,7 @@ export default function SettingsModal({ info, onClose, onChanged, onOpenPaper, i
                     <span>PDF 夜间柔光反色（深色主题下仅反转纸面，保留高亮颜色）</span>
                   </label>
                 </section>
-                <section className="settings-section">
+                {desktopActions ? <><section className="settings-section">
                   <h3>论文库维护</h3>
                   <p className="muted small">检查同一篇论文的重复下载（按 DOI、arXiv ID 与归一化标题）。</p>
                   <div><button className="btn" onClick={() => setDuplicates(true)}><CopyCheck size={14} />查找重复论文</button></div>
@@ -142,18 +144,18 @@ export default function SettingsModal({ info, onClose, onChanged, onOpenPaper, i
                     {copyState === "copied" && <span className="small" role="status">已复制到剪贴板</span>}
                     {copyState === "failed" && <span className="small error-inline" role="alert">复制失败，请手动选择上方文本</span>}
                   </div>
-                </section>
+                </section></> : <p className="muted small">目录和标签管理、模型配置、云同步与备份可在桌面端使用。</p>}
               </section>
             )}
             {tab === "translation" && <TranslationSettings onChanged={refreshInfo} />}
-            {tab === "ai" && <AiSettings />}
+            {tab === "ai" && <AiSettings onConfigure={() => setTab("translation")} />}
             {tab === "cloud" && <CloudSync onChanged={onChanged} />}
             {tab === "backup" && <BackupSettings />}
             {tab === "tablet" && <LanPairing />}
           </div>
         </div>
-        {duplicates && <DuplicateFinder onClose={() => setDuplicates(false)} onOpen={(paper) => { setDuplicates(false); onOpenPaper?.(paper); }} />}
+        {duplicates && <DuplicateFinder onChanged={onChanged} onClose={() => setDuplicates(false)} onOpen={(paper) => { setDuplicates(false); onOpenPaper?.(paper); }} />}
       </section>
-    </div>
+    </ModalBackdrop>
   );
 }

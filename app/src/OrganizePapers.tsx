@@ -1,3 +1,4 @@
+import ModalBackdrop from "./ModalBackdrop";
 import { useMemo, useState } from "react";
 import { Check, X } from "lucide-react";
 import { api } from "./api";
@@ -30,11 +31,11 @@ export default function OrganizePapers({ ids, categories, tags, onSaved, onClose
     }
   };
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <ModalBackdrop onClose={onClose} busy={busy}>
       <form className="modal organize-modal" onClick={(event) => event.stopPropagation()} onSubmit={(event) => { event.preventDefault(); void save(); }}>
         <header className="modal-head">
           <div><h2>分类与标签</h2><p className="muted small">已选 {ids.length} 篇论文 · {mode === "add" ? "只添加，不移除已有归类。" : "只移除所选归类，不删除论文。"}</p></div>
-          <button type="button" className="icon-btn" aria-label="关闭分类标签" onClick={onClose}><X size={18} /></button>
+          <button type="button" className="icon-btn" aria-label="关闭分类标签" disabled={!!busy} onClick={onClose}><X size={18} /></button>
         </header>
         <div className="segmented organize-mode" role="group" aria-label="归类操作">
           <button type="button" aria-pressed={mode === "add"} className={mode === "add" ? "on" : ""} onClick={() => setMode("add")}>添加归类</button>
@@ -69,6 +70,6 @@ export default function OrganizePapers({ ids, categories, tags, onSaved, onClose
           <button className="btn primary" disabled={busy || (!folder && !selectedTags.length)}>{mode === "add" ? "保存分类与标签" : "移除所选归类"}</button>
         </div>
       </form>
-    </div>
+    </ModalBackdrop>
   );
 }

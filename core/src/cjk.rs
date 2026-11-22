@@ -25,14 +25,14 @@ pub fn all_han(text: &str) -> bool {
 /// 非汉字字符（标点、空格、拉丁字母、数字）会打断相邻关系，
 /// 与 SQL 触发器 `substr(text,i,2)` + 两端汉字判定的行为一致。
 pub fn han_bigrams(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut previous: Option<char> = None;
     for ch in text.chars() {
         match previous {
             Some(prev) if is_han(ch) => {
-                let pair: String = [prev, ch].iter().collect();
-                if !out.contains(&pair) {
-                    out.push(pair);
+                if seen.insert((prev, ch)) {
+                    out.push([prev, ch].iter().collect());
                 }
                 previous = Some(ch);
             }

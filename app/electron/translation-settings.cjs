@@ -72,6 +72,11 @@ function validateHttpUrl(raw, label) {
   return value;
 }
 
+function isLoopback(baseUrl) {
+  try { return ['localhost', '127.0.0.1', '[::1]'].includes(new URL(baseUrl).hostname); }
+  catch { return false; }
+}
+
 function roleLabel(field) {
   return field === PRESET_ROLES.translation ? '文档翻译' : 'AI 伴读问答';
 }
@@ -136,6 +141,7 @@ function presetsView(cfg) {
     model: preset.model,
     supports_thinking: preset.supports_thinking !== false,
     key_configured: !!resolvedPresetKey(preset, cfg),
+    auto: preset.auto === true,
   }));
 }
 
@@ -267,7 +273,7 @@ function createTranslationSettings({file, safeStorage, env = process.env, call})
     if(process.platform==='linux' && !['gnome_libsecret','kwallet','kwallet5','kwallet6'].includes(safeStorage.getSelectedStorageBackend?.())) return false;
     return safeStorage.isAsyncEncryptionAvailable ? safeStorage.isAsyncEncryptionAvailable() : safeStorage.isEncryptionAvailable();
   }
-  function summary(){const {api_key,presets,...visible}=current;return {...visible,presets:presetsView(current),key_configured:!!api_key,pending_restart:pendingRestart,error:loadError};}
+  function summary(){const {api_key,presets,...visible}=current;return {...visible,presets:presetsView(current),key_configured:!!api_key || isLoopback(visible.base_url),pending_restart:pendingRestart,error:loadError};}
   /**
    * Exact `reload_gateway` payload (Batch G8): the QA preset is resolved into
    * `chat_upstream` / `chat_model` / `chat_api_key` / `chat_preset` so a single
@@ -310,7 +316,7 @@ function createTranslationSettings({file, safeStorage, env = process.env, call})
       model: preset.model,
       // Same-origin presets inherit the main key; a preset with its own key
       // keeps it, and the main key is only a fallback for legacy files.
-      api_key: resolvedPresetKey(preset, cfg) || cfg.api_key,
+      api_key: resolvedPresetKey(preset, cfg),
       provider_preset: preset.provider_preset,
     };
   }
@@ -367,6 +373,8 @@ function createTranslationSettings({file, safeStorage, env = process.env, call})
       seen.add(id);
       const mentioned = String(entry.name || id).trim().slice(0, 40);
       const label = `预设「${mentioned}」`;
+      const generated = entry.auto === true && buildDefaultPresets(cfg).find((preset) => preset.id === id);
+      if (generated) { list.push(generated); return; }
       const model = String(entry.model || '').trim();
       if (!model) throw new Error(`${label}：请输入模型 ID`);
       const base_url = validateHttpUrl(entry.base_url, label);
@@ -376,14 +384,14 @@ function createTranslationSettings({file, safeStorage, env = process.env, call})
       const own_key = String(entry.api_key || '').trim();
       const previous = previousById.get(id);
       const inherited = previous && previous.base_url === base_url ? presetOwnKey(previous) : '';
-      if (!own_key && !inherited && base_url !== cfg.base_url) {
+      if (!own_key && !inherited && base_url !== cfg.base_url && !isLoopback(base_url)) {
         throw new Error(`${label}：使用独立地址时需要填写它自己的 API Key`);
       }
       // A preset that still mirrors the 1-Key form stays "auto": a later save
       // of the simple form keeps it in sync instead of freezing a stale copy.
       const mirrorsMain = !own_key && base_url === cfg.base_url && model === cfg.model && provider_preset === cfg.provider_preset;
       const auto = entry.auto === false ? false : (entry.auto === true ? true : mirrorsMain);
-      list.push({id, name, provider_preset, base_url, model, supports_thinking, auto, ...(own_key ? {api_key: own_key} : {})});
+      list.push({id, name, provider_preset, base_url, model, supports_thinking, auto, ...(own_key || inherited ? {api_key: own_key || inherited} : {})});
     });
     if (!list.length) throw new Error('至少保留一个模型预设');
     return list;
@@ -419,17 +427,22 @@ function createTranslationSettings({file, safeStorage, env = process.env, call})
       qa_preset_id: pick(PRESET_ROLES.qa, DEFAULT_QA_PRESET_ID),
     };
   }
+  function probeCredential(input, baseUrl) {
+    const explicit = String(input?.api_key || '').trim();
+    if (explicit) return explicit;
+    const preset = current.presets?.find((entry) => entry.id === input?.preset_id && entry.base_url === baseUrl);
+    return (preset && resolvedPresetKey(preset, current)) || (baseUrl === current.base_url ? current.api_key : '') || '';
+  }
   async function runProbe(input){
     if (typeof call !== 'function') throw new Error('sidecar 未连接，无法测试 API 连接');
     const typed = (key) => (input && typeof input[key] === 'string' ? input[key].trim() : '');
     const params = {};
-    if (typed('base_url')) params.base_url = typed('base_url');
     if (typed('model')) params.model = typed('model');
-    // The saved key never leaves the main process, so an untouched key field
-    // simply reuses it for the probe.
-    if (typed('api_key')) params.api_key = typed('api_key');
-    else if (current.api_key) params.api_key = current.api_key;
-    if (!params.base_url && current.base_url) params.base_url = current.base_url;
+    params.base_url = validateHttpUrl(typed('base_url') || current.base_url);
+    params.api_key = probeCredential(input, params.base_url);
+    if (!params.api_key && !isLoopback(params.base_url)) {
+      return {ok: false, error: '请填写该 API 地址的 Key'};
+    }
     if (!params.model && current.model) params.model = current.model;
     // A probe must not inherit the previously saved DeepSeek preset when the
     // dialog is testing a different endpoint: that would inject DeepSeek-only
@@ -442,7 +455,8 @@ function createTranslationSettings({file, safeStorage, env = process.env, call})
     if (input && Number.isFinite(Number(input.timeout_ms)) && Number(input.timeout_ms) > 0) params.timeout_ms = Number(input.timeout_ms);
     try {
       const result = await call('translation_probe', params, PROBE_TIMEOUT_MS);
-      return result && typeof result === 'object' ? result : {ok: false, error: 'sidecar 返回了无法识别的测试结果'};
+      if (!result || typeof result !== 'object') return {ok: false, error: 'sidecar 返回了无法识别的测试结果'};
+      return result.error ? {...result, error: redact(result.error, [params.api_key, current.api_key])} : result;
     } catch (error) {
       return {ok: false, error: redact(error && error.message ? error.message : error, [params.api_key, current.api_key])};
     }
@@ -455,13 +469,12 @@ function createTranslationSettings({file, safeStorage, env = process.env, call})
   async function runFetchModels(input){
     const typed = (key) => (input && typeof input[key] === 'string' ? input[key].trim() : '');
     const requested = typed('base_url').replace(/\/+$/, '');
-    const preset = requested ? (Array.isArray(current.presets) ? current.presets.find((entry) => entry.base_url === requested) : null) : null;
-    const base_url = (requested || current.base_url || '').replace(/\/+$/, '');
+    const base_url = validateHttpUrl(requested || current.base_url);
     // A draft key typed in the pane wins; otherwise reuse the saved presets'
     // (same-origin) key, then the main key.
-    const api_key = typed('api_key') || (preset ? resolvedPresetKey(preset, current) : '') || current.api_key || '';
+    const api_key = probeCredential(input, base_url);
     if (!base_url) return {ok: false, error: '请先填写 API Base URL 再拉取模型列表'};
-    if (!api_key) return {ok: false, error: '请先填写 API Key 再拉取模型列表'};
+    if (!api_key && !isLoopback(base_url)) return {ok: false, error: '请先填写该地址的 API Key 再拉取模型列表'};
     if (typeof call !== 'function') return {ok: false, error: 'sidecar 未连接，无法拉取模型列表'};
     try {
       const result = await call('fetch_models', {base_url, api_key}, FETCH_MODELS_TIMEOUT_MS);
@@ -488,7 +501,7 @@ function createTranslationSettings({file, safeStorage, env = process.env, call})
     const base_url = validateHttpUrl(source.base_url);
     const model = String(source.model || '').trim(); if (!model) throw new Error('请输入模型 ID');
     const api_key = String(source.api_key || '').trim() || (base_url === current.base_url ? current.api_key : '');
-    if (!api_key) throw new Error('请输入 API Key；更换地址时需要重新填写');
+    if (!api_key && !isLoopback(base_url)) throw new Error('请输入 API Key；更换地址时需要重新填写');
     const qps = Number(source.qps); if (!Number.isInteger(qps) || qps < 1 || qps > 20) throw new Error('翻译 QPS 应为 1–20 的整数');
     const babeldoc = String(source.babeldoc || '').trim();
     if (babeldoc) { if (!path.isAbsolute(babeldoc)) throw new Error('BabelDOC 路径必须是完整路径'); await fs.access(babeldoc); }
@@ -542,7 +555,7 @@ function createTranslationSettings({file, safeStorage, env = process.env, call})
       return {
         ...(translation.base_url?{MOONLIGHT_UPSTREAM:translation.base_url}:{}),
         ...(translation.model?{MOONLIGHT_MODEL:translation.model}:{}),
-        ...(translation.api_key?{MOONLIGHT_UPSTREAM_KEY:translation.api_key}:{}),
+        MOONLIGHT_UPSTREAM_KEY: translation.api_key || '',
         ...(current.babeldoc?{MOONLIGHT_BABELDOC_BIN:current.babeldoc}:{}),
         // The sidecar resolves the wire dialect from this preset.  Without it a
         // restarted app fell back to "deepseek" and injected `thinking` into

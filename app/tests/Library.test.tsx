@@ -52,9 +52,30 @@ describe('Style-inspired table view',()=>{
     fireEvent.click(await screen.findByLabelText('选择当前页论文'));
     fireEvent.click(within(screen.getByRole('toolbar',{name:'批量操作'})).getByRole('button',{name:'恢复所选'}));
     expect(p.onRestoreMany).toHaveBeenCalledWith(['1','2']);
-    fireEvent.click(screen.getByLabelText('选择当前页论文'));
+    expect(screen.getByRole('toolbar',{name:'批量操作'}).textContent).toContain('已选 2 篇');
     fireEvent.click(within(screen.getByRole('toolbar',{name:'批量操作'})).getByRole('button',{name:'永久删除'}));
     expect(p.onPurgeMany).toHaveBeenCalledWith(['1','2']);
+  });
+  it('uses the applied search term when a new term is still being typed',async()=>{
+    const result={...paper(1),match_snippet:{page:4,text:'previous query results',version_id:'v'}};
+    const p=props([result]);
+    render(<Library {...p} query="new term" resultQuery="previous"/>);
+    fireEvent.click(await screen.findByText('p.5 直达'));
+    expect(p.onOpen).toHaveBeenCalledWith(result,{page:5,query:'previous',versionId:'v'});
+  });
+  it('routes Delete in the trash to the permanent-delete handler and leaves the selection intact',async()=>{
+    const result={...paper(1),deleted:true};
+    const p={...props([result]),onPurgeMany:vi.fn()};
+    const {rerender}=render(<Library {...p} trashed/>);
+    fireEvent.click(await screen.findByLabelText('选择论文 Paper 1'));
+    fireEvent.keyDown(await screen.findByRole('table',{name:'论文增强列表'}),{key:'Delete'});
+    expect(p.onPurge).toHaveBeenCalledWith(result);
+    expect(p.onTrash).not.toHaveBeenCalled();
+    expect((screen.getByLabelText('选择论文 Paper 1') as HTMLInputElement).checked).toBe(true);
+    rerender(<Library {...p} trashed onPurge={undefined} onPurgeMany={undefined}/>);
+    fireEvent.click(screen.getByRole('button',{name:'更多操作 Paper 1'}));
+    expect(screen.getByRole('button',{name:'恢复论文'})).toBeTruthy();
+    expect(screen.queryByRole('button',{name:'永久删除'})).toBeNull();
   });
   it('sorts via the server callback and persists visible columns and display mode',async()=>{
     const p={...props([paper(0),paper(1)]),onOrganize:vi.fn(),onShortNote:vi.fn()};

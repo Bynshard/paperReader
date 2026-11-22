@@ -226,7 +226,7 @@ class BabelDocEngine:
                     stderr=subprocess.STDOUT,
                     text=True,
                     env=env,
-                    start_new_session=True,
+                    start_new_session=os.name != "nt",
                 )
                 assert proc.stdout is not None
                 phase = "parsing"
@@ -246,7 +246,11 @@ class BabelDocEngine:
                         self._emit(progress, {"phase": phase})
                     if cancel is not None and cancel.is_set():
                         try:
-                            os.killpg(proc.pid, signal.SIGTERM)
+                            if os.name == "nt":
+                                subprocess.run(["taskkill.exe", "/PID", str(proc.pid), "/T", "/F"],
+                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                            else:
+                                os.killpg(proc.pid, signal.SIGTERM)
                         except ProcessLookupError:
                             pass
                 code = proc.wait()

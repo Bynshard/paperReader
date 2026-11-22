@@ -26,8 +26,12 @@ fn get(url:reqwest::Url)->Result<Value>{Ok(serde_json::from_str(&request(url)?)?
 pub(crate) fn fetch_text(url:&str)->Result<String>{request(reqwest::Url::parse(url)?)}
 pub(crate) fn doi(raw:&str)->String {let text=raw.trim();for prefix in ["https://doi.org/","http://doi.org/","https://dx.doi.org/","doi:","DOI:"]{if let Some(value)=text.strip_prefix(prefix){return value.trim().to_ascii_lowercase();}}text.to_ascii_lowercase()}
 pub(crate) fn arxiv(raw:&str)->String {
-    let text=raw.trim().trim_start_matches("arXiv:").trim_start_matches("https://arxiv.org/abs/").trim_start_matches("https://arxiv.org/pdf/").trim_end_matches(".pdf");
-    let re=regex::Regex::new(r"v\d+$").unwrap();re.replace(text,"").to_string()
+    let normalized = raw.trim().to_ascii_lowercase();
+    let text = ["arxiv:", "https://arxiv.org/abs/", "http://arxiv.org/abs/", "https://arxiv.org/pdf/", "http://arxiv.org/pdf/"]
+        .into_iter().find_map(|prefix| normalized.strip_prefix(prefix)).unwrap_or(&normalized)
+        .trim().trim_end_matches(".pdf");
+    let re = regex::Regex::new(r"v\d+$").unwrap();
+    re.replace(text, "").to_string()
 }
 pub(crate) fn valid_doi(identifier:&str)->bool {identifier.starts_with("10.")&&identifier.contains('/')&&identifier.len()<=500}
 pub(crate) fn valid_arxiv(identifier:&str)->bool {regex::Regex::new(r"^(?:\d{4}\.\d{4,5}|[A-Za-z.-]+/\d{7})$").map(|re|re.is_match(identifier)).unwrap_or(false)}
@@ -57,13 +61,18 @@ pub fn refresh(lib:&Library,p:&Value)->Result<Value>{
         if (0..7*24*60*60*1000).contains(&age){return Ok(json!({"cached":true,"citation_count":paper["citation_count"],"citation_source":paper["citation_source"],"citation_updated_at":paper["citation_updated_at"]}));}
     }
     let raw_doi=paper["doi"].as_str();let raw_arxiv=paper["arxiv"].as_str();
-    let doi_id=raw_doi.filter(|s|!s.trim().is_empty()).map(doi);
-    let arxiv_id=raw_arxiv.filter(|s|!s.trim().is_empty()).map(arxiv);
+    let doi_id=raw_doi.map(doi).filter(|value| valid_doi(value));
+    let arxiv_id=raw_arxiv.map(arxiv).filter(|value| valid_arxiv(value));
     let (count,source,source_url)=if let Some(identifier)=doi_id {
         ensure!(valid_doi(&identifier),"DOI 格式无效，请先编辑资料");
         // Crossref does not register every DOI (for example DataCite/arXiv).
         // Fall back by the same exact DOI, never by a fuzzy title search.
-        crossref(&identifier).or_else(|first|semantic("DOI",&identifier).map_err(|second|anyhow!("Crossref：{first}；Semantic Scholar：{second}")))?
+        crossref(&identifier).or_else(|first| {
+            semantic("DOI", &identifier).or_else(|second| match arxiv_id.as_deref() {
+                Some(arxiv) => semantic("ARXIV", arxiv).map_err(|third| anyhow!("Crossref：{first}；Semantic Scholar：{second}；arXiv：{third}")),
+                None => Err(anyhow!("Crossref：{first}；Semantic Scholar：{second}")),
+            })
+        })?
     }else if let Some(identifier)=arxiv_id {
         ensure!(valid_arxiv(&identifier),"arXiv ID 无效，请先编辑资料");
         semantic("ARXIV",&identifier)?

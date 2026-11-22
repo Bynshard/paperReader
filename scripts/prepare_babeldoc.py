@@ -106,7 +106,7 @@ def compile_launcher() -> None:
     if not rustc:
         raise RuntimeError('找不到 rustc，无法编译 babeldoc.exe 启动器')
     subprocess.check_call([
-        rustc, '--edition', '2021', '-O', str(LAUNCHER_SRC), '-o', str(DEST / 'babeldoc.exe'),
+        rustc, '--edition', '2021', '-O', '-C', 'target-feature=+crt-static', str(LAUNCHER_SRC), '-o', str(DEST / 'babeldoc.exe'),
     ])
 
 

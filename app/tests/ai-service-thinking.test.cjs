@@ -36,7 +36,7 @@ test('thinking is forwarded to the sidecar even when a chat-only model is set',(
   assert.equal(result.reasoning,'chain','回答里的思考过程要原样回传');
   const explain=calls.find((entry)=>entry.method==='explain');
   assert.equal(explain.params.thinking,true,'thinking 不能被 chat_model 覆盖逻辑吃掉');
-  assert.equal(explain.params.model,'deepseek-v4-pro','问答专用模型仍然生效');
+  assert.equal(explain.params.model, undefined, '预设与旧模型回退由 sidecar 解析');
 
   // 未指定 thinking 时不额外注入：由 sidecar 读取已保存的 chat_thinking。
   calls.length=0;

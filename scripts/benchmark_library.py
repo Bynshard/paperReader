@@ -269,6 +269,20 @@ def run(args):
                 assert value['total']==1, 'rare queries must actually hit their target document'
             report['results'][name]=result
             print(name,result,flush=True)
+        for name in ('search_body_common', 'search_short'):
+            samples = []
+            expected = report['results'][name]['matches']
+            for _ in range(args.repeats):
+                # Exercise a new query on every timing sample, even with a
+                # warm database and a reusable connection.
+                core.call('list_papers_page', query='neverappearsxyzz', limit=100)
+                start = time.perf_counter()
+                page = core.call('list_papers_page', limit=100, **scenarios[name])
+                samples.append((time.perf_counter()-start)*1000)
+                assert page['total'] == expected and len(page['items']) == min(expected, 100)
+            result = dict(stats(samples), matches=expected)
+            report['results'][f'{name}_first'] = result
+            print(f'{name}_first', result, flush=True)
         for name,method,params in [
             ('detail','get_paper',dict(paper_id=paper['paper_id'])),
             ('annotations','list_annotations',dict(paper_id=paper['paper_id'])),
@@ -372,7 +386,8 @@ def run(args):
         # Budgets apply to this fixture and machine; report measured breaches.
         budgets=dict(process_startup=2000,interactive_during_import=100,
                      recent_first=100,recent_deep=100,sort_title=100,sort_year=100,
-                     search_body_common=200,search_body_rare=200,detail=100,note_save=100,
+                     search_body_common=200,search_body_common_first=200,search_short_first=200,
+                     search_body_rare=200,detail=100,note_save=100,
                      navigation_soak=100)
         report['budgets_ms_p95']=budgets
         report['failures']=[f'{name}: p95 {report["results"][name]["p95_ms"]} > {budget} ms'

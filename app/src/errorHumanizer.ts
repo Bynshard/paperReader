@@ -31,7 +31,7 @@ const CLASSIFIERS: Classifier[] = [
   {
     test: /\b401\b|unauthori[sz]ed|invalid[ _-]?api[ _-]?key|incorrect api key|invalid[ _-]?key|authentication (?:failed|error)|not (?:logged|signed) in/,
     title: 'API Key 无效或未配置',
-    hint: '请前往「设置 → AI 问答服务」检查 API Key 是否填写正确、是否已经保存，然后重试。',
+    hint: '请前往「设置 → 模型与 API（DeepSeek）」检查文档翻译所用的 API Key，保存后重试。',
     action: 'open-settings',
   },
   {

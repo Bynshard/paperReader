@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import ModalBackdrop from "./ModalBackdrop";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Clock, ExternalLink, RotateCcw, Settings, Square, Zap } from "lucide-react";
 import { api } from "./api";
 import { ERROR_ACTION_LABELS, humanizeError, type HumanizedError } from "./errorHumanizer";
@@ -26,60 +27,101 @@ function ActionIcon({ action }: { action: NonNullable<HumanizedError["action"]> 
 export default function TaskCenter({ onClose, onOpen, onOpenSettings, onPickBabeldoc }: {
   onClose: () => void;
   onOpen: (id: string) => void;
-  /** G6: human-error action "前往设置填写 Key" / network fixes open the AI pane. */
-  onOpenSettings?: (tab?: "ai" | "translation") => void;
+  onOpenSettings?: (tab: "translation") => void;
   /** G6: human-error action "检查翻译引擎" opens the BabelDOC settings. */
   onPickBabeldoc?: () => void;
 }) {
-  const [jobs, setJobs] = useState<LibraryJob[]>([]);
-  const [error, setError] = useState("");
+  const [jobs, setJobs] = useState<LibraryJob[] | null>(null);
+  const [actionError, setActionError] = useState("");
+  const [listError, setListError] = useState("");
   const [busy, setBusy] = useState(false);
   const [liveById, setLiveById] = useState<Record<string, LiveProgress>>({});
-  const refresh = () => api.listJobs().then(setJobs).catch((e) => setError(e.message));
+  const listRequest = useRef(0);
+  const knownJobs = useRef<LibraryJob[]>([]);
+  const refreshing = useRef(0);
+  const pendingStatusRefresh = useRef(false);
+  const lastApplied = useRef(0);
+  const refresh = useCallback(async (statusChanged = false) => {
+    if (refreshing.current >= (statusChanged ? 2 : 1)) return;
+    refreshing.current++;
+    const request = ++listRequest.current;
+    try {
+      const rows = await api.listJobs();
+      if (request <= lastApplied.current) return;
+      lastApplied.current = request;
+      knownJobs.current = rows;
+      setJobs(rows);
+      setListError("");
+    } catch (error) {
+      if (request <= lastApplied.current) return;
+      lastApplied.current = request;
+      setListError(String((error as Error).message || error));
+    } finally {
+      refreshing.current--;
+      if (pendingStatusRefresh.current && refreshing.current === 0) {
+        pendingStatusRefresh.current = false;
+        void refresh();
+      }
+    }
+  }, []);
   useEffect(() => {
     void refresh();
-    const timer = setInterval(refresh, 2000);
+    const timer = setInterval(() => {
+      if (knownJobs.current.some((job) => activeStatuses(job.status))) void refresh();
+    }, 2000);
     const off = api.onEvent((msg) => {
       if (msg.event === "job" && "jobId" in msg) {
         const jobEvent = msg as JobEvent;
-        setLiveById((current) => ({ ...current, [jobEvent.jobId]: { status: jobEvent.status, phase: jobEvent.phase, progress: jobEvent.progress, detail: jobEvent.detail } }));
-        void refresh();
+        setLiveById((current) => ({
+          ...current,
+          [jobEvent.jobId]: {
+            status: jobEvent.status ?? current[jobEvent.jobId]?.status,
+            phase: jobEvent.phase ?? current[jobEvent.jobId]?.phase,
+            progress: jobEvent.progress ?? current[jobEvent.jobId]?.progress,
+            detail: jobEvent.detail ?? current[jobEvent.jobId]?.detail,
+          },
+        }));
+        const known = knownJobs.current.find((job) => job.id === jobEvent.jobId);
+        if (jobEvent.status && (!known || jobEvent.status !== known.status)) {
+          if (refreshing.current >= 2) pendingStatusRefresh.current = true;
+          else void refresh(true);
+        }
       }
     });
-    const key = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
-    window.addEventListener("keydown", key);
-    return () => { clearInterval(timer); off(); window.removeEventListener("keydown", key); };
-  }, [onClose]);
+    return () => { lastApplied.current = listRequest.current; clearInterval(timer); off(); };
+  }, [refresh]);
   const act = async (job: JobWithThinking, retry: boolean, thinking?: boolean) => {
-    setBusy(true); setError("");
+    setBusy(true); setActionError("");
     try {
       if (retry) await api.startTranslate(job.paper_id, job.pages || undefined, job.source_version_id || undefined, typeof thinking === "boolean" ? thinking : job.thinking);
       else await api.cancelJob(job.id);
       await refresh();
-    } catch (e) { setError((e as Error).message); }
+    } catch (e) { setActionError(String((e as Error).message || e)); }
     finally { setBusy(false); }
   };
   const runHumanAction = (job: JobWithThinking, human: HumanizedError) => {
     switch (human.action) {
-      case "open-settings": onOpenSettings?.("ai"); break;
+      case "open-settings": onOpenSettings?.("translation"); break;
       case "pick-babeldoc": if (onPickBabeldoc) onPickBabeldoc(); else onOpenSettings?.("translation"); break;
       case "retry-no-thinking": void act(job, true, false); break;
       case "retry": void act(job, true); break;
     }
   };
-  const active = useMemo(() => jobs.filter((job) => activeStatuses(job.status)).length, [jobs]);
-  return <div className="modal-backdrop" onClick={onClose}>
+  const active = useMemo(() => jobs?.filter((job) => activeStatuses(job.status)).length ?? 0, [jobs]);
+  return <ModalBackdrop onClose={onClose} busy={busy}>
     <section className="modal task-center" onClick={(event) => event.stopPropagation()} aria-label="任务中心">
       <header className="modal-head">
         <div><h2>任务中心</h2><p className="muted small">最近 100 条翻译任务{active ? ` · ${active} 个进行中` : ""}。异常退出的任务会标记失败，可在此重试。</p></div>
-        <button className="icon-btn" aria-label="关闭任务中心" onClick={onClose}>×</button>
+        <button className="icon-btn" aria-label="关闭任务中心" disabled={!!busy} onClick={onClose}>×</button>
       </header>
-      {error && <p className="error-box" role="alert">{error}</p>}
-      {!jobs.length && <div className="tag-empty"><Clock size={22} /><p>暂无翻译任务</p></div>}
+      {(actionError || listError) && <p className="error-box" role="alert">{actionError || listError}</p>}
+      {jobs === null && !listError && <p className="muted" role="status">正在读取翻译任务…</p>}
+      {jobs?.length === 0 && !listError && <div className="tag-empty"><Clock size={22} /><p>暂无翻译任务</p></div>}
       <div className="task-list">
-        {jobs.map((job) => {
+        {jobs?.map((job) => {
           const running = activeStatuses(job.status);
-          const elapsed = job.updated_at ? Math.max(0, Math.round((job.updated_at - job.created_at) / 1000)) : 0;
+          const end = running ? Date.now() : job.updated_at ?? job.created_at;
+          const elapsed = Math.max(0, Math.round((end - job.created_at) / 1000));
           const thinking = (job as JobWithThinking).thinking === true;
           const live = liveById[job.id];
           const progress = running && typeof live?.progress === "number" ? Math.max(0, Math.min(100, Math.round(live.progress))) : null;
@@ -94,7 +136,7 @@ export default function TaskCenter({ onClose, onOpen, onOpenSettings, onPickBabe
                 {running && phase && <span className="task-phase">{phase}</span>}
                 <span>{job.pages ? `页码 ${job.pages}` : "全文"}</span>
                 <span>{new Date(job.created_at).toLocaleString()}</span>
-                {!running && elapsed > 0 && <span>耗时 {elapsed < 60 ? `${elapsed} 秒` : `${Math.round(elapsed / 60)} 分钟`}</span>}
+                {elapsed > 0 && <span>{running ? "已用时" : "耗时"} {elapsed < 60 ? `${elapsed} 秒` : `${Math.floor(elapsed / 60)} 分钟`}</span>}
               </div>
               {running && progress !== null && <div className="task-progress" role="progressbar" aria-label="翻译进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}><span style={{ width: `${progress}%` }} /></div>}
               {running && live?.detail && <div className="task-live-detail" title={live.detail}>{live.detail}</div>}
@@ -118,7 +160,7 @@ export default function TaskCenter({ onClose, onOpen, onOpenSettings, onPickBabe
           </article>;
         })}
       </div>
-      <div className="modal-actions"><button className="btn" onClick={onClose}>关闭任务中心</button></div>
+      <div className="modal-actions"><button className="btn" disabled={!!busy} onClick={onClose}>关闭任务中心</button></div>
     </section>
-  </div>;
+  </ModalBackdrop>;
 }

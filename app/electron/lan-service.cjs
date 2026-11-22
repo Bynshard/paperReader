@@ -32,7 +32,7 @@ const TOKEN_BYTES = 16;
  * Tailscale (`tailscale*`) and ZeroTier (`zt*`) are intentionally allowed so
  * remote tablet access over a mesh VPN appears right in pairing URLs.
  */
-const VIRTUAL_INTERFACE = /^(?:lo|docker|br-|veth|virbr|vmnet|vboxnet|tun|tap|utun|wg|ham|pan)/i;
+const VIRTUAL_INTERFACE = /^(?:lo|docker|br-|veth|virbr|vmnet|vmware|vboxnet|wintun|clash|tun|tap|wg|ham|pan)/i;
 
 function validPort(value) {
   const port = typeof value === "number" ? value : Number(value);
@@ -155,11 +155,12 @@ function createLanService({ file, networkInterfaces = os.networkInterfaces } = {
      */
     startArgs(distDir) {
       if (!settings.enabled) return [];
-      const token = validToken(settings.token) ?? newToken();
-      const args = ["--serve", `0.0.0.0:${settings.port}`, "--serve-token", token];
+      const args = ["--serve", `0.0.0.0:${settings.port}`];
       if (typeof distDir === "string" && distDir) args.push("--static", distDir);
       return args;
     },
+
+    serveToken() { return settings.enabled ? validToken(settings.token) : null; },
 
     enumerateUrls(port, token) {
       return collectUrls(networkInterfaces, port, token);

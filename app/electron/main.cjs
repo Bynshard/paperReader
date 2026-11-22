@@ -14,12 +14,13 @@ const { createMenuTemplate } = require('./app-menu.cjs');
 const { WINDOW_STATE_FILE, defaultBounds, loadWindowState, saveWindowState } = require('./window-state.cjs');
 const { createAiService } = require('./ai-service.cjs');
 const { createTranslationSettings, TRANSLATION_SETTINGS_ACTIONS, appInfoSummary } = require('./translation-settings.cjs');
-const { createPdfExport } = require('./pdf-export.cjs');
+const { createPdfExport, isInsideDirectory } = require('./pdf-export.cjs');
 const { createSyncSettings } = require('./sync-settings.cjs');
 const { createLanService } = require('./lan-service.cjs');
 const { importBatches, isPdfPath } = require('./import-batches.cjs');
 const { importIdentifier } = require('./import-identifier.cjs');
 const { spawn } = require("node:child_process");
+const { randomUUID } = require("node:crypto");
 const path = require("node:path");
 const fs = require("node:fs");
 const readline = require("node:readline");
@@ -36,6 +37,38 @@ if(process.env.MOONLIGHT_USER_DATA){const profile=path.resolve(process.env.MOONL
 
 let win = null;
 let sidecar = null;
+let restartEnabled = false;
+let restartTimer;
+let retries = 0;
+const approvedBabeldoc = new Set();
+const rendererMethods = new Set([
+  'add_annotation', 'add_category', 'ai_clear', 'ai_delete', 'ai_digest', 'ai_history', 'ai_prepare',
+  'append_note', 'blocks', 'bulk_assign', 'bulk_purge', 'bulk_restore', 'bulk_set_status',
+  'bulk_trash', 'bulk_unassign', 'cancel_job', 'claim_verify', 'delete_annotation',
+  'document_text_status', 'empty_trash', 'explain', 'export', 'folder_delete',
+  'folder_merge', 'folder_move', 'get_paper', 'import_bibliography', 'list_annotations',
+  'list_duplicates', 'list_glossary', 'list_jobs', 'list_papers', 'list_papers_page',
+  'list_taxonomy', 'merge_papers', 'organize_plan', 'purge_paper', 'refresh_citations',
+  'refresh_metadata', 'restore_paper', 'save_category', 'save_glossary', 'save_paper',
+  'search_blocks', 'set_blocks', 'set_categories', 'set_reading_position', 'set_short_note',
+  'set_tags', 'start_translate', 'sync_cancel', 'sync_conflicts', 'sync_resolve',
+  'sync_start', 'sync_status', 'sync_test', 'synthesis_matrix', 'tag_delete', 'tag_rename',
+  'tag_set_color', 'translate_text', 'trash_paper', 'update_annotation', 'update_paper',
+  'zotero_api_import', 'zotero_files', 'zotero_import', 'zotero_probe',
+]);
+
+function rendererUrl() {
+  return (!app.isPackaged && process.env.VITE_DEV_SERVER_URL) || pathToFileURL(path.join(__dirname, '..', 'dist', 'index.html')).href;
+}
+
+function isRendererDocument(raw) {
+  try {
+    const current = new URL(raw);
+    const expected = new URL(rendererUrl());
+    return current.protocol === expected.protocol && current.host === expected.host &&
+      current.pathname === expected.pathname && !current.username && !current.password;
+  } catch { return false; }
+}
 let seq = 0;
 let syncSettings;
 let translationSettings;
@@ -54,16 +87,15 @@ const pending = new Map();
 
 /**
  * NOTE-07: before the window closes or the app quits, ask the renderer to flush
- * its pending note draft (`app:flush-drafts`) and wait for
- * `app:drafts-flushed` from all mounted readers. Draft recovery remains
- * available if a hung renderer reaches the timeout.
+ * its pending note draft (`app:flush-drafts`) and wait for confirmation
+ * that every mounted editor saved its text or stored a recoverable draft.
  */
 let rendererFlushPromise = null;
 let rendererFlushRequest = 0;
 function flushRendererDrafts() {
   if (rendererFlushPromise) return rendererFlushPromise;
   const contents = win && !win.isDestroyed() ? win.webContents : null;
-  if (!contents || contents.isDestroyed()) return Promise.resolve(false);
+  if (!contents || contents.isDestroyed()) return Promise.resolve(true);
   const request = ++rendererFlushRequest;
   rendererFlushPromise = new Promise((resolve) => {
     const finish = (flushed) => {
@@ -71,18 +103,29 @@ function flushRendererDrafts() {
       ipcMain.removeListener('app:drafts-flushed', onFlushed);
       resolve(flushed);
     };
-    const onFlushed = (event, reply) => {
-      if (event.sender === contents && reply === request) finish(true);
+    const onFlushed = (event, reply, persisted) => {
+      if (event.sender === contents && reply === request) finish(persisted !== false);
     };
-    const timer = setTimeout(() => finish(false), 5000);
+    const timer = setTimeout(() => finish(null), 5000);
     ipcMain.on('app:drafts-flushed', onFlushed);
     try {
       contents.send('app:flush-drafts', request);
     } catch {
-      finish(false);
+      finish(null);
     }
   });
   return rendererFlushPromise;
+}
+
+let draftCloseDialogOpen = false;
+function showDraftCloseError() {
+  if (!win || win.isDestroyed() || draftCloseDialogOpen) return;
+  draftCloseDialogOpen = true;
+  void dialog.showMessageBox(win, {
+    type: 'warning',
+    message: '还有草稿未保存',
+    detail: '请检查正在编辑的笔记或论文资料。保存或复制当前草稿后，再关闭应用。',
+  }).catch(() => {}).finally(() => { draftCloseDialogOpen = false; });
 }
 
 function projectRoot() {
@@ -122,6 +165,50 @@ function libraryRoot() {
   return libraryOverride || process.env.MOONLIGHT_LIBRARY || path.join(app.getPath("userData"), "library");
 }
 
+function killSidecar(child) {
+  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === "win32") {
+    const killer = spawn("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+    killer.once("error", () => child.kill());
+    killer.once("exit", () => child.kill());
+  } else {
+    try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill(); }
+  }
+}
+
+function scheduleSidecarRestart() {
+  if (!restartEnabled || shuttingDown || restartTimer || retries >= 3) return;
+  restartTimer = setTimeout(async () => {
+    restartTimer = undefined;
+    if (sidecar || shuttingDown) return;
+    try {
+      await startSidecar();
+      await configureRunningSidecar();
+      await syncSettings?.reconnect();
+      if (win && !win.isDestroyed()) win.webContents.send("sidecar:event", { event: "core_reconnected" });
+    } catch (error) {
+      console.warn("[sidecar] restart failed", error.message);
+      scheduleSidecarRestart();
+    }
+  }, 1_000 * 2 ** retries++);
+}
+
+async function configureRunningSidecar() {
+  try { await callSidecar("reload_gateway", translationSettings.gatewayParams(), 20_000); }
+  catch (error) { console.warn("[gateway]", String(error?.message || error).slice(0, 200)); }
+  await applyChatThinking(translationSettings.summary().chat_thinking);
+}
+
+async function cleanImportTemp() {
+  const root = path.join(app.getPath("userData"), "import-tmp");
+  const entries = await fs.promises.readdir(root, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (/^paper-[a-f0-9-]+$|\.pdf$/i.test(entry.name)) {
+      await fs.promises.rm(path.join(root, entry.name), { recursive: entry.isDirectory(), force: true }).catch(() => undefined);
+    }
+  }
+}
+
 function startSidecar() {
   const root = libraryRoot();
   fs.mkdirSync(root, { recursive: true });
@@ -135,20 +222,24 @@ function startSidecar() {
   if (useRust && lanService) args.push(...lanService.startArgs(staticDistDir()));
   let readyResolve,readyReject;
   const ready=new Promise((resolve,reject)=>{readyResolve=resolve;readyReject=reject;});
-  const readyTimer=setTimeout(()=>{readyReject(new Error('sidecar did not become ready'));sidecar?.kill();},60000);
-  sidecar = spawn(cmd, args, {
+  const child = spawn(cmd, args, {
     cwd: projectRoot(),
     env: {
       ...process.env,
+      ...translationSettings?.environment(),
       MOONLIGHT_ROOT:projectRoot(),
+      ...(useRust && lanService?.serveToken() ? { MOONLIGHT_SERVE_TOKEN: lanService.serveToken() } : {}),
       ...(app.isPackaged?{MOONLIGHT_RCLONE:path.join(process.resourcesPath,'bin',process.platform==='win32'?'rclone.exe':'rclone')}:{}),
       PYTHONUNBUFFERED: "1",
       PYTHONPATH: projectRoot(),
     },
     windowsHide:true,
+    detached: process.platform !== "win32",
     stdio: ["pipe", "pipe", "pipe"],
   });
-  const rl = readline.createInterface({ input: sidecar.stdout });
+  sidecar = child;
+  const readyTimer = setTimeout(() => { readyReject(new Error("sidecar did not become ready")); killSidecar(child); }, 60_000);
+  const rl = readline.createInterface({ input: child.stdout });
   rl.on("line", (line) => {
     let msg;
     try {
@@ -181,17 +272,19 @@ function startSidecar() {
       else p.reject(new Error(msg.error || "sidecar error"));
     }
   });
-  sidecar.stderr.on("data", (d) => {
+  child.stderr.on("data", (d) => {
     console.error("[sidecar]", d.toString().trim().slice(0, 4000));
   });
-  sidecar.stdin.on("error",()=>{});
-  sidecar.on("error",error=>{clearTimeout(readyTimer);readyReject(error);});
-  sidecar.on("exit", (code) => {
+  child.stdin.on("error",()=>{});
+  child.on("error",error=>{clearTimeout(readyTimer);readyReject(error);});
+  child.on("close", (code) => {
     clearTimeout(readyTimer);readyReject(new Error("sidecar exited before ready: "+code));
     serveReady = null;
     for (const [, p] of pending) {clearTimeout(p.timer);p.reject(new Error("sidecar exited with code " + code));}
     pending.clear();
-    sidecar = null;
+    if (sidecar === child) sidecar = null;
+    if (win && !win.isDestroyed()) win.webContents.send("sidecar:event", { event: "core_disconnected" });
+    scheduleSidecarRestart();
   });
   return ready;
 }
@@ -251,8 +344,8 @@ function createWindow() {
     y: bounds.y,
     width: bounds.width,
     height: bounds.height,
-    minWidth: 1100,
-    minHeight: 700,
+    minWidth: 600,
+    minHeight: 480,
     backgroundColor: "#f6f4ef",
     title: "Moonlight",
     // Windows/Linux: drop the dated native menu bar; Alt still reveals the
@@ -297,7 +390,9 @@ function createWindow() {
   win.on("close", (event) => {
     if (!closeFlushed && !shuttingDown) {
       event.preventDefault();
-      void flushRendererDrafts().finally(() => {
+      void flushRendererDrafts().then((persisted) => {
+        rendererFlushPromise = null;
+        if (persisted !== true) { showDraftCloseError(); return; }
         if (closeFlushed) return;
         closeFlushed = true;
         clearTimeout(stateTimer);
@@ -313,7 +408,7 @@ function createWindow() {
     rendererFlushPromise = null;
     win = null;
   });
-  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  const devUrl = !app.isPackaged && process.env.VITE_DEV_SERVER_URL;
   if (devUrl) win.loadURL(devUrl);
   else win.loadFile(path.join(__dirname, "..", "dist", "index.html"));
   return win;
@@ -403,8 +498,9 @@ app.whenReady().then(async () => {
       const url = new URL(request.url);
       const versionId = decodeURIComponent(url.pathname.replace(/^\/+/, ''));
       if (url.hostname !== 'version' || !/^[A-Za-z0-9-]{1,64}$/.test(versionId)) return new Response('Not found', { status: 404 });
-      const info = await callSidecar('version_path', { version_id: versionId });
-      const file = path.resolve(info.path);
+      if (!['GET', 'HEAD'].includes(request.method)) return new Response(null, { status: 405 });
+      const info = await callSidecar('pdf_stream_path', { version_id: versionId });
+      const file = info.path;
       const stat = await fs.promises.stat(file);
       const range = request.headers.get('range');
       // pdf.js reaches this scheme through XMLHttpRequest and therefore applies
@@ -425,16 +521,16 @@ app.whenReady().then(async () => {
         if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start > end || start >= stat.size) {
           return new Response('Range not satisfiable', { status: 416, headers: { ...common, 'Content-Range': `bytes */${stat.size}` } });
         }
-        const stream = fs.createReadStream(file, { start, end });
-        return new Response(Readable.toWeb(stream), {
+        const body = request.method === 'HEAD' ? null : Readable.toWeb(fs.createReadStream(file, { start, end }));
+        return new Response(body, {
           status: 206,
           headers: { ...common, 'Content-Range': `bytes ${start}-${end}/${stat.size}`, 'Content-Length': String(end - start + 1) },
         });
       }
-      const stream = fs.createReadStream(file);
-      return new Response(Readable.toWeb(stream), { status: 200, headers: { ...common, 'Content-Length': String(stat.size) } });
-    } catch (error) {
-      return new Response(`PDF unavailable: ${error && error.message ? error.message : error}`, { status: 404, headers: { 'Access-Control-Allow-Origin': '*' } });
+      const body = request.method === 'HEAD' ? null : Readable.toWeb(fs.createReadStream(file));
+      return new Response(body, { status: 200, headers: { ...common, 'Content-Length': String(stat.size) } });
+    } catch {
+      return new Response('PDF unavailable', { status: 404, headers: { 'Access-Control-Allow-Origin': '*' } });
     }
   });
   protocol.handle('moonlight-ocr',async request=>{
@@ -450,9 +546,11 @@ app.whenReady().then(async () => {
       if (/^https?:/.test(url)) shell.openExternal(url);
       return { action: "deny" };
     });
-    contents.on("will-navigate", (event, url) => {
-      if (!url.startsWith("file://") && !url.startsWith("http://127.0.0.1:5199")) event.preventDefault();
-    });
+    const guardNavigation = (event, url) => {
+      if (!isRendererDocument(url)) event.preventDefault();
+    };
+    contents.on("will-navigate", guardNavigation);
+    contents.on("will-redirect", guardNavigation);
   });
   try {
     const location=path.join(app.getPath('userData'),'library-location.json');
@@ -460,24 +558,13 @@ app.whenReady().then(async () => {
     translationSettings=createTranslationSettings({file:path.join(app.getPath('userData'),'translation-credentials.json'),safeStorage,call:callSidecar});
     await translationSettings.load();
     translationSettingsReady=true;
-    Object.assign(process.env,translationSettings.environment());
     // LAN pairing settings must be known before the sidecar spawns: the
     // --serve/--static flags are fixed for the lifetime of the process.
     lanService=createLanService({file:path.join(app.getPath('userData'),'lan-service.json')});
     await lanService.load();
+    await cleanImportTemp();
     await startSidecar();
-    // AI-01: the child environment only carries the 文档翻译 endpoint, so the
-    // Q&A override must be replayed through `reload_gateway` on every cold start.
-    // Best effort on purpose: an older/Python sidecar without the RPC keeps its
-    // spawn environment (which is the translation endpoint — never swapped).
-    try {
-      await callSidecar('reload_gateway', translationSettings.gatewayParams(), 20000);
-    } catch (error) {
-      console.warn('[gateway]', String(error && error.message ? error.message : error).slice(0, 200));
-    }
-    // 问答默认开思考（Batch G2）：push the persisted preference once, before the
-    // renderer can send its first question.
-    await applyChatThinking(translationSettings.summary().chat_thinking);
+    await configureRunningSidecar();
   } catch (err) {
     dialog.showErrorBox("Moonlight 启动失败", String(err && err.message ? err.message : err));
     app.exit(1);return;
@@ -492,11 +579,20 @@ app.whenReady().then(async () => {
     getWindow: () => (win && !win.isDestroyed() ? win : null),
     libraryRoot,
   });
-  ipcMain.handle("api:call", async (_e, { method, params, timeoutMs }) => callSidecar(method, params, timeoutMs));
+  ipcMain.handle("api:call", async (event, { method, params, timeoutMs } = {}) => {
+    if (event.sender !== win?.webContents || !isRendererDocument(event.senderFrame?.url) || !rendererMethods.has(method)) {
+      throw new Error('不支持的桌面请求');
+    }
+    return callSidecar(method, params, timeoutMs);
+  });
   syncSettings=createSyncSettings({file:path.join(app.getPath('userData'),'sync-credentials.json'),safeStorage,call:callSidecar});
   await syncSettings.load();
   ipcMain.handle('translation:action',async(_e,{action,input})=>{
     if(TRANSLATION_SETTINGS_ACTIONS.includes(action)){
+      const executable = String(action === 'save' ? input?.babeldoc ?? '' : action === 'checkBabeldoc' ? input?.path ?? '' : '').trim();
+      if (executable && executable !== translationSettings.summary().babeldoc && !approvedBabeldoc.has(executable)) {
+        throw new Error('请通过文件选择器选择 BabelDOC 可执行文件');
+      }
       const result=await translationSettings.handle(action,input);
       // Saving a new thinking preference must reach the sidecar immediately, so
       // the very next question already honours it.
@@ -505,7 +601,10 @@ app.whenReady().then(async () => {
     }
     if(action==='pickBabeldoc'){
       const choice=await dialog.showOpenDialog(win,{title:'选择 BabelDOC 可执行文件',properties:['openFile'],...(process.platform==='win32'?{filters:[{name:'BabelDOC',extensions:['exe']}]}:{})});
-      return choice.canceled?null:choice.filePaths[0];
+      if (choice.canceled) return null;
+      const executable = choice.filePaths[0];
+      approvedBabeldoc.add(executable);
+      return executable;
     }
     if(action==='restart'){
       const jobs=await callSidecar('list_jobs');
@@ -517,6 +616,7 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle('sync:settings',()=>syncSettings.summary());
   ipcMain.handle('sync:configure',(_e,input)=>syncSettings.save(input));
+  ipcMain.handle('sync:test',(_e,input)=>syncSettings.test(input));
   ipcMain.handle("dialog:pick-pdfs", async () => {
     const res = await dialog.showOpenDialog(win, {
       title: "导入论文 PDF",
@@ -540,10 +640,11 @@ app.whenReady().then(async () => {
     const text = typeof input === "string" ? input.trim() : "";
     if (!text) return { status: "error", code: "invalid-input", error: "请输入 arXiv ID、arXiv 链接或 DOI" };
     if (text.length > 512) return { status: "error", code: "invalid-input", error: "标识符过长，请只粘贴一条标识符" };
-    const tmpDir = path.join(app.getPath("userData"), "import-tmp");
+    const tmpDir = path.join(app.getPath("userData"), "import-tmp", `paper-${randomUUID()}`);
     try {
+      const importing = importIdentifier({ input: text, callSidecar, tmpDir });
       return await withTimeout(
-        importIdentifier({ input: text, callSidecar, tmpDir }),
+        importing.finally(() => fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined)),
         120000,
         "导入超时（超过 2 分钟），请检查网络后重试"
       );
@@ -569,9 +670,23 @@ app.whenReady().then(async () => {
     return { url: `moonlight-pdf://version/${encodeURIComponent(info.version_id)}`, versionId: info.version_id, pages: info.pages };
   });
   ipcMain.handle("dialog:save-text", async (_e, { defaultName, text }) => {
-    const res = await dialog.showSaveDialog(win, { defaultPath: defaultName });
+    const name = path.basename(String(defaultName || 'moonlight.txt')).replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(0, 140).trim() || 'moonlight.txt';
+    const res = await dialog.showSaveDialog(win, { defaultPath: name });
     if (res.canceled || !res.filePath) return { saved: false };
-    fs.writeFileSync(res.filePath, text, "utf8");
+    const parent = await fs.promises.realpath(path.dirname(res.filePath));
+    const resolved = await fs.promises.realpath(res.filePath).catch(async (error) => {
+      if (error.code !== 'ENOENT') throw error;
+      const existing = await fs.promises.lstat(res.filePath).catch((failure) => {
+        if (failure.code !== 'ENOENT') throw failure;
+        return null;
+      });
+      if (existing?.isSymbolicLink()) throw new Error('请选择一个普通文件作为导出目标');
+      return path.join(parent, path.basename(res.filePath));
+    });
+    if (isInsideDirectory(await fs.promises.realpath(libraryRoot()), resolved)) {
+      throw new Error('请在论文库目录之外保存导出文件');
+    }
+    await fs.promises.writeFile(resolved, text, 'utf8');
     return { saved: true, path: res.filePath };
   });
   // Batch G2 · 译文导出与定位：导出永远另存新路径，库内原文/译文绝不被覆盖
@@ -633,8 +748,13 @@ app.whenReady().then(async () => {
     await fs.promises.writeFile(location+'.tmp',JSON.stringify({path:result.path}),{mode:0o600});await fs.promises.rename(location+'.tmp',location);
     setTimeout(()=>{app.relaunch();app.quit();},500);return result;
   });
+  restartEnabled = true;
   createWindow();
   installMenu();
+});
+
+app.on("activate", () => {
+  if (ownsInstance && sidecar && !win) createWindow();
 });
 
 app.on("window-all-closed", () => {
@@ -647,18 +767,22 @@ app.on("before-quit",event=>{
   event.preventDefault();
   if(shuttingDown)return;
   shuttingDown=true;
-  aiService?.stop();syncSettings?.stop();
-  const child=sidecar;
+  let child;
   (async()=>{
     // NOTE-07: flush the renderer's pending note draft before stopping the
     // sidecar, otherwise a last-second edit (debounced 600 ms) is lost.
-    await flushRendererDrafts();
+    const persisted = await flushRendererDrafts();
+    rendererFlushPromise = null;
+    if (persisted !== true) { shuttingDown = false; showDraftCloseError(); return; }
+    clearTimeout(restartTimer);
+    aiService?.stop();syncSettings?.stop();
+    child=sidecar;
     if(child){
       await Promise.allSettled([callSidecar('shutdown',{},2000),callSidecar('sync_cancel',{},2000)]);
       child.stdin.end();
-      await new Promise(resolve=>{const timer=setTimeout(()=>{child.kill();resolve();},5000);child.once('exit',()=>{clearTimeout(timer);resolve();});if(child.exitCode!==null){clearTimeout(timer);resolve();}});
+      await new Promise(resolve=>{const timer=setTimeout(()=>{killSidecar(child);resolve();},5000);child.once('exit',()=>{clearTimeout(timer);resolve();});if(child.exitCode!==null || child.signalCode!==null){clearTimeout(timer);resolve();}});
     }
     readyToQuit=true;
     app.quit();
-  })().catch(()=>{child?.kill();readyToQuit=true;app.quit();});
+  })().catch(()=>{killSidecar(child);readyToQuit=true;app.quit();});
 });

@@ -6,7 +6,7 @@ use serde_json::{json,Map,Value};
 use std::{collections::{BTreeMap,BTreeSet}, path::{Component,Path}};
 
 pub type Documents=BTreeMap<String,Value>;
-const CHILDREN:&[&str]=&["versions","annotations","chats","zotero_files","zotero_items","zotero_annotation_map"];
+const CHILDREN:&[&str]=&["versions","annotations","chats","zotero_files","zotero_items","zotero_annotation_map","reading_positions"];
 
 pub fn safe_path(path:&str)->bool {
     !path.is_empty() && !path.contains('\\') && !path.contains(':') && Path::new(path).components().all(|c|matches!(c,Component::Normal(_)))
@@ -29,6 +29,7 @@ fn child_key(table:&str,row:&Value)->String {
     match table {
         "zotero_items"=>json!([row["source_id"],row["library_id"],row["item_key"]]).to_string(),
         "zotero_annotation_map"=>row["annotation_id"].as_str().unwrap_or_default().into(),
+        "reading_positions"=>row["version_id"].as_str().unwrap_or_default().into(),
         _=>row["id"].as_str().unwrap_or_default().into(),
     }
 }
@@ -36,6 +37,21 @@ fn paper_doc(row:Value)->Value {
     let mut doc=json!({"paper":row,"categories":{},"tags":{}});
     for table in CHILDREN {doc[*table]=json!({});}doc
 }
+fn add_child(doc: &mut Value, table: &str, mut row: Value) {
+    let key = child_key(table, &row);
+    if table == "versions" {
+        // Older peers can ignore this optional document field while still
+        // consuming the original versions row.
+        if let Some(raw) = row.as_object_mut().and_then(|row| row.remove("translation_coverage"))
+            .and_then(|coverage| coverage.as_str().map(str::to_string)) {
+            if let Ok(pages) = serde_json::from_str::<Value>(&raw) {
+                doc["translation_coverage"][&key] = pages;
+            }
+        }
+    }
+    doc[table][key] = row;
+}
+
 pub fn export(conn:&Connection)->Result<Documents> {
     let mut out=Documents::new();
     for row in rows(conn,"SELECT * FROM categories",&[])? {out.insert(format!("category:{}",row["id"].as_str().unwrap()),row);}
@@ -47,7 +63,7 @@ pub fn export(conn:&Connection)->Result<Documents> {
         for mut row in rows(conn,&sql,&[])? {
             let paper=row[if *table=="zotero_annotation_map" {"owner"}else{"paper_id"}].as_str().unwrap().to_string();
             if let Some(obj)=row.as_object_mut(){obj.remove("owner");}
-            if let Some(doc)=out.get_mut(&format!("paper:{paper}")) {let key=child_key(table,&row);doc[*table][key]=row;}
+            if let Some(doc)=out.get_mut(&format!("paper:{paper}")) {add_child(doc,table,row);}
         }
     }
     for row in rows(conn,"SELECT paper_id,category_id FROM paper_categories",&[])? {
@@ -65,7 +81,7 @@ pub fn load(conn:&Connection,key:&str)->Result<Value> {
     let mut doc=paper_doc(row);
     for table in CHILDREN {
         let sql=if *table=="zotero_annotation_map" {"SELECT m.* FROM zotero_annotation_map m JOIN annotations a ON a.id=m.annotation_id WHERE a.paper_id=?".into()}else{format!("SELECT * FROM {table} WHERE paper_id=?")};
-        for row in rows(conn,&sql,&[&id])? {let key=child_key(table,&row);doc[*table][key]=row;}
+        for row in rows(conn,&sql,&[&id])? {add_child(&mut doc,table,row);}
     }
     for row in rows(conn,"SELECT category_id FROM paper_categories WHERE paper_id=?",&[&id])? {doc["categories"][row["category_id"].as_str().unwrap()]=json!(true);}
     for row in rows(conn,"SELECT t.name FROM paper_tags r JOIN tags t ON t.id=r.tag_id WHERE r.paper_id=?",&[&id])? {doc["tags"][row["name"].as_str().unwrap()]=json!(true);}
@@ -83,9 +99,11 @@ fn unify_reading_position(local: &mut Value, remote: &mut Value) {
         local["paper"]["last_read_at"].as_i64(),
         remote["paper"]["last_read_at"].as_i64(),
     ) else { return };
-    if local_at == remote_at { return; }
-    let (from, into) = if local_at > remote_at { (local.clone(), remote) } else { (remote.clone(), local) };
-    for key in ["last_read_page", "last_read_fraction", "last_read_mode", "last_read_at"] {
+    const CURSOR: [&str; 4] = ["last_read_page", "last_read_fraction", "last_read_mode", "last_read_at"];
+    let compare_cursor = |doc: &Value| CURSOR.map(|key| doc["paper"][key].to_string());
+    let local_wins = local_at > remote_at || (local_at == remote_at && compare_cursor(local) >= compare_cursor(remote));
+    let (from, into) = if local_wins { (local.clone(), remote) } else { (remote.clone(), local) };
+    for key in CURSOR {
         if let Some(value) = from["paper"].get(key) {
             if let Some(paper) = into["paper"].as_object_mut() { paper.insert(key.into(), value.clone()); }
         }
@@ -102,37 +120,40 @@ fn digest_generated_at(raw: &Value) -> Option<i64> {
     at.as_i64().or_else(|| at.as_f64().map(|value| value as i64))
 }
 
-/// The digest cache (`papers.digest_json`) is derived content refreshed
-/// independently on each device, so it follows the same rule as the reading
-/// cursor: the newest generation wins and is written into both documents
-/// before `walk` runs. Without this, any digest generated on two devices would
-/// surface as a `/paper/digest_json` conflict even though no user data differs.
-///
-/// A NULL/missing/malformed cache loses to a readable one; two readable caches
-/// are ordered by `generated_at` and a tie keeps local, which also keeps the
-/// merge deterministic for replayed commits. Only two different opaque values
-/// are left untouched for `walk`, since neither can be dated.
-fn unify_digest(local: &mut Value, remote: &mut Value) {
-    fn read(doc: &Value) -> Option<Value> { doc.get("paper")?.get("digest_json").cloned() }
-    fn present(raw: &Option<Value>) -> bool { raw.as_ref().is_some_and(|value| !value.is_null()) }
-    let (local_raw, remote_raw) = (read(local), read(remote));
-    let (local_at, remote_at) = (
-        local_raw.as_ref().and_then(digest_generated_at),
-        remote_raw.as_ref().and_then(digest_generated_at),
-    );
-    let winner = match (local_at, remote_at) {
-        (Some(local_at), Some(remote_at)) => if remote_at > local_at { remote_raw.clone() } else { local_raw.clone() },
-        (Some(_), None) => local_raw.clone(),
-        (None, Some(_)) => remote_raw.clone(),
-        (None, None) => match (present(&local_raw), present(&remote_raw)) {
-            (true, false) => local_raw.clone(),
-            (false, true) => remote_raw.clone(),
-            _ => None,
-        },
+/// Merge the cached digest and its attachment as one value. An explicit clear
+/// counts as an edit against an unchanged peer, while a new generation wins
+/// when it was created independently on the other peer.
+fn unify_digest(base: &Value, local: &mut Value, remote: &mut Value) {
+    fn read(doc: &Value) -> (Value, Value) {
+        let digest = doc["paper"]["digest_json"].clone();
+        let version = if digest.is_null() { Value::Null } else { doc["paper"]["digest_version_id"].clone() };
+        (digest, version)
+    }
+    if !local["paper"].is_object() || !remote["paper"].is_object() { return; }
+    let ancestor = read(base);
+    let left = read(local);
+    let right = read(remote);
+    if left == right { return; }
+    let winner = if left == ancestor {
+        right
+    } else if right == ancestor {
+        left
+    } else {
+        match (digest_generated_at(&left.0), digest_generated_at(&right.0)) {
+            (Some(a), Some(b)) if b > a => right,
+            (None, Some(_)) => right,
+            (Some(_), _) => left,
+            (None, None) if left.0.is_null() => right,
+            (None, None) if right.0.is_null() => left,
+            (None, None) => return,
+        }
     };
-    let Some(winner) = winner.filter(|value| !value.is_null()) else { return };
     for doc in [local, remote] {
-        if let Some(paper) = doc.get_mut("paper").and_then(Value::as_object_mut) { paper.insert("digest_json".into(), winner.clone()); }
+        let paper = doc["paper"].as_object_mut().unwrap();
+        paper.insert("digest_json".into(), winner.0.clone());
+        if !winner.1.is_null() || paper.contains_key("digest_version_id") {
+            paper.insert("digest_version_id".into(), winner.1.clone());
+        }
     }
 }
 
@@ -140,6 +161,11 @@ pub fn merge(base:&Value,local:&Value,remote:&Value,prefer_remote:bool)->(Value,
     fn walk(b:&Value,l:&Value,r:&Value,path:&str,prefer:bool,conflicts:&mut Vec<String>)->Value {
         if l==r || r==b {return l.clone();} if l==b {return r.clone();}
         if path.ends_with("/updated_at") && l.is_number() && r.is_number() {return json!(l.as_i64().unwrap_or(0).max(r.as_i64().unwrap_or(0)));}
+        if path.starts_with("/reading_positions/") {
+            if let (Some(left), Some(right)) = (l["read_at"].as_i64(), r["read_at"].as_i64()) {
+                return if (left, l.to_string()) >= (right, r.to_string()) { l.clone() } else { r.clone() };
+            }
+        }
         if let (Some(local),Some(remote))=(l.as_object(),r.as_object()) {
             // A missing base permits independent creation only of containers,
             // not two different records with the same UUID.
@@ -157,9 +183,35 @@ pub fn merge(base:&Value,local:&Value,remote:&Value,prefer_remote:bool)->(Value,
     // Normalise the reading cursor and the digest cache first so `walk` sees
     // identical values there and never reports them as conflicts.
     let (mut local_owned, mut remote_owned) = (local.clone(), remote.clone());
+    // Older peers cannot export per-attachment cursors. Preserve the last
+    // known map when one of their paper snapshots lacks this optional field.
+    if let Some(known) = base.get("reading_positions") {
+        for doc in [&mut local_owned, &mut remote_owned] {
+            if let Some(paper) = doc.as_object_mut().filter(|paper| paper.contains_key("paper")) {
+                paper.entry("reading_positions").or_insert_with(|| known.clone());
+            }
+        }
+    }
+    // A peer that predates coverage may edit the title or tags without
+    // including the coverage field. Missing coverage on that peer is unknown.
+    if let Some(known) = base.get("translation_coverage") {
+        for doc in [&mut local_owned, &mut remote_owned] {
+            if let Some(paper) = doc.as_object_mut().filter(|paper| paper.contains_key("paper")) {
+                paper.entry("translation_coverage").or_insert_with(|| known.clone());
+            }
+        }
+    }
     unify_reading_position(&mut local_owned, &mut remote_owned);
-    unify_digest(&mut local_owned, &mut remote_owned);
-    let mut conflicts=vec![];let value=walk(base,&local_owned,&remote_owned,"",prefer_remote,&mut conflicts);(value,conflicts)
+    unify_digest(base, &mut local_owned, &mut remote_owned);
+    let mut conflicts=vec![];
+    let mut value=walk(base,&local_owned,&remote_owned,"",prefer_remote,&mut conflicts);
+    if let Some(mut coverage) = value.as_object_mut().and_then(|doc| doc.remove("translation_coverage")) {
+        if let Some(pages) = coverage.as_object_mut() {
+            pages.retain(|id, _| value["versions"].get(id).is_some());
+            if !pages.is_empty() { value["translation_coverage"] = coverage; }
+        }
+    }
+    (value,conflicts)
 }
 fn scalar(value:&Value)->Result<SqlValue> {
     match value {Value::Null=>Ok(SqlValue::Null),Value::String(s)=>Ok(SqlValue::Text(s.clone())),Value::Number(n)=>n.as_i64().map(SqlValue::Integer).or_else(||n.as_f64().map(SqlValue::Real)).ok_or_else(||anyhow!("invalid number")),_=>Err(anyhow!("invalid SQLite scalar"))}
@@ -179,6 +231,7 @@ pub fn validate(key:&str,doc:&Value)->Result<()> {
     if let Some(id)=key.strip_prefix("paper:") {
         if doc["paper"]["id"]!=id || !doc["paper"]["title"].is_string() {return Err(anyhow!("invalid sync paper"));}
         for table in CHILDREN {
+            if *table=="reading_positions" && doc.get(*table).is_none() { continue; }
             let rows=doc[*table].as_object().ok_or_else(||anyhow!("missing sync table {table}"))?;
             for (row_key,row) in rows {
                 if child_key(table,row)!=*row_key {return Err(anyhow!("invalid sync row key"));}
@@ -186,6 +239,21 @@ pub fn validate(key:&str,doc:&Value)->Result<()> {
                 if *table=="versions" && !row["rel_path"].as_str().is_some_and(safe_path) {return Err(anyhow!("sync PDF path must be managed and relative"));}
                 if *table=="zotero_files" && row["rel_path"].as_str().is_some_and(|s|!safe_path(s)) {return Err(anyhow!("invalid attachment path"));}
                 if *table=="zotero_annotation_map" && doc["annotations"].get(row["annotation_id"].as_str().unwrap_or("")).is_none() {return Err(anyhow!("orphan annotation map"));}
+            }
+        }
+        if let Some(coverage) = doc.get("translation_coverage") {
+            let coverage = coverage.as_object().ok_or_else(|| anyhow!("invalid translation coverage"))?;
+            for (id, pages) in coverage {
+                let version = &doc["versions"][id];
+                let count = version["pages"].as_i64().unwrap_or_default();
+                let pages = pages.as_array().ok_or_else(|| anyhow!("invalid translation coverage"))?;
+                let mut previous = -1;
+                anyhow::ensure!(version["kind"] == "translated" && !pages.is_empty(), "invalid translation coverage");
+                for value in pages {
+                    let page = value.as_i64().ok_or_else(|| anyhow!("invalid translation coverage"))?;
+                    anyhow::ensure!(page > previous && page < count, "invalid translation coverage");
+                    previous = page;
+                }
             }
         }
         if !doc["categories"].is_object() || !doc["tags"].is_object() {return Err(anyhow!("invalid sync relations"));}
@@ -244,8 +312,26 @@ pub fn apply(conn:&Connection,key:&str,doc:&Value)->Result<()> {
         conn.execute(&format!("UPDATE papers SET {} WHERE id=?",assignments.join(",")),params_from_iter(values))?;
     }
     for table in ["paper_categories","paper_tags","zotero_items","zotero_files","annotations","chats","versions"] {conn.execute(&format!("DELETE FROM {table} WHERE paper_id=?"),[id])?;}
-    for table in CHILDREN {for row in doc[*table].as_object().unwrap().values(){upsert(conn,table,row)?;}}
-    for category in doc["categories"].as_object().unwrap().keys(){conn.execute("INSERT INTO paper_categories(paper_id,category_id) VALUES(?,?)",params![id,category])?;}
+    for table in CHILDREN {
+        let Some(rows) = doc[*table].as_object() else { continue; };
+        if *table == "reading_positions" { conn.execute("DELETE FROM reading_positions WHERE paper_id=?", [id])?; }
+        for (id, row) in rows {
+            // A remote deletion can win over a concurrent read of the deleted
+            // attachment. Drop that cursor before it can touch another version.
+            if *table == "reading_positions" && doc["versions"][id]["kind"] != "source" { continue; }
+            upsert(conn,table,row)?;
+            if *table == "versions" {
+                if let Some(coverage) = doc["translation_coverage"].get(id) {
+                    let encoded = coverage.to_string();
+                    conn.execute("UPDATE versions SET translation_coverage=? WHERE id=?", params![encoded,id])?;
+                    conn.execute("DELETE FROM blocks WHERE version_id=? AND page NOT IN (SELECT value FROM json_each(?))",
+                        params![id,encoded])?;
+                }
+            }
+        }
+    }
+    conn.execute("DELETE FROM reading_positions WHERE paper_id=? AND version_id NOT IN (SELECT id FROM versions WHERE paper_id=? AND kind='source')", params![id,id])?;
+    for category in doc["categories"].as_object().unwrap().keys(){conn.execute("INSERT INTO paper_categories(paper_id,category_id) SELECT ?,id FROM categories WHERE id=?",params![id,category])?;}
     for tag in doc["tags"].as_object().unwrap().keys(){conn.execute("INSERT INTO paper_tags(paper_id,tag_id) SELECT ?,id FROM tags WHERE name=?",params![id,tag])?;}
     // Search geometry is a local cache; never replicate stale FTS tables.
     conn.execute("DELETE FROM blocks WHERE paper_id=? AND version_id NOT IN (SELECT id FROM versions WHERE paper_id=?)",params![id,id])?;
@@ -327,6 +413,23 @@ mod tests {
         let(merged,conflicts)=merge(&base,&local,&remote,false);
         assert!(conflicts.is_empty(),"{conflicts:?}");
         assert_eq!(merged["paper"]["digest_json"],json!("{\"markdown\":"));
+    }
+
+    #[test]
+    fn digest_clear_and_attachment_are_merged_as_one_value() {
+        let older = json!({"generated_at":100,"markdown":"old"}).to_string();
+        let newer = json!({"generated_at":200,"markdown":"new"}).to_string();
+        let base = json!({"paper":{"id":"p","digest_json":older,"digest_version_id":"v1"}});
+        let cleared = json!({"paper":{"id":"p","digest_json":null,"digest_version_id":null}});
+        let (merged, conflicts) = merge(&base, &cleared, &base, false);
+        assert!(conflicts.is_empty());
+        assert_eq!(merged["paper"]["digest_json"], Value::Null);
+        assert_eq!(merged["paper"]["digest_version_id"], Value::Null);
+        let refreshed = json!({"paper":{"id":"p","digest_json":newer,"digest_version_id":"v2"}});
+        let (merged, conflicts) = merge(&base, &cleared, &refreshed, false);
+        assert!(conflicts.is_empty());
+        assert_eq!(merged["paper"]["digest_json"], refreshed["paper"]["digest_json"]);
+        assert_eq!(merged["paper"]["digest_version_id"], "v2");
     }
 
     #[test] fn rejects_unsafe_paths() {for path in ["../library.db","files/../../outside",".sync/config","/tmp/x","files/C:\\x","files\\x"] {assert!(!safe_path(path));}assert!(safe_path("imports/zotero/a/file.pdf"));}

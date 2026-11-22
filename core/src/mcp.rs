@@ -120,6 +120,7 @@ fn handle_request(lib: &Arc<Library>, request: &Value) -> Option<Value> {
         // Empty lists keep generic MCP clients from erroring during discovery.
         "resources/list" => Some(Ok(json!({"resources": []}))),
         "prompts/list" => Some(Ok(json!({"prompts": []}))),
+        _ if is_notification => None,
         _ => {
             return Some(error_response(
                 id.unwrap_or(Value::Null),
@@ -321,6 +322,7 @@ fn tool_search_papers(lib: &Arc<Library>, args: &Value) -> Result<Value> {
 fn tool_get_paper_summary(lib: &Arc<Library>, args: &Value) -> Result<Value> {
     let paper_id = required_str(args, "paper_id")?;
     let paper = lib.get_paper(&paper_id)?;
+    anyhow::ensure!(paper["deleted"] != true, "论文已移入回收站");
     let digest = if paper["digest"].is_object() {
         json!({
             "markdown": cap_value(&paper["digest"]["markdown"], 12_000),
@@ -385,7 +387,7 @@ fn tool_search_paper_evidence(lib: &Arc<Library>, args: &Value) -> Result<Value>
     let conn = lib.conn();
     let version: Option<String> = conn
         .query_row(
-            "SELECT id FROM versions WHERE paper_id=? AND kind='source' ORDER BY (rel_path LIKE 'files/legacy-%.pdf'),created_at,id LIMIT 1",
+            "SELECT id FROM versions WHERE paper_id=? AND kind='source' AND EXISTS(SELECT 1 FROM papers WHERE id=versions.paper_id AND deleted_at IS NULL) ORDER BY (rel_path LIKE 'files/legacy-%.pdf'),created_at,id LIMIT 1",
             params![paper_id],
             |row| row.get(0),
         )
@@ -469,10 +471,11 @@ fn tool_search_paper_evidence(lib: &Arc<Library>, args: &Value) -> Result<Value>
 
 fn tool_list_paper_annotations(lib: &Arc<Library>, args: &Value) -> Result<Value> {
     let paper_id = required_str(args, "paper_id")?;
+    anyhow::ensure!(lib.get_paper(&paper_id)?["deleted"] != true, "论文已移入回收站");
     let annotations = lib.list_annotations(&paper_id)?;
     let mut items: Vec<Value> = Vec::new();
     let mut used_chars = 0usize;
-    let mut truncated = false;
+    let mut truncated = annotations.len() > MAX_ANNOTATIONS;
     for annotation in annotations.iter().take(MAX_ANNOTATIONS) {
         let quote = cap_value(&annotation["quote"], 1_000);
         let comment = cap_value(&annotation["comment"], 1_000);
@@ -650,7 +653,7 @@ fn snippet_around(text: &str, tokens: &[String], radius: usize) -> String {
         Some((byte, len)) => (lowered[..byte].chars().count(), len),
         None => (0, 0),
     };
-    let start = start_char.saturating_sub(radius);
+    let start = start_char.saturating_sub(radius).min(chars.len());
     let end = (start_char + token_chars + radius)
         .min(chars.len())
         .max(start);

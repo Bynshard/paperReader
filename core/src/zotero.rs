@@ -39,6 +39,10 @@ fn api_items() -> Result<Vec<Value>> {
     Ok(out)
 }
 
+fn valid_item_key(key: &str) -> bool {
+    key.len() == 8 && key.bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+}
+
 fn api_item_pdf(item_key: &str) -> Option<PathBuf> {
     let children = http_json(&format!("{}/items/{}/children?format=json", local_api_base(), item_key), 10).ok()?;
     for child in children.as_array()? {
@@ -47,10 +51,10 @@ fn api_item_pdf(item_key: &str) -> Option<PathBuf> {
         if !ctype.to_lowercase().contains("pdf") {
             continue;
         }
-        let key = child["key"].as_str()?;
+        let Some(key) = child["key"].as_str().filter(|value| valid_item_key(value)) else { continue };
         let (status, bytes) = http_get(&format!("{}/items/{}/file", local_api_base(), key), 60).ok()?;
         if status == 200 && bytes.starts_with(b"%PDF") {
-            let path = std::env::temp_dir().join(format!("moonlight-zotero-{key}.pdf"));
+            let path = std::env::temp_dir().join(format!("moonlight-zotero-{}.pdf", uuid::Uuid::new_v4()));
             std::fs::write(&path, &bytes).ok()?;
             return Some(path);
         }
@@ -64,16 +68,18 @@ pub fn api_import(lib: &Library, opts: &Value) -> Result<Value> {
     let mut errors: Vec<Value> = Vec::new();
     for item in items {
         let data = &item["data"];
-        if data["parentItem"].as_str().is_some() || data["deleted"].as_i64()==Some(1) || data["itemType"]=="annotation" {continue;}
+        if data["parentItem"].as_str().is_some() || (data["deleted"].as_i64()==Some(1) || data["deleted"].as_bool()==Some(true)) || data["itemType"]=="annotation" {continue;}
         let limit=opts["limit"].as_i64().unwrap_or(0);
         if limit>0 && report["items"].as_i64().unwrap_or(0)>=limit {break;}
-        let key = item["key"].as_str().unwrap_or_default();
+        let Some(key) = item["key"].as_str().filter(|key| valid_item_key(key)) else { continue };
         let title = data["title"].as_str().unwrap_or("Untitled");
         let doi = data["DOI"].as_str().unwrap_or("");
         let year = data["date"].as_str().and_then(|d| Regex::new(r"\b(19|20)\d{2}\b").ok().and_then(|re| re.find(d).map(|m| m.as_str().to_string())));
         let authors = data["creators"]
             .as_array()
-            .map(|a| a.iter().filter_map(|c| c["name"].as_str().or_else(|| c["lastName"].as_str()).map(|s| s.to_string())).collect::<Vec<_>>().join(", "))
+            .map(|a| a.iter().map(|creator| creator["name"].as_str().map(str::to_string).unwrap_or_else(|| {
+                [creator["firstName"].as_str(), creator["lastName"].as_str()].into_iter().flatten().collect::<Vec<_>>().join(" ")
+            })).filter(|name| !name.trim().is_empty()).collect::<Vec<_>>().join(", "))
             .unwrap_or_default();
         let pdf = api_item_pdf(key);
         let venue = data["publicationTitle"].as_str().or_else(|| data["conferenceName"].as_str()).unwrap_or("");

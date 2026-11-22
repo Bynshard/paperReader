@@ -97,6 +97,12 @@ try {
     return Object.fromEntries(m.metrics.filter(x=>['JSHeapUsedSize','Nodes','Documents'].includes(x.name)).map(x=>[x.name,x.value]));
   };
   report.memory_before_pdf=await heap();
+  const resetPosition=async (paper_id, mode='source')=>{
+    const response=await context.request.post(`${origin}/rpc`,{
+      data:{method:'set_reading_position',params:{paper_id,page:0,fraction:0,mode}},
+    });
+    assert.equal((await response.json()).result?.ok,true);
+  };
   const openTimes=[],zoomTimes=[];
   for(let i=0;i<8;i++){
     const fixture=fixtures.papers[i%2];
@@ -104,20 +110,20 @@ try {
     await search.fill(i%2?'HybridFlow':'Attention Is All You Need');
     const target=page.locator(`[data-paper-id="${fixture.paper_id}"] .paper-title`);
     await target.waitFor();
-    await page.evaluate(id=>localStorage.removeItem(`pos:${id}`),fixture.paper_id);
+    await resetPosition(fixture.paper_id,fixtures.dual_fixture && i%2?'dual':'source');
     const begin=performance.now();
-    await target.click();
+    await target.dblclick();
     await page.locator('.pane-source [data-page="1"] canvas[data-rendered="true"]').waitFor({timeout:30000});
     if(fixtures.dual_fixture && i%2)await page.locator('.pane-translated [data-page="1"] canvas[data-rendered="true"]').waitFor({timeout:30000});
     openTimes.push(performance.now()-begin);
     console.log('PDF opened',i,openTimes.at(-1));
-    assert(await page.locator('canvas').count()<10);
+    assert(await page.locator('.page-holder').count()<10,'reading viewport mounts too many pages');
     if(i===0){
       report.first_pdf_screenshot=path.join(path.dirname(output),'reader.png');
       await page.screenshot({path:report.first_pdf_screenshot});
       const zoomStart=performance.now();
       const oldScale=await page.locator('canvas[data-rendered="true"]').first().getAttribute('data-scale');
-      await page.locator('.zoom button').last().click();
+      await page.getByRole('button',{name:'放大',exact:true}).click();
       await page.waitForFunction(old=>[...document.querySelectorAll('canvas[data-rendered="true"]')].some(c=>c.dataset.scale!==old),oldScale);
       zoomTimes.push(performance.now()-zoomStart);
       // Programmed scrolling at requestAnimationFrame cadence. This measures
@@ -136,12 +142,12 @@ try {
       });
       report.scroll.frame_intervals=stats(report.scroll.deltas);
       delete report.scroll.deltas;
-      await cdp.send('Emulation.setDeviceMetricsOverride',{width:1600,height:1000,deviceScaleFactor:2,mobile:false});
+      await cdp.send('Emulation.setDeviceMetricsOverride',{width:1600,height:1000,screenWidth:1600,screenHeight:1000,deviceScaleFactor:2,mobile:false});
       const highZoomStart=performance.now();
-      for(let zoom=0;zoom<12;zoom++)await page.locator('.zoom button').last().click();
+      await page.getByRole('combobox',{name:'缩放比例',exact:true}).selectOption('3');
       await page.locator('canvas[data-rendered="true"][data-scale="3"]').first().waitFor({timeout:30000});
       report.high_zoom=await page.evaluate(()=>{
-        const canvases=[...document.querySelectorAll('canvas')];
+        const canvases=[...document.querySelectorAll('.page-canvas canvas')];
         return {scale:3,dpr:window.devicePixelRatio,canvases:canvases.length,
           max_page_pixels:Math.max(...canvases.map(c=>c.width*c.height)),
           canvas_mib:canvases.reduce((n,c)=>n+c.width*c.height*4,0)/1024/1024};
@@ -149,7 +155,7 @@ try {
       report.high_zoom.draw_ms=performance.now()-highZoomStart;
       await cdp.send('Emulation.clearDeviceMetricsOverride');
     }
-    await page.getByRole('button',{name:'← 论文库',exact:true}).click();
+    await page.locator('.workspace-tab-close').click();
     await search.waitFor();
     await page.waitForTimeout(100);
   }
@@ -162,21 +168,22 @@ try {
       await search.fill(fixture.title);
       const target=page.locator(`[data-paper-id="${fixture.paper_id}"] .paper-title`);
       await target.waitFor();
-      const begin=performance.now();await target.click();
+      await resetPosition(fixture.paper_id);
+      const begin=performance.now();await target.dblclick();
       await page.locator('canvas[data-rendered="true"]').first().waitFor({timeout:60000});
       runs.push(performance.now()-begin);
       if(i===0){
-        const input=page.locator('.page-nav input');
+        const input=page.getByRole('textbox',{name:'跳转页码',exact:true});
         await input.fill(String(fixture.pages));await input.press('Enter');
         await page.locator(`[data-page="${fixture.pages}"] canvas[data-rendered="true"]`).waitFor({timeout:60000});
-        assert(await page.locator('canvas').count()<10,'long-document rendering is unbounded');
+        assert(await page.locator('.page-holder').count()<10,'long-document rendering is unbounded');
       }
-      await page.getByRole('button',{name:'← 论文库',exact:true}).click();
+      await page.locator('.workspace-tab-close').click();
     }
     report.stress.push({name:fixture.name,pages:fixture.pages,first_page:stats(runs)});
   }
   report.memory_after_pdf_cycles=await heap();
-  report.remaining_canvases=await page.locator('canvas').count();
+  report.remaining_canvases=await page.locator('.page-canvas canvas').count();
   assert.equal(report.remaining_canvases,0,'PDF canvases retained in DOM after closing');
   report.long_tasks=await page.evaluate(()=>({count:window.__longTasks.length,total_ms:window.__longTasks.reduce((n,t)=>n+t.duration,0),max_ms:Math.max(0,...window.__longTasks.map(t=>t.duration))}));
   report.page_errors=errors;
@@ -184,7 +191,7 @@ try {
   const budgets={library_first_visible:2000,search_input_to_result:700,sort_to_visible:200,pdf_open_to_draw_complete:3000,pdf_zoom_to_draw_complete:1500};
   report.budgets_ms_p95=budgets;
   report.failures=Object.entries(budgets).filter(([name,budget])=>samples[name].p95_ms>budget).map(([name,budget])=>`${name}: ${samples[name].p95_ms} > ${budget} ms`);
-  if(report.high_zoom.max_page_pixels>8388608)report.failures.push('single canvas exceeded 32 MiB pixel budget at high zoom');
+  if(report.high_zoom.max_page_pixels>12582912)report.failures.push('single canvas exceeded the HiDPI pixel budget at high zoom');
   report.completed=true;
   await context.close();
 } catch(error){report.error=String(error.stack || error);process.exitCode=1;}

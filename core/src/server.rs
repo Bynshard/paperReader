@@ -22,7 +22,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -47,13 +47,14 @@ impl std::fmt::Display for LanForbidden {
 impl std::error::Error for LanForbidden {}
 
 /// Upper bound on the request body accepted by `/api/rpc`.
-const MAX_RPC_BODY: usize = 8 * 1024 * 1024;
+const MAX_RPC_BODY: usize = 9 * 1024 * 1024;
 
 /// Concurrent request budget.  Each accepted request owns one thread; beyond
 /// this the server answers 503 instead of letting a tablet starve the desktop.
 /// Raised to 128 so a dual-pane PDF (64 KiB Range requests) plus the SSE stream
 /// can coexist with a burst of lightweight RPCs without a spurious 503.
 const MAX_CONNECTIONS: usize = 128;
+const MAX_PUBLIC_CONNECTIONS: usize = 24;
 
 /// A pairing token is exactly 32 ASCII hex characters (16 random bytes).
 pub fn valid_token(candidate: &str) -> bool {
@@ -76,23 +77,29 @@ const ACCEPT_POLL: Duration = Duration::from_millis(200);
 
 /// Fan-out broker shared by `Library::emit` and the SSE endpoint.
 ///
-/// Publishing never blocks: each subscriber has its own unbounded channel and
-/// dead receivers are dropped on the next publish.
+/// Each subscriber has a bounded queue. Intermediate progress can be
+/// skipped for slow consumers while final events stay recoverable by RPC.
 #[derive(Clone, Default)]
 pub struct EventHub {
-    subscribers: Arc<Mutex<Vec<Sender<Value>>>>,
+    subscribers: Arc<Mutex<Vec<SyncSender<Value>>>>,
 }
 
 impl EventHub {
     /// Broadcast one event to every current subscriber.
     pub fn publish(&self, value: serde_json::Value) {
         let mut subscribers = lock_unpoisoned(&self.subscribers);
-        subscribers.retain(|sender| sender.send(value.clone()).is_ok());
+        let progress = value["event"] == "job" && value.get("progress").is_some_and(|progress| !progress.is_null());
+        let delta = value["event"] == "ai_delta";
+        subscribers.retain(|sender| match sender.try_send(value.clone()) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => progress || delta,
+            Err(TrySendError::Disconnected(_)) => false,
+        });
     }
 
     /// Register a subscriber.  Dropping the receiver unsubscribes it.
     pub fn subscribe(&self) -> std::sync::mpsc::Receiver<serde_json::Value> {
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::sync_channel(8);
         lock_unpoisoned(&self.subscribers).push(sender);
         receiver
     }
@@ -116,7 +123,7 @@ pub struct ServeHandle {
     /// 32 hex characters; the pairing secret for the tablet.
     pub token: String,
     stop: Arc<AtomicBool>,
-    server: Arc<Server>,
+    server: Mutex<Option<Arc<Server>>>,
     accept: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -125,7 +132,8 @@ impl ServeHandle {
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
         // Wake the accept loop if it happens to be parked in recv().
-        self.server.unblock();
+        let server = lock_unpoisoned(&self.server).take();
+        if let Some(server) = &server { server.unblock(); }
         let accept = lock_unpoisoned(&self.accept).take();
         if let Some(handle) = accept {
             if handle.thread().id() != std::thread::current().id() {
@@ -157,7 +165,11 @@ pub fn serve(
     static_dir: Option<std::path::PathBuf>,
     token: Option<String>,
 ) -> anyhow::Result<ServeHandle> {
-    let server = Server::http(bind).map_err(|error| anyhow!("无法在 {bind} 启动 HTTP 服务：{error}"))?;
+    let listener = std::net::TcpListener::bind(bind)?;
+    let socket = socket2::SockRef::from(&listener);
+    socket.set_write_timeout(Some(Duration::from_secs(15)))?;
+    socket.set_read_timeout(Some(Duration::from_secs(65)))?;
+    let server = Server::from_listener(listener, None).map_err(|error| anyhow!("无法在 {bind} 启动 HTTP 服务：{error}"))?;
     let addr = server
         .server_addr()
         .to_ip()
@@ -194,7 +206,7 @@ pub fn serve(
     };
     // Never print the token: it is a credential, not a log line.
     eprintln!("[server] listening on http://{addr}");
-    Ok(ServeHandle { addr, token, stop, server, accept: Mutex::new(Some(accept)) })
+    Ok(ServeHandle { addr, token, stop, server: Mutex::new(Some(server)), accept: Mutex::new(Some(accept)) })
 }
 
 /// Everything a connection thread needs, shared behind one `Arc`.
@@ -207,6 +219,7 @@ struct Context {
 }
 
 fn accept_loop(server: Arc<Server>, context: Arc<Context>, stop: Arc<AtomicBool>, active: Arc<AtomicUsize>) {
+    let public = Arc::new(AtomicUsize::new(0));
     while !stop.load(Ordering::SeqCst) {
         let request = match server.recv_timeout(ACCEPT_POLL) {
             Ok(Some(request)) => request,
@@ -227,6 +240,17 @@ fn accept_loop(server: Arc<Server>, context: Arc<Context>, stop: Arc<AtomicBool>
             );
             continue;
         }
+        let (_, query) = split_target(request.url());
+        let mut public_guard = None;
+        if !authorized(&request, query, &context.token) {
+            if public.fetch_add(1, Ordering::SeqCst) >= MAX_PUBLIC_CONNECTIONS {
+                public.fetch_sub(1, Ordering::SeqCst);
+                active.fetch_sub(1, Ordering::SeqCst);
+                respond_text(request, 503, "server busy");
+                continue;
+            }
+            public_guard = Some(ActiveGuard(public.clone()));
+        }
         let connection_context = context.clone();
         let connection_stop = stop.clone();
         // The guard is moved into the closure; if spawning fails the closure is
@@ -235,7 +259,7 @@ fn accept_loop(server: Arc<Server>, context: Arc<Context>, stop: Arc<AtomicBool>
         let spawned = std::thread::Builder::new()
             .name("moonlight-http-conn".into())
             .spawn(move || {
-                let _guard = guard;
+                let _guards = (guard, public_guard);
                 // A panic in the bridge or in a handler must never take the
                 // whole process (or the accept loop) down.
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -265,9 +289,6 @@ fn handle_request(context: &Context, request: Request, stop: &Arc<AtomicBool>) {
     let method = request.method().clone();
     let target = request.url().to_string();
     let (path, query) = split_target(&target);
-    // `path` never contains the query string, so a `?token=` never reaches stderr.
-    eprintln!("[server] {method} {path}");
-
     let token_ok = authorized(&request, query, &context.token);
 
     match path {
@@ -276,7 +297,8 @@ fn handle_request(context: &Context, request: Request, stop: &Arc<AtomicBool>) {
             if method != Method::Post {
                 respond_json(request, 405, &json!({"ok": false, "error": "method not allowed"}));
             } else {
-                handle_rpc(context, request, token_ok);
+                let bearer_ok = authorized(&request, "", &context.token);
+                handle_rpc(context, request, bearer_ok);
             }
         }
         "/api/events" => {
@@ -328,20 +350,15 @@ fn split_target(target: &str) -> (&str, &str) {
 fn authorized(request: &Request, query: &str, token: &str) -> bool {
     if let Some(value) = header_value(request, "Authorization") {
         if let Some(candidate) = value.strip_prefix("Bearer ").or_else(|| value.strip_prefix("bearer ")) {
-            if constant_time_eq(candidate.trim(), token) {
+            if constant_time_eq(&candidate.trim().to_ascii_lowercase(), token) {
                 return true;
             }
         }
     }
     match query_param(query, "token") {
-        Some(candidate) => constant_time_eq(&candidate, token),
+        Some(candidate) => constant_time_eq(&candidate.to_ascii_lowercase(), token),
         None => false,
     }
-}
-
-/// Whether the caller attempted to authenticate at all.
-fn token_present(request: &Request, query: &str) -> bool {
-    header_value(request, "Authorization").is_some() || query_param(query, "token").is_some()
 }
 
 fn constant_time_eq(left: &str, right: &str) -> bool {
@@ -423,6 +440,20 @@ fn handle_rpc(context: &Context, mut request: Request, token_ok: bool) {
         respond_json(request, 401, &json!({"ok": false, "error": "unauthorized"}));
         return;
     }
+    let valid_content_type = header_value(&request, "Content-Type").is_some_and(|value| {
+        value.split(';').next().is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+    });
+    if !valid_content_type {
+        respond_json(request, 415, &json!({"ok": false, "error": "application/json required"}));
+        return;
+    }
+    if let Some(origin) = header_value(&request, "Origin") {
+        let same_origin = header_value(&request, "Host").is_some_and(|host| origin == format!("http://{host}"));
+        if !same_origin {
+            respond_json(request, 403, &json!({"ok": false, "error": "forbidden origin"}));
+            return;
+        }
+    }
     let mut body = Vec::new();
     let read = {
         let mut limited = request.as_reader().take(MAX_RPC_BODY as u64 + 1);
@@ -488,6 +519,7 @@ fn handle_events(context: &Context, request: Request, stop: &Arc<AtomicBool>) {
                 Cache-Control: no-cache, no-transform\r\n\
                 X-Accel-Buffering: no\r\n\
                 Transfer-Encoding: chunked\r\n\
+                Connection: close\r\n\
                 \r\n";
     if writer.write_all(head.as_bytes()).and_then(|_| writer.flush()).is_err() {
         return;
@@ -645,7 +677,8 @@ enum RangeRequest {
 /// entity; syntactically valid but unreachable ranges become 416.
 fn parse_range(value: &str, length: usize) -> RangeRequest {
     let spec = match value.trim().strip_prefix("bytes=") {
-        Some(rest) => rest.split(',').next().unwrap_or("").trim(),
+        Some(rest) if !rest.contains(',') => rest.trim(),
+        Some(_) => return RangeRequest::Full,
         None => return RangeRequest::Full,
     };
     if spec.is_empty() || length == 0 {
@@ -1033,10 +1066,8 @@ mod tests {
 
         let (status, _, _) = post(&server.addr, "/api/rpc?token=wrong", None, body);
         assert_eq!(status, 401, "wrong query token must be rejected");
-        let (status, _, payload) = post(&server.addr, &format!("/api/rpc?token={}", server.token), None, body);
-        assert_eq!(status, 200, "query token must be accepted");
-        let value: Value = serde_json::from_slice(&payload).expect("json response");
-        assert_eq!(value["ok"], true);
+        let (status, _, _) = post(&server.addr, &format!("/api/rpc?token={}", server.token), None, body);
+        assert_eq!(status, 401, "RPC requires the Authorization header");
 
         let (status, _, payload) = post(&server.addr, "/api/rpc", Some(&server.token), r#"{"method":"boom"}"#);
         assert_eq!(status, 200, "handler failures stay 200 + ok:false");

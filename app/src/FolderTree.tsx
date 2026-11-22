@@ -9,12 +9,13 @@ import { useConfirm } from './ConfirmDialog';
 import { isPaperDrag, readPaperDragData } from './drag';
 type Row = FolderRow & { paper_count?: number };
 
-export default function FolderTree({ items, selected, onSelect, onDropPapers, onChanged, onError }: {
+export default function FolderTree({ items, selected, onSelect, onDropPapers, onChanged, onError, canManage = true }: {
   items: Category[]; selected?: string; onSelect: (id: string, name: string) => void;
   onDropPapers?: (paperIds: string[], categoryId: string) => void;
   onChanged?: () => void;
   /** Surfaces a folder action failure as a toast instead of a native alert. */
   onError?: (message: string) => void;
+  canManage?: boolean;
 }) {
   const askConfirm = useConfirm();
   const [error, setError] = useState("");
@@ -47,10 +48,10 @@ export default function FolderTree({ items, selected, onSelect, onDropPapers, on
     onDragOver={(event) => { if (!isPaperDrag(event.dataTransfer)) return; event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; setOver(item.id); }}
     onDragLeave={() => setOver((current) => current === item.id ? null : current)}
     onDrop={(event) => { if (!isPaperDrag(event.dataTransfer)) return; event.preventDefault(); setOver(null); const ids = readPaperDragData(event.dataTransfer); if (ids.length) onDropPapers?.(ids, item.id); }}
-    onContextMenu={(event) => { event.preventDefault(); setMenu({ item, x: event.clientX, y: event.clientY }); }}>
+    onContextMenu={canManage ? (event) => { event.preventDefault(); setMenu({ item, x: event.clientX, y: event.clientY }); } : undefined}>
     <button className="folder-toggle" disabled={!item.hasChildren} aria-label={`${closed.has(item.id) ? '展开' : '折叠'} ${item.path}`} onClick={() => setClosed((old) => { const next = new Set(old); if (next.has(item.id)) next.delete(item.id); else next.add(item.id); return next; })}>{item.hasChildren ? (closed.has(item.id) ? <ChevronRight size={14} /> : <ChevronDown size={14} />) : <Dot size={14} />}</button><button className="folder-name" title={`${item.path}（包含子目录论文）`} onClick={() => onSelect(item.id, item.path)}>{item.name}</button>{item.paper_count ? <span className="nav-count folder-count">{item.paper_count}</span> : null}
   </div>; })}</div>
-    {menu && <FloatingLayer x={menu.x} y={menu.y} onClose={closeMenu} className="menu context-menu" label="目录操作">
+    {canManage && menu && <FloatingLayer x={menu.x} y={menu.y} onClose={closeMenu} className="menu context-menu" label="目录操作">
       <div className="menu-head" title={menu.item.path}>{menu.item.path}</div>
       {editor ? <div className="taxonomy-editor">
         <input aria-label={editor.mode === "new" ? "子目录名称" : "目录名称"} autoFocus value={editor.text}

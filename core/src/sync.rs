@@ -14,6 +14,9 @@ CREATE TABLE IF NOT EXISTS sync_blob_base(target TEXT,path TEXT,hash TEXT,bytes 
 CREATE TABLE IF NOT EXISTS sync_file_cache(path TEXT PRIMARY KEY,bytes INTEGER,modified TEXT,hash TEXT);
 CREATE TABLE IF NOT EXISTS sync_conflicts(id TEXT PRIMARY KEY,target TEXT,key TEXT,base TEXT,remote TEXT,paths TEXT,created_at INTEGER);
 CREATE INDEX IF NOT EXISTS idx_sync_conflicts_target ON sync_conflicts(target,key);
+CREATE TABLE IF NOT EXISTS sync_directory_conflicts(
+    conflict_id TEXT NOT NULL REFERENCES sync_conflicts(id) ON DELETE CASCADE,
+    category_id TEXT NOT NULL, PRIMARY KEY(conflict_id,category_id));
 CREATE INDEX IF NOT EXISTS idx_chats_paper ON chats(paper_id);
 CREATE TABLE IF NOT EXISTS sync_revision(id INTEGER PRIMARY KEY,value INTEGER NOT NULL);
 INSERT OR IGNORE INTO sync_revision VALUES(1,0);
@@ -25,9 +28,9 @@ CREATE TABLE IF NOT EXISTS sync_schema(id INTEGER PRIMARY KEY,version INTEGER NO
 pub fn initialize(conn:&Connection)->Result<()> {
     conn.execute_batch(SCHEMA)?;
     let version:i64=conn.query_row("SELECT version FROM sync_schema WHERE id=1",[],|r|r.get(0)).optional()?.unwrap_or(0);
-    if version>=3{return Ok(());}
+    if version>=4{return Ok(());}
     let tx=conn.unchecked_transaction()?;
-    for table in ["papers","versions","categories","tags","paper_categories","paper_tags","annotations","chats","zotero_items","zotero_files","zotero_annotation_map"] {
+    for table in ["papers","versions","categories","tags","paper_categories","paper_tags","annotations","chats","zotero_items","zotero_files","zotero_annotation_map","reading_positions"] {
         for operation in ["INSERT","UPDATE","DELETE"] {
             let reference=if operation=="DELETE"{"OLD"}else{"NEW"};
             let journal=|reference:&str|->String {
@@ -43,7 +46,7 @@ pub fn initialize(conn:&Connection)->Result<()> {
             tx.execute_batch(&format!("DROP TRIGGER IF EXISTS sync_revision_{table}_{operation}; CREATE TRIGGER sync_revision_{table}_{operation} AFTER {operation} ON {table} BEGIN UPDATE sync_revision SET value=value+1 WHERE id=1; {body} END;"))?;
         }
     }
-    tx.execute("INSERT OR REPLACE INTO sync_schema VALUES(1,3)",[])?;tx.commit()?;Ok(())
+    tx.execute("INSERT OR REPLACE INTO sync_schema VALUES(1,4)",[])?;tx.commit()?;Ok(())
 }
 pub fn digest(text:&str)->String {format!("{:x}",Sha256::digest(text.as_bytes()))}
 #[derive(Default)] pub struct Manager {
@@ -55,19 +58,66 @@ pub fn digest(text:&str)->String {format!("{:x}",Sha256::digest(text.as_bytes())
     protocol:u32,device:String,sequence:i64,nonce:String,parents:Vec<String>,changes:Vec<Change>,files:Vec<File>,
 }
 fn private(root:&Path)->PathBuf {root.join(".sync")}
+pub(crate) fn cached_object_path(root: &Path, target: &str, hash: &str) -> PathBuf {
+    private(root).join(target).join("objects").join(hash)
+}
 fn work(lib:&Library,p:&Profile)->Result<PathBuf> {let path=private(lib.root()).join(p.target_id());fs::create_dir_all(&path)?;Ok(path)}
 fn check_cancel(lib:&Library)->Result<()> {if lib.sync.cancel.load(Ordering::SeqCst) {Err(anyhow!("同步已取消"))}else{Ok(())}}
 fn phase(lib:&Library,value:&str){let mut state=lib.sync.state.lock().unwrap();state["phase"]=json!(value);}
 fn seen(conn:&Connection,target:&str,id:&str)->Result<bool>{Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM sync_seen WHERE target=? AND id=?)",params![target,id],|r|r.get(0))?)}
-fn record(lib:&Library,target:&str,id:&str,commit:&Commit)->Result<()> {
-    let conn=lib.conn();let tx=conn.unchecked_transaction()?;
-    for change in &commit.changes {tx.execute("INSERT INTO sync_base VALUES(?,?,?) ON CONFLICT(target,key) DO UPDATE SET value=excluded.value",params![target,change.key,change.value.to_string()])?;}
-    for file in &commit.files {tx.execute("INSERT INTO sync_blob_base VALUES(?,?,?,?) ON CONFLICT(target,path) DO UPDATE SET hash=excluded.hash,bytes=excluded.bytes",params![target,file.path,file.hash,file.bytes as i64])?;}
-    tx.execute("INSERT OR IGNORE INTO sync_seen VALUES(?,?,?,?)",params![target,id,commit.device,commit.sequence])?;tx.commit()?;Ok(())
+fn record(conn: &Connection, target: &str, id: &str, commit: &Commit, incoming: bool) -> Result<()> {
+    for change in &commit.changes {
+        let previous: Option<String> = conn.query_row("SELECT value FROM sync_base WHERE target=? AND key=?", params![target, change.key], |row| row.get(0)).optional()?;
+        let value = if let Some(previous) = previous.filter(|_| incoming) {
+            model::merge(&change.base, &serde_json::from_str(&previous)?, &change.value, false).0
+        } else {
+            change.value.clone()
+        };
+        conn.execute("INSERT INTO sync_base VALUES(?,?,?) ON CONFLICT(target,key) DO UPDATE SET value=excluded.value", params![target, change.key, value.to_string()])?;
+    }
+    for file in &commit.files {conn.execute("INSERT INTO sync_blob_base VALUES(?,?,?,?) ON CONFLICT(target,path) DO UPDATE SET hash=excluded.hash,bytes=excluded.bytes",params![target,file.path,file.hash,file.bytes as i64])?;}
+    conn.execute("INSERT OR IGNORE INTO sync_seen VALUES(?,?,?,?)",params![target,id,commit.device,commit.sequence])?;
+    Ok(())
+}
+
+pub fn is_running(lib: &Library) -> bool {
+    lib.sync.running.load(Ordering::SeqCst)
 }
 fn save_conflict(conn:&Connection,target:&str,commit:&str,key:&str,base:&Value,remote:&Value,paths:&[String])->Result<()> {
     let id=digest(&format!("{target}:{commit}:{key}"));
     conn.execute("INSERT OR IGNORE INTO sync_conflicts VALUES(?,?,?,?,?,?,?)",params![id,target,key,base.to_string(),remote.to_string(),json!(paths).to_string(),now_ms()])?;Ok(())
+}
+
+fn keep_valid_directory_tree(
+    conn: &Connection, target: &str, commit_id: &str, commit: &Commit,
+    before: &BTreeMap<String, Option<String>>,
+) -> Result<()> {
+    use crate::organization::{directory_parents, invalid_directory_path};
+    let moves: BTreeMap<_, _> = commit.changes.iter().filter(|change| change.value.is_object())
+        .filter_map(|change| change.key.strip_prefix("category:").map(|id| (id, change))).collect();
+    let mut parents = directory_parents(conn)?;
+    let mut reverted = BTreeSet::new();
+    while let Some((error, path)) = invalid_directory_path(&parents) {
+        let Some((id, change)) = path.iter().find_map(|id| {
+            let change = moves.get(id.as_str())?;
+            let previous = before.get(id).and_then(Option::as_ref);
+            let current = parents.get(id).and_then(Option::as_ref);
+            (current.is_some() && current != previous && !reverted.contains(id)).then_some((id, *change))
+        }) else { return Err(anyhow!("{error}")); };
+        let previous = before.get(id).cloned().flatten().filter(|parent| parents.contains_key(parent));
+        conn.execute("UPDATE categories SET parent_id=? WHERE id=?", params![previous,id])?;
+        parents.insert(id.clone(), previous);
+        reverted.insert(id.clone());
+
+        let conflict_id = digest(&format!("{target}:{commit_id}:{}", change.key));
+        save_conflict(conn, target, commit_id, &change.key, &change.base, &change.value, &["/parent_id".into()])?;
+        conn.execute("UPDATE sync_conflicts SET paths=json_insert(paths,'$[#]','/parent_id') WHERE id=?
+            AND NOT EXISTS (SELECT 1 FROM json_each(paths) WHERE value='/parent_id')", [&conflict_id])?;
+        for category in path {
+            conn.execute("INSERT OR IGNORE INTO sync_directory_conflicts VALUES(?,?)", params![conflict_id,category])?;
+        }
+    }
+    Ok(())
 }
 pub fn configure(lib:&Library,input:&Value)->Result<Value> {
     if lib.sync.running.load(Ordering::SeqCst){return Err(anyhow!("请等待当前同步结束"));}
@@ -81,18 +131,32 @@ pub fn status(lib:&Library)->Result<Value> {
     if let Some(p)=profile.as_ref(){state["conflicts"]=json!(lib.conn().query_row("SELECT COUNT(*) FROM sync_conflicts WHERE target=?",[p.target_id()],|r|r.get::<_,i64>(0))?);}
     Ok(state)
 }
-pub fn start(lib:&Arc<Library>,test:bool)->Result<Value> {
+pub fn start(lib: &Arc<Library>, test: bool, candidate: Option<&Value>) -> Result<Value> {
     let _maintenance=lib.maintenance.lock().unwrap();
-    let profile=lib.sync.profile.lock().unwrap().clone().ok_or_else(||anyhow!("请先配置云同步"))?;
+    let profile = match candidate {
+        Some(value) if test => {
+            let profile: Profile = serde_json::from_value(value.clone())?;
+            profile.validate()?;
+            profile
+        }
+        _ => lib.sync.profile.lock().unwrap().clone().ok_or_else(|| anyhow!("请先配置云同步"))?,
+    };
     if lib.sync.running.compare_exchange(false,true,Ordering::SeqCst,Ordering::SeqCst).is_err(){return Err(anyhow!("同步正在进行"));}
     lib.sync.cancel.store(false,Ordering::SeqCst);
     let id=Uuid::new_v4().to_string();*lib.sync.state.lock().unwrap()=json!({"id":id,"status":"running","phase":"连接云存储","started_at":now_ms()});
     let worker=Arc::clone(lib);
     if let Err(error)=thread::Builder::new().name("cloud-sync".into()).spawn(move||{
-        let result=if test {connection_test(&worker,&profile)} else {run(&worker,&profile)};
+        struct Running<'a>(&'a AtomicBool);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); }
+        }
+        let _running = Running(&worker.sync.running);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if test { connection_test(&worker, &profile) } else { run(&worker, &profile) }
+        })).unwrap_or_else(|_| Err(anyhow!("云同步异常中止，请重试")));
         let mut state=worker.sync.state.lock().unwrap();
         match result {Ok(report)=>{state["status"]=json!("completed");state["report"]=report;state["phase"]=json!(if test{"连接测试通过"}else{"同步完成"});},Err(error)=>{state["status"]=json!(if worker.sync.cancel.load(Ordering::SeqCst){"cancelled"}else{"failed"});state["error"]=json!(format!("{error:#}"));}}
-        state["finished_at"]=json!(now_ms());worker.sync.running.store(false,Ordering::SeqCst);
+        state["finished_at"]=json!(now_ms());
     }) {lib.sync.running.store(false,Ordering::SeqCst);return Err(error.into());}
     Ok(json!({"id":id}))
 }
@@ -106,15 +170,10 @@ fn connection_test(lib:&Library,p:&Profile)->Result<Value>{
     remote.run(&["deletefile".into(),remote.path(&name)],cancel)?;fs::remove_file(source)?;fs::remove_file(downloaded)?;Ok(json!({"read_write_verified":true}))
 }
 fn device(lib:&Library)->Result<String>{let path=private(lib.root()).join("device-id");if path.is_file(){return Ok(fs::read_to_string(path)?.trim().into());}fs::create_dir_all(private(lib.root()))?;let id=Uuid::new_v4().to_string();fs::write(path,&id)?;Ok(id)}
-fn checked_path(root:&Path,path:&str)->Result<PathBuf>{
+pub(crate) fn checked_path(root:&Path,path:&str)->Result<PathBuf>{
     if !model::safe_path(path){return Err(anyhow!("拒绝无效的同步文件路径"));}
     let mut current=root.to_path_buf();for component in Path::new(path).components(){current.push(component.as_os_str());if fs::symlink_metadata(&current).is_ok_and(|m|m.file_type().is_symlink()){return Err(anyhow!("同步文件不能通过符号链接指向库外"));}}
     Ok(current)
-}
-fn cached_hash(lib:&Library,path:&str)->Result<(String,u64)> {
-    let old:Option<(u64,String,String)>=lib.conn().query_row("SELECT bytes,modified,hash FROM sync_file_cache WHERE path=?",[path],|r|Ok((r.get::<_,i64>(0)? as u64,r.get(1)?,r.get(2)?))).optional()?;
-    let(hash,bytes,modified,changed)=inspect_file(lib.root(),path,old.as_ref())?;
-    if changed {save_cache(lib,&[(path.to_string(),bytes,modified,hash.clone())])?;}Ok((hash,bytes))
 }
 fn inspect_file(root:&Path,path:&str,known:Option<&(u64,String,String)>)->Result<(String,u64,String,bool)> {
     let full=checked_path(root,path)?;let meta=fs::metadata(&full)?;let modified=format!("{:?}",meta.modified()?);
@@ -167,11 +226,7 @@ fn normalize_external(lib:&Library)->Result<()> {
             // hash can be stale; never trust its presence, verify its bytes.
             if !dest.is_file() || sha256_file(&dest).ok().as_deref()!=Some(sha.as_str()) {
                 fs::create_dir_all(lib.root().join("files"))?;
-                let temporary=dest.with_file_name(format!(".sync-{}.tmp",Uuid::new_v4()));
-                fs::copy(source,&temporary)?;
-                if sha256_file(&temporary)?!=sha {let _=fs::remove_file(temporary);return Err(anyhow!("外链 PDF 在同步过程中发生变化，请重试"));}
-                #[cfg(windows)] if dest.exists(){fs::remove_file(&dest)?;}
-                fs::rename(temporary,&dest)?;
+                crate::library::copy_verified_pdf(lib.root(),source,&dest,&sha)?;
             }
             // WIDE-03: the version row and its page geometry describe the bytes
             // that were imported. A linked file may have been edited since (new
@@ -190,11 +245,7 @@ fn normalize_external(lib:&Library)->Result<()> {
                 tx.execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,lang,engine,model,created_at,source_version_id,page_map) SELECT ?,paper_id,kind,?,?,?,?,lang,engine,model,created_at,source_version_id,NULL FROM versions WHERE id=?",params![new_id,sha,rel,pages,bytes,id])?;
                 Library::index_coarse_text(&tx, &paper_id, &new_id, text.as_deref().unwrap_or_default())?;
                 let old_rel=crate::library::historical_pdf_path(&old_sha);
-                let old_managed=lib.root().join(format!("files/{old_sha}.pdf"));
-                let history=lib.root().join(&old_rel);
-                if !history.is_file() && sha256_file(&old_managed).ok().as_deref()==Some(old_sha.as_str()) {
-                    fs::copy(old_managed,history)?;
-                }
+                crate::library::preserve_historical_pdf(lib.root(),&old_sha,&lib.root().join(&old_rel))?;
                 tx.execute("UPDATE versions SET rel_path=? WHERE id=?",params![old_rel,id])?;
                 tx.execute("UPDATE zotero_files SET version_id=?,rel_path=?,status='copied' WHERE version_id=?",params![new_id,rel,id])?;
                 tx.execute("UPDATE papers SET digest_json=NULL,digest_version_id=NULL WHERE id=? AND digest_version_id=?",params![paper_id,id])?;
@@ -236,7 +287,8 @@ fn ensure_blob(remote:&Remote,folder:&Path,file:&File,cancel:&AtomicBool)->Resul
     let cache=folder.join("objects");fs::create_dir_all(&cache)?;let dest=cache.join(&file.hash);
     // R-03: a cached object is untrusted input; discard corrupted bytes instead
     // of materializing them into the library.
-    if dest.is_file() && !blob_is_intact(&dest,file) {let _=fs::remove_file(&dest);}
+    if blob_is_intact(&dest,file) {return Ok(dest);}
+    if dest.exists() {fs::remove_file(&dest)?;}
     if !dest.exists(){let tmp=cache.join(format!("{}.part",file.hash));remote.download(&format!("objects/{}/{}",&file.hash[..2],file.hash),&tmp,cancel)?;
         if fs::metadata(&tmp)?.len()!=file.bytes || sha256_file(&tmp)?!=file.hash {let _=fs::remove_file(tmp);return Err(anyhow!("远端附件校验失败，未覆盖本地文件"));}fs::rename(tmp,&dest)?;
     }Ok(dest)
@@ -244,8 +296,11 @@ fn ensure_blob(remote:&Remote,folder:&Path,file:&File,cancel:&AtomicBool)->Resul
 fn materialize(root:&Path,path:&str,blob:&Path)->Result<()> {
     let dest=checked_path(root,path)?;let parent=dest.parent().unwrap();fs::create_dir_all(parent)?;let temporary=parent.join(format!(".sync-{}.tmp",Uuid::new_v4()));
     fs::copy(blob,&temporary)?;
-    #[cfg(windows)] if dest.exists(){fs::remove_file(&dest)?;}
-    fs::rename(temporary,dest)?;Ok(())
+    if let Err(error) = fs::rename(&temporary, dest) {
+        let _ = fs::remove_file(temporary);
+        return Err(error.into());
+    }
+    Ok(())
 }
 /// Paths still owned by a row. Managed files are content-addressed, so a file
 /// without a referencing row is an orphan: the paper it belonged to was merged
@@ -288,51 +343,198 @@ fn cleanup_orphans(lib:&Library,target:&str)->Result<Vec<String>> {
             let full=checked_path(lib.root(),&path)?;
             let young=fs::metadata(&full).ok().and_then(|meta|meta.modified().ok()).and_then(|time|time.elapsed().ok()).is_some_and(|age|age<Duration::from_secs(60));
             if young && !recorded.contains(&path){continue;}
-            if fs::remove_file(&full).is_ok(){removed.push(path);}
+            if fs::remove_file(&full).is_ok() {
+                lib.conn().execute("DELETE FROM sync_blob_base WHERE path=?", [&path])?;
+                removed.push(path);
+            }
         }
     }
     Ok(removed)
 }
-fn pull_file(lib:&Library,p:&Profile,remote:&Remote,folder:&Path,id:&str,file:&File)->Result<()> {
-    let blob=ensure_blob(remote,folder,file,&lib.sync.cancel)?;let target=p.target_id();let dest=checked_path(lib.root(),&file.path)?;
-    let local=if dest.exists(){let(h,b)=cached_hash(lib,&file.path)?;json!({"hash":h,"bytes":b})}else{Value::Null};
-    let baseline=lib.conn().query_row("SELECT hash,bytes FROM sync_blob_base WHERE target=? AND path=?",params![target,file.path],|r|Ok(json!({"hash":r.get::<_,String>(0)?,"bytes":r.get::<_,i64>(1)?}))).optional()?.unwrap_or(Value::Null);
-    let incoming=json!({"hash":file.hash,"bytes":file.bytes});
-    if local==incoming {return Ok(());}
-    if !local.is_null() && local!=baseline {
-        save_conflict(&lib.conn(),&target,id,&format!("file:{}",file.path),&baseline,&incoming,&[file.path.clone()])?;
-    }else{materialize(lib.root(),&file.path,&blob)?;}
+
+/// Downloaded objects can be fetched again. Keep the ones backing local files
+/// or an unresolved conflict, including conflicts that must resolve offline.
+fn cleanup_download_cache(lib: &Library, target: &str, folder: &Path) -> Result<usize> {
+    let directory = folder.join("objects");
+    if !directory.is_dir() { return Ok(0); }
+    let mut keep = BTreeSet::new();
+    let cached_paths = {
+        let conn = lib.conn();
+        let mut conflicts = conn.prepare("SELECT remote FROM sync_conflicts WHERE target=? AND key LIKE 'file:%'")?;
+        let rows = conflicts.query_map([target], |row| row.get::<_,String>(0))?;
+        for row in rows {
+            let remote: Value = serde_json::from_str(&row?)?;
+            if let Some(hash) = remote["hash"].as_str() { keep.insert(hash.to_string()); }
+        }
+        let mut paths = conn.prepare("SELECT path,hash FROM sync_blob_base WHERE target=?")?;
+        let rows = paths.query_map([target], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (path, hash) in cached_paths {
+        if model::safe_path(&path) && lib.root().join(path).is_file() { keep.insert(hash); }
+    }
+    let mut cleaned = 0;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(hash) = name.to_str() else { continue };
+        if hash.len()==64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && !keep.contains(hash) && entry.file_type()?.is_file() && fs::remove_file(entry.path()).is_ok() {
+            cleaned += 1;
+        }
+    }
+    Ok(cleaned)
+}
+#[derive(Default)]
+struct PulledFiles {
+    replacements: Vec<(PathBuf, Option<PathBuf>)>,
+    committed: bool,
+}
+
+impl PulledFiles {
+    fn install(&mut self, root: &Path, path: &str, blob: &Path) -> Result<()> {
+        let dest = checked_path(root, path)?;
+        let previous = if dest.is_file() {
+            let parent = dest.parent().ok_or_else(|| anyhow!("无效文件路径"))?;
+            let backup = parent.join(format!(".sync-{}.tmp", Uuid::new_v4()));
+            if fs::hard_link(&dest, &backup).is_err() {
+                fs::copy(&dest, &backup)?;
+            }
+            Some(backup)
+        } else { None };
+        if let Err(error) = materialize(root, path, blob) {
+            if let Some(backup) = previous { let _ = fs::remove_file(backup); }
+            return Err(error);
+        }
+        self.replacements.push((dest, previous));
+        Ok(())
+    }
+}
+
+impl Drop for PulledFiles {
+    fn drop(&mut self) {
+        for (dest, previous) in self.replacements.drain(..).rev() {
+            match (self.committed, previous) {
+                (true, Some(backup)) => { let _ = fs::remove_file(backup); }
+                (false, Some(backup)) => { let _ = fs::rename(backup, dest); }
+                (false, None) => { let _ = fs::remove_file(dest); }
+                (true, None) => {}
+            }
+        }
+    }
+}
+
+fn install_remote_file(
+    conn: &Connection, root: &Path, target: &str, id: &str, file: &File, blob: &Path, files: &mut PulledFiles,
+) -> Result<()> {
+    let dest = checked_path(root, &file.path)?;
+    let local = if dest.is_file() {
+        json!({"hash":sha256_file(&dest)?,"bytes":fs::metadata(&dest)?.len()})
+    } else { Value::Null };
+    let incoming = json!({"hash":file.hash,"bytes":file.bytes});
+    if local == incoming { return Ok(()); }
+    let baseline = conn.query_row(
+        "SELECT hash,bytes FROM sync_blob_base WHERE target=? AND path=?", params![target, file.path],
+        |row| Ok(json!({"hash":row.get::<_,String>(0)?,"bytes":row.get::<_,i64>(1)?})),
+    ).optional()?.unwrap_or(Value::Null);
+    if !local.is_null() && local != baseline {
+        save_conflict(conn, target, id, &format!("file:{}", file.path), &baseline, &incoming, &[file.path.clone()])?;
+    } else {
+        files.install(root, &file.path, blob)?;
+    }
     Ok(())
 }
+
+// Per-document replacement can delete a moved attachment's blocks before
+// its new owner is applied. Stage matching blocks inside the pull transaction
+// so the receiver keeps PDF text and local OCR regardless of document order.
+fn stage_moved_pdf_blocks(conn: &Connection, commit: &Commit) -> Result<()> {
+    let versions: Vec<_> = commit.changes.iter()
+        .filter_map(|change| change.value["versions"].as_object())
+        .flat_map(|versions| versions.values())
+        .map(|version| [&version["id"], &version["paper_id"], &version["sha256"], &version["page_map"]])
+        .collect();
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS sync_moved_pdf_blocks AS
+        SELECT b.*,v.sha256,v.page_map FROM blocks b JOIN versions v ON 0", [])?;
+    if !versions.is_empty() {
+        // Match the content and page layout of the old and new version. The
+        // remote snapshot itself contains no local block or OCR text.
+        conn.execute("INSERT INTO temp.sync_moved_pdf_blocks
+            SELECT b.*,v.sha256,v.page_map FROM json_each(?) incoming
+            JOIN versions v ON v.id=json_extract(incoming.value,'$[0]')
+            JOIN blocks b ON b.version_id=v.id AND b.paper_id=v.paper_id
+            WHERE v.paper_id<>json_extract(incoming.value,'$[1]')
+              AND v.sha256=json_extract(incoming.value,'$[2]')
+              AND v.page_map IS json_extract(incoming.value,'$[3]')",
+            [serde_json::to_string(&versions)?])?;
+    }
+    Ok(())
+}
+
+fn restore_moved_pdf_blocks(conn: &Connection) -> Result<()> {
+    conn.execute("INSERT OR IGNORE INTO blocks(id,paper_id,version_id,page,block_index,kind,bbox,text)
+        SELECT b.id,v.paper_id,b.version_id,b.page,b.block_index,b.kind,b.bbox,b.text
+        FROM temp.sync_moved_pdf_blocks b JOIN versions v ON v.id=b.version_id
+        WHERE v.sha256=b.sha256 AND v.page_map IS b.page_map
+          AND (v.translation_coverage IS NULL OR b.page IN (SELECT value FROM json_each(v.translation_coverage)))", [])?;
+    conn.execute("DROP TABLE temp.sync_moved_pdf_blocks", [])?;
+    Ok(())
+}
+
 fn pull_commit(lib:&Library,p:&Profile,remote:&Remote,folder:&Path,id:&str,commit:&Commit)->Result<()> {
     if commit.protocol!=1 || commit.device.is_empty() {return Err(anyhow!("不支持的云同步版本"));}
     for change in &commit.changes {model::validate(&change.key,&change.value)?;model::validate(&change.key,&change.base)?;}
     phase(lib,"下载与校验附件");
-    for file in &commit.files {check_cancel(lib)?;pull_file(lib,p,remote,folder,id,file)?;}
+    let mut blobs = Vec::with_capacity(commit.files.len());
+    for file in &commit.files {
+        check_cancel(lib)?;
+        blobs.push((file, ensure_blob(remote, folder, file, &lib.sync.cancel)?));
+    }
     phase(lib,"合并论文和笔记");let target=p.target_id();
     // Taxonomy precedes papers, preserving foreign-key membership references.
     let mut changes=commit.changes.iter().collect::<Vec<_>>();changes.sort_by_key(|c|(c.key.starts_with("paper:"),c.key.clone()));
     // Apply all directory moves atomically: two valid coordinated moves may
     // temporarily form a cycle if their rows are split across batches.
-    {
-        let conn=lib.conn();let tx=conn.unchecked_transaction()?;
-        for change in changes.iter().filter(|c|c.key.starts_with("category:")) {
-            let local=model::load(&tx,&change.key)?;let(merged,paths)=model::merge(&change.base,&local,&change.value,false);
-            if merged!=local{model::apply(&tx,&change.key,&merged)?;}
-            if !paths.is_empty(){save_conflict(&tx,&target,id,&change.key,&change.base,&change.value,&paths)?;}
-        }
-        crate::organization::validate_tree(&tx)?;tx.commit()?;
+    let _maintenance = lib.maintenance.lock().unwrap();
+    let mut installed = PulledFiles::default();
+    let conn = lib.conn();
+    let tx = conn.unchecked_transaction()?;
+    stage_moved_pdf_blocks(&tx, commit)?;
+    let directory_moves = changes.iter().any(|change| change.key.starts_with("category:"));
+    let before = directory_moves.then(|| crate::organization::directory_parents(&tx)).transpose()?;
+    // A merge can move versions and annotations before the old paper is
+    // deleted. Compare deletions against their pre-commit state so an earlier
+    // upsert's ownership changes do not look like a concurrent edit.
+    let mut paper_deletions = BTreeMap::new();
+    for change in changes.iter().filter(|change| change.key.starts_with("paper:") && change.value.is_null()) {
+        check_cancel(lib)?;
+        let local = model::load(&tx, &change.key)?;
+        let (merged, paths) = model::merge(&change.base, &local, &change.value, false);
+        paper_deletions.insert(&change.key, (merged != local, merged, paths));
     }
-    changes.retain(|c|!c.key.starts_with("category:"));
-    for group in changes.chunks(50) {
-        check_cancel(lib)?;let conn=lib.conn();let tx=conn.unchecked_transaction()?;
-        for change in group {
-            let local=model::load(&tx,&change.key)?;let(merged,paths)=model::merge(&change.base,&local,&change.value,false);
-            if merged!=local {model::apply(&tx,&change.key,&merged)?;}
-            if !paths.is_empty(){save_conflict(&tx,&target,id,&change.key,&change.base,&change.value,&paths)?;}
-        }tx.commit()?;
+    for change in changes {
+        check_cancel(lib)?;
+        let (changed, merged, paths) = if let Some(paper) = paper_deletions.remove(&change.key) {
+            paper
+        } else {
+            let local = model::load(&tx, &change.key)?;
+            let (merged, paths) = model::merge(&change.base, &local, &change.value, false);
+            (merged != local, merged, paths)
+        };
+        if changed { model::apply(&tx, &change.key, &merged)?; }
+        if !paths.is_empty() { save_conflict(&tx, &target, id, &change.key, &change.base, &change.value, &paths)?; }
     }
-    record(lib,&target,id,commit)
+    if let Some(before) = &before { keep_valid_directory_tree(&tx, &target, id, commit, before)?; }
+    restore_moved_pdf_blocks(&tx)?;
+    for (file, blob) in blobs {
+        check_cancel(lib)?;
+        install_remote_file(&tx, lib.root(), &target, id, file, &blob, &mut installed)?;
+    }
+    check_cancel(lib)?;
+    record(&tx, &target, id, commit, true)?;
+    tx.commit()?;
+    installed.committed = true;
+    Ok(())
 }
 fn publish(lib:&Library,p:&Profile,remote:&Remote,folder:&Path,path:&Path)->Result<()> {
     let bytes=fs::read(path)?;let commit:Commit=serde_json::from_slice(&bytes)?;
@@ -345,10 +547,70 @@ fn publish(lib:&Library,p:&Profile,remote:&Remote,folder:&Path,path:&Path)->Resu
     }
     if folder.join("upload-objects").exists(){phase(lib,"增量上传附件");remote.copy(&folder.join("upload-objects"),"objects",&lib.sync.cancel)?;}
     phase(lib,"发布元数据提交");remote.mkdir(&format!("commits/{}/{group}",commit.device),&lib.sync.cancel)?;
-    remote.upload(path,&format!("commits/{id}"),&lib.sync.cancel)?;
-    record(lib,&p.target_id(),&id,&commit)?;fs::remove_file(path)?;
+    let key = format!("commits/{id}");
+    if let Err(error) = remote.upload(path, &key, &lib.sync.cancel) {
+        let prior = folder.join("published-commit.tmp");
+        let matches = remote.download(&key, &prior, &lib.sync.cancel).is_ok()
+            && fs::read(&prior).is_ok_and(|previous| previous == bytes);
+        let _ = fs::remove_file(prior);
+        if !matches { return Err(error); }
+    }
+    {
+        let conn = lib.conn();
+        let tx = conn.unchecked_transaction()?;
+        record(&tx, &p.target_id(), &id, &commit, false)?;
+        tx.commit()?;
+    }
+    fs::remove_file(path)?;
     if folder.join("upload-objects").exists(){fs::remove_dir_all(folder.join("upload-objects"))?;}Ok(())
 }
+
+fn index_synced_pdfs(lib: &Library, target: &str) -> Result<(usize, usize, usize)> {
+    let candidates = {
+        let conn = lib.conn();
+        conn.execute("DELETE FROM local_pdf_text_index WHERE version_id NOT IN (SELECT id FROM versions)", [])?;
+        let mut query = conn.prepare("SELECT v.id,v.paper_id,v.rel_path,v.sha256,v.page_map,v.bytes
+            FROM sync_blob_base b JOIN versions v ON v.rel_path=b.path AND v.sha256=b.hash
+            JOIN papers p ON p.id=v.paper_id AND p.deleted_at IS NULL
+            WHERE b.target=? AND NOT EXISTS (SELECT 1 FROM local_pdf_text_index i WHERE i.version_id=v.id AND i.sha256=v.sha256)
+            ORDER BY v.created_at,v.id")?;
+        let rows = query.query_map([target], |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?,
+            row.get::<_,String>(2)?, row.get::<_,String>(3)?, row.get::<_,Option<String>>(4)?, row.get::<_,u64>(5)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let total = candidates.len();
+    let (mut indexed, mut needs_ocr, mut failed) = (0, 0, 0);
+    for (index, (version, paper, path, hash, page_map, size)) in candidates.into_iter().enumerate() {
+        check_cancel(lib)?;
+        phase(lib, &format!("正在建立正文索引 {}/{total}", index + 1));
+        let attempt = (|| -> Result<Option<bool>> {
+            let full = checked_path(lib.root(), &path)?;
+            let expected = File { path, hash, bytes: size };
+            anyhow::ensure!(blob_is_intact(&full, &expected), "附件缺失或内容不匹配");
+            // PDF extraction runs outside the database and maintenance locks.
+            let (_, text) = crate::pdfmeta::inspect(&full)?;
+            check_cancel(lib)?;
+            anyhow::ensure!(blob_is_intact(&full, &expected), "附件在索引期间发生变化");
+            let page_map_parsed: Option<Vec<i64>> = page_map.as_deref().map(serde_json::from_str).transpose()?;
+            let conn = lib.conn();
+            let tx = conn.unchecked_transaction()?;
+            let unchanged: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM versions WHERE id=? AND paper_id=? AND sha256=? AND rel_path=? AND page_map IS ?)",
+                params![version,paper,expected.hash,expected.path,page_map], |row| row.get(0))?;
+            if !unchanged { return Ok(None); }
+            let searchable = Library::index_pdf_pages(&tx, &paper, &version, &text, page_map_parsed.as_deref(), true)?;
+            tx.commit()?;
+            Ok(Some(searchable))
+        })();
+        check_cancel(lib)?;
+        match attempt {
+            Ok(Some(true)) => indexed += 1,
+            Ok(Some(false)) => needs_ocr += 1,
+            Ok(None) | Err(_) => failed += 1,
+        }
+    }
+    Ok((indexed, needs_ocr, failed))
+}
+
 fn run(lib:&Library,p:&Profile)->Result<Value> {
     let folder=work(lib,p)?;let target=p.target_id();let remote=Remote::new(p,&folder)?;let device=device(lib)?;let cancel=&lib.sync.cancel;
     remote.mkdir("commits",cancel)?;remote.mkdir("objects",cancel)?;
@@ -357,13 +619,25 @@ fn run(lib:&Library,p:&Profile)->Result<Value> {
     let mut queued=fs::read_dir(&outbox)?.map(|e|e.map(|e|e.path())).collect::<std::io::Result<Vec<_>>>()?;queued.sort();
     for path in queued.into_iter().filter(|p|p.extension().is_some_and(|s|s=="json")){publish(lib,p,&remote,&folder,&path)?;}
     phase(lib,"检查远端变更");let names=remote.list("commits",cancel)?;let inbox=folder.join("inbox");fs::create_dir_all(&inbox)?;
+    for entry in fs::read_dir(&inbox)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit()) && entry.file_type()?.is_file() {
+            fs::remove_file(entry.path())?;
+        }
+    }
     let mut commits=BTreeMap::<String,Commit>::new();
     for id in names {
         check_cancel(lib)?;
         if id.split('/').count()!=3 || !id.ends_with(".json") || id.contains("..") || id.contains('\\'){return Err(anyhow!("无效的远端提交路径"));}
         if seen(&lib.conn(),&target,&id)?{continue;}
-        let file=inbox.join(digest(&id));remote.download(&format!("commits/{id}"),&file,cancel)?;
-        let bytes=fs::read(&file)?;let hash=id.rsplit('-').next().unwrap().trim_end_matches(".json");
+        let file = inbox.join(digest(&id));
+        let bytes = remote.download(&format!("commits/{id}"), &file, cancel).and_then(|()| Ok(fs::read(&file)?));
+        let cleanup = fs::remove_file(&file);
+        let bytes = bytes?;
+        cleanup?;
+        let hash=id.rsplit('-').next().unwrap().trim_end_matches(".json");
         if digest(std::str::from_utf8(&bytes)?)!=hash{return Err(anyhow!("远端元数据提交校验失败"));}
         let commit:Commit=serde_json::from_slice(&bytes)?;
         if commit.sequence<1 || !id.starts_with(&format!("{}/{:08}/{:020}-",commit.device,(commit.sequence-1)/512,commit.sequence)){return Err(anyhow!("远端提交标识不一致"));}
@@ -384,6 +658,7 @@ fn run(lib:&Library,p:&Profile)->Result<Value> {
         phase(lib,"准备本地变更");normalize_external(lib)?;verify_managed_sources(lib)?;check_cancel(lib)?;
         cleaned
     };
+    let (indexed_documents, index_needs_ocr, index_failed) = index_synced_pdfs(lib, &target)?;
     // A separate read transaction gives a coherent WAL view without copying
     // the DB or holding the UI connection's mutex throughout export.
     let source=Connection::open_with_flags(lib.root().join("library.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -409,7 +684,10 @@ fn run(lib:&Library,p:&Profile)->Result<Value> {
             let mut stmt=source.prepare("SELECT key,value FROM sync_base WHERE target=? AND key IN (SELECT value FROM json_each(?))")?;
             let rows=stmt.query_map(params![target,json!(docs.keys().collect::<Vec<_>>()).to_string()],read)?.collect::<rusqlite::Result<BTreeMap<_,_>>>()?;rows
         }else{let mut stmt=source.prepare("SELECT key,value FROM sync_base WHERE target=?")?;let rows=stmt.query_map([&target],read)?.collect::<rusqlite::Result<BTreeMap<_,_>>>()?;rows};
-        let mut stmt=source.prepare("SELECT DISTINCT key FROM sync_conflicts WHERE target=?")?;
+        // Related local moves would recreate the cycle on the peer. Publish
+        // the decisions together once the structural conflict is resolved.
+        let mut stmt=source.prepare("SELECT key FROM sync_conflicts WHERE target=?1 UNION
+            SELECT 'category:'||d.category_id FROM sync_directory_conflicts d JOIN sync_conflicts c ON c.id=d.conflict_id WHERE c.target=?1")?;
         let blocked=stmt.query_map([&target],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
         let keys=if incremental {docs.keys().cloned().collect::<BTreeSet<_>>()}else{baseline.keys().cloned().chain(docs.keys().cloned()).collect()};
         for key in keys {let value=docs.get(&key).cloned().unwrap_or(Value::Null);if blocked.contains(&key){continue;}
@@ -447,7 +725,8 @@ fn run(lib:&Library,p:&Profile)->Result<Value> {
         publish(lib,p,&remote,&folder,&path)?;pushed=1;
     }
     lib.conn().execute("INSERT INTO sync_export_revision VALUES(?,?) ON CONFLICT(target) DO UPDATE SET value=excluded.value",params![target,revision])?;
-    Ok(json!({"pulled":pulled,"pushed":pushed,"changed_documents":count_changes,"uploaded_files":count_files,"cleaned_files":cleaned.len(),"metadata_scanned":metadata_scanned,"metadata_candidates":metadata_candidates}))
+    let cleaned_cache_objects=cleanup_download_cache(lib,&target,&folder)?;
+    Ok(json!({"pulled":pulled,"pushed":pushed,"changed_documents":count_changes,"uploaded_files":count_files,"cleaned_files":cleaned.len(),"cleaned_cache_objects":cleaned_cache_objects,"metadata_scanned":metadata_scanned,"metadata_candidates":metadata_candidates,"indexed_documents":indexed_documents,"index_needs_ocr":index_needs_ocr,"index_failed":index_failed}))
 }
 
 pub fn conflicts(lib:&Library)->Result<Value> {
@@ -457,9 +736,47 @@ pub fn conflicts(lib:&Library)->Result<Value> {
     let mut out=vec![];
     for (id,key,base,remote,paths,created) in rows {
         let local=if key.starts_with("file:"){json!({"file":key.trim_start_matches("file:")})}else{model::load(&conn,&key)?};
-        out.push(json!({"id":id,"key":key,"local":local,"remote":serde_json::from_str::<Value>(&remote)?,"base":serde_json::from_str::<Value>(&base)?,"paths":serde_json::from_str::<Value>(&paths)?,"created_at":created}));
+        let remote: Value = serde_json::from_str(&remote)?;
+        let mut conflict = json!({"id":id,"key":key,"local":local,"remote":remote,"base":serde_json::from_str::<Value>(&base)?,"paths":serde_json::from_str::<Value>(&paths)?,"created_at":created});
+        let structural: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sync_directory_conflicts WHERE conflict_id=?)", [&id], |row| row.get(0))?;
+        if structural {
+            let parent_name = |document: &Value| -> Result<String> {
+                let Some(parent) = document["parent_id"].as_str() else { return Ok("顶层目录".into()); };
+                Ok(conn.query_row("SELECT name FROM categories WHERE id=?", [parent], |row| row.get(0)).optional()?.unwrap_or_else(|| parent.to_string()))
+            };
+            conflict["directory"] = json!({"local_parent":parent_name(&local)?,"remote_parent":parent_name(&remote)?});
+        }
+        out.push(conflict);
     }Ok(json!(out))
 }
+
+fn adopt_remote_directory_tree(conn: &Connection, target: &str, preferred: &str, related: &[String]) -> Result<()> {
+    use crate::organization::{directory_parents, invalid_directory_path};
+    let mut parents = directory_parents(conn)?;
+    let mut adjusted = BTreeSet::new();
+    while let Some((error, path)) = invalid_directory_path(&parents) {
+        let mut adjustment = None;
+        for id in path.iter().filter(|id| id.as_str() != preferred && related.contains(id) && !adjusted.contains(*id)) {
+            let cloud: Option<String> = conn.query_row("SELECT value FROM sync_base WHERE target=? AND key=?", params![target,format!("category:{id}")], |row| row.get(0)).optional()?;
+            let parent = cloud.as_deref().map(serde_json::from_str::<Value>).transpose()?
+                .and_then(|row| row["parent_id"].as_str().map(str::to_string));
+            if parents.get(id).and_then(Option::as_ref) != parent.as_ref() {
+                adjustment = Some((id.clone(), parent.filter(|parent| parents.contains_key(parent) && !path.contains(parent))));
+                break;
+            }
+        }
+        // A peer can already know both independently valid moves. In that case
+        // there is no earlier cloud parent to restore, so lift a related edge.
+        let adjustment = adjustment.or_else(|| path.iter().find(|id| id.as_str() != preferred && related.contains(id)
+            && !adjusted.contains(*id) && parents.get(*id).is_some_and(Option::is_some)).map(|id| (id.clone(), None)));
+        let Some((id, parent)) = adjustment else { return Err(anyhow!("{error}")); };
+        conn.execute("UPDATE categories SET parent_id=? WHERE id=?", params![parent,id])?;
+        parents.insert(id.clone(), parent);
+        adjusted.insert(id);
+    }
+    Ok(())
+}
+
 pub fn resolve(lib:&Library,id:&str,choice:&str)->Result<Value> {
     let _maintenance=lib.maintenance.lock().unwrap();
     if lib.sync.running.load(Ordering::SeqCst){return Err(anyhow!("请等待当前同步结束后处理冲突"));}
@@ -474,21 +791,41 @@ pub fn resolve(lib:&Library,id:&str,choice:&str)->Result<Value> {
             let bytes=incoming["bytes"].as_u64().ok_or_else(||anyhow!("无效的冲突文件大小"))?;
             let folder=work(lib,&profile)?;
             let file=File{path:path.to_string(),hash:hash.to_string(),bytes};
-            let cached=folder.join("objects").join(hash);
-            let blob=if cached.is_file(){cached}else{
+            let cached=cached_object_path(lib.root(),&target,hash);
+            let blob=if blob_is_intact(&cached,&file){cached}else{
                 let remote=Remote::new(&profile,&folder)?;
                 ensure_blob(&remote,&folder,&file,&AtomicBool::new(false))?
             };
             if sha256_file(&blob)?!=hash{return Err(anyhow!("冲突文件校验失败"));}
             materialize(lib.root(),path,&blob)?;
-        }else{let conn=lib.conn();let tx=conn.unchecked_transaction()?;let current=model::load(&tx,&key)?;let(value,_)=model::merge(&base,&current,&incoming,true);model::apply(&tx,&key,&value)?;crate::organization::validate_tree(&tx)?;tx.commit()?;}
+        }
     }
     let conn=lib.conn();let tx=conn.unchecked_transaction()?;
+    let related = {
+        let mut stmt = tx.prepare("SELECT category_id FROM sync_directory_conflicts WHERE conflict_id=? ORDER BY category_id")?;
+        let rows = stmt.query_map([id], |row| row.get::<_,String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if choice == "remote" && !key.starts_with("file:") {
+        let current = model::load(&tx, &key)?;
+        let (mut value, _) = model::merge(&base, &current, &incoming, true);
+        if let Some(category_id) = key.strip_prefix("category:").filter(|_| !related.is_empty() && value.is_object()) {
+            value["parent_id"] = incoming["parent_id"].clone();
+            model::apply(&tx, &key, &value)?;
+            adopt_remote_directory_tree(&tx, &target, category_id, &related)?;
+        } else {
+            model::apply(&tx, &key, &value)?;
+            crate::organization::validate_tree(&tx)?;
+        }
+    }
     tx.execute("DELETE FROM sync_conflicts WHERE id=? AND target=?",params![id,target])?;
     // Keeping the local value changes no paper row, but must still schedule
     // its previously suppressed outbound change after the conflict is cleared.
     tx.execute("UPDATE sync_revision SET value=value+1 WHERE id=1",[])?;
     if !key.starts_with("file:"){tx.execute("INSERT OR REPLACE INTO sync_dirty SELECT ?,value FROM sync_revision WHERE id=1",[key])?;}
+    for category in related {
+        tx.execute("INSERT OR REPLACE INTO sync_dirty SELECT ?,value FROM sync_revision WHERE id=1", [format!("category:{category}")])?;
+    }
     tx.commit()?;Ok(json!({"ok":true}))
 }
 
@@ -577,7 +914,6 @@ mod tests {
         let figure=b"png-bytes".to_vec();
         fs::write(storage.join("assets").join("figure.png"),&figure).unwrap();
         let html=storage.join("snapshot.html");
-        let sha=sha256_file(&html).unwrap();
         {
             let conn=lib.conn();
             conn.execute("INSERT INTO papers(id,title,authors,imported_at,updated_at) VALUES('p','Snapshot','',0,0)",[]).unwrap();

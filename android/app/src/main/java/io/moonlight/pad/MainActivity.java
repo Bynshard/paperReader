@@ -17,26 +17,38 @@ import android.util.Base64;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.view.View;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.JsPromptResult;
 import android.webkit.JsResult;
 import android.webkit.WebChromeClient;
+import android.webkit.RenderProcessGoneDetail;
+import android.webkit.ValueCallback;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.EditText;
+import android.widget.Button;
+import android.widget.LinearLayout;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 
 import java.io.ByteArrayOutputStream;
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -138,10 +150,9 @@ public class MainActivity extends Activity {
 
     private SharedPreferences prefs;
     private WebView web;
-    /** One outstanding blob write; the token keeps stale/foreign pages out. */
-    private volatile String blobToken;
-    private String pendingBlobName = "";
-    private String pendingBlobMime = "application/octet-stream";
+    private ValueCallback<Uri[]> fileChooser;
+    private static final int REQUEST_FILES = 203;
+    private final PendingBlobDownloads blobDownloads = new PendingBlobDownloads();
     /** Filename hinted by the anchor wrapper when a `data:` click is not rewritten. */
     private volatile String pendingDataName = "";
     /** Dedupe key for one `data:` export seen by both hooks within a moment. */
@@ -152,9 +163,33 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-        web = new WebView(this);
-        setContentView(web, new FrameLayout.LayoutParams(
+        openWebView(state);
+    }
+
+    private void showMainView(View content) {
+        FrameLayout frame = new FrameLayout(this);
+        frame.addView(content, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            frame.setOnApplyWindowInsetsListener((view, insets) -> {
+                android.graphics.Insets safe = insets.getInsets(WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                view.setPadding(safe.left, safe.top, safe.right, safe.bottom);
+                return WindowInsets.CONSUMED;
+            });
+        }
+        setContentView(frame);
+        frame.requestApplyInsets();
+    }
+
+    private void openWebView(Bundle state) {
+        blobDownloads.clear();
+        if (web != null) {
+            if (web.getParent() instanceof ViewGroup) ((ViewGroup) web.getParent()).removeView(web);
+            web.destroy();
+        }
+        web = new WebView(this);
+        showMainView(web);
 
         WebSettings settings = web.getSettings();
         settings.setJavaScriptEnabled(true);
@@ -175,6 +210,27 @@ public class MainActivity extends Activity {
 
         web.setWebViewClient(new WebViewClient() {
             @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request.isForMainFrame()) {
+                    view.stopLoading();
+                    view.loadDataWithBaseURL(null, "<html><body></body></html>", "text/html", "UTF-8", null);
+                    showConnectionError("无法连接桌面端，请检查网络或修改配对地址");
+                }
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                if (web == view) {
+                    blobDownloads.clear();
+                    web = null;
+                    showConnectionError("阅读页面已关闭，请重新加载");
+                }
+                if (view.getParent() instanceof ViewGroup) ((ViewGroup) view.getParent()).removeView(view);
+                view.destroy();
+                return true;
+            }
+
+            @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
                 super.onPageStarted(view, url, favicon);
                 // Inject into the new document before its own scripts execute.
@@ -190,7 +246,7 @@ public class MainActivity extends Activity {
 
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                return openOrKeep(request.getUrl());
+                return request.isForMainFrame() ? openOrKeep(request.getUrl()) : !isPairingOrigin(request.getUrl());
             }
 
             @Override
@@ -204,7 +260,10 @@ public class MainActivity extends Activity {
                 if ("http".equals(scheme) || "https".equals(scheme)) {
                     // Same-origin LAN pages stay in the app; external links open
                     // in the user's browser instead of replacing the library.
-                    if (isPairingOrigin(uri)) return false;
+                    if (isPairingOrigin(uri)) {
+                        if (isPdfExport(uri)) { downloadPdf(uri, null); return true; }
+                        return false;
+                    }
                     try {
                         startActivity(new Intent(Intent.ACTION_VIEW, uri));
                     } catch (Exception ignored) {
@@ -230,6 +289,20 @@ public class MainActivity extends Activity {
         });
 
         web.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+                if (fileChooser != null) fileChooser.onReceiveValue(null);
+                fileChooser = callback;
+                try {
+                    startActivityForResult(params.createIntent(), REQUEST_FILES);
+                } catch (RuntimeException error) {
+                    fileChooser = null;
+                    callback.onReceiveValue(null);
+                    toast("无法打开文件选择器");
+                }
+                return true;
+            }
+
             @Override
             public boolean onJsAlert(WebView view, String url, String message, JsResult result) {
                 new AlertDialog.Builder(MainActivity.this)
@@ -279,9 +352,10 @@ public class MainActivity extends Activity {
                 downloadDataUrl(url, contentDisposition, mimeType);
                 return;
             }
-            try {
-                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
-            } catch (Exception ignored) {
+            Uri uri = Uri.parse(url);
+            if (isPdfExport(uri)) {
+                downloadPdf(uri, contentDisposition);
+            } else {
                 toast("当前系统无法下载该文件，请使用桌面端导出");
             }
         });
@@ -294,6 +368,70 @@ public class MainActivity extends Activity {
             if (saved.isEmpty()) askForUrl();
             else web.loadUrl(saved);
         }
+    }
+
+    private void showConnectionError(String message) {
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.VERTICAL);
+        android.widget.TextView notice = new android.widget.TextView(this);
+        notice.setText(message);
+        actions.addView(notice);
+        Button retry = new Button(this);
+        retry.setText("重新加载");
+        retry.setOnClickListener(view -> openWebView(null));
+        actions.addView(retry);
+        Button pair = new Button(this);
+        pair.setText("修改配对地址");
+        pair.setOnClickListener(view -> askForUrl());
+        actions.addView(pair);
+        showMainView(actions);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQUEST_FILES || fileChooser == null) return;
+        ValueCallback<Uri[]> callback = fileChooser;
+        fileChooser = null;
+        callback.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data));
+    }
+
+    private boolean isPdfExport(Uri uri) {
+        String path = uri.getPath();
+        return isPairingOrigin(uri) && path != null && path.startsWith("/api/pdf/")
+                && uri.getQueryParameter("download") != null;
+    }
+
+    private void downloadPdf(Uri uri, String contentDisposition) {
+        if (!ensureStoragePermission()) return;
+        String token = uri.getQueryParameter("token");
+        if (token == null || !token.matches("(?i)[0-9a-f]{32}")) {
+            toast("配对已失效，请重新连接后导出");
+            return;
+        }
+        Uri endpoint = uri.buildUpon().clearQuery().build();
+        String name = uri.getQueryParameter("download");
+        if (name == null || name.isEmpty()) name = filenameFromDisposition(contentDisposition);
+        final String filename = sanitizeName(name, "application/pdf");
+        new Thread(() -> {
+            HttpURLConnection connection = null;
+            try {
+                connection = (HttpURLConnection) new URL(endpoint.toString()).openConnection();
+                connection.setInstanceFollowRedirects(false);
+                connection.setConnectTimeout(10_000);
+                connection.setReadTimeout(30_000);
+                connection.setRequestProperty("Authorization", "Bearer " + token);
+                if (connection.getResponseCode() != 200) throw new IOException("下载请求失败");
+                try (InputStream stream = connection.getInputStream()) {
+                    writeDownload(filename, "application/pdf", stream);
+                }
+                runOnUiThread(() -> toast("已保存到下载目录"));
+            } catch (IOException | RuntimeException error) {
+                runOnUiThread(() -> toast("导出 PDF 失败，请检查连接后重试"));
+            } finally {
+                if (connection != null) connection.disconnect();
+            }
+        }, "moonlight-pdf-download").start();
     }
 
     /** Restore crypto.randomUUID and export-filename capture on a page. */
@@ -319,12 +457,38 @@ public class MainActivity extends Activity {
      * behind them), which is why the browser reported success while nothing
      * landed on disk.
      */
+    static final class PendingBlobDownloads {
+        static final class Download {
+            final String name;
+            final String mime;
+
+            Download(String name, String mime) {
+                this.name = name;
+                this.mime = mime;
+            }
+        }
+
+        private final ConcurrentHashMap<String, Download> pending = new ConcurrentHashMap<>();
+
+        String register(String name, String mime) {
+            String token = UUID.randomUUID().toString();
+            pending.put(token, new Download(name, mime));
+            return token;
+        }
+
+        Download take(String token) {
+            return token == null ? null : pending.remove(token);
+        }
+
+        void clear() {
+            pending.clear();
+        }
+    }
+
     private void downloadBlob(String url, String contentDisposition, String mimeType) {
-        if (!ensureStoragePermission()) return;
-        pendingBlobMime = normalizeMime(mimeType);
-        pendingBlobName = filenameFromDisposition(contentDisposition);
-        String token = UUID.randomUUID().toString();
-        blobToken = token;
+        WebView view = web;
+        if (view == null || !ensureStoragePermission()) return;
+        String token = blobDownloads.register(filenameFromDisposition(contentDisposition), normalizeMime(mimeType));
         String script = "(function(){var url=" + jsString(url) + ";var token=" + jsString(token) + ";" +
                 "function anchorName(){try{var map=window.__moonlightBlobNames||{};var name=map[url];return name||'';}catch(e){return '';}}" +
                 "function send(name){fetch(url).then(function(response){return response.arrayBuffer();}).then(function(buffer){" +
@@ -333,7 +497,10 @@ public class MainActivity extends Activity {
                 "window." + DOWNLOAD_BRIDGE + ".deliver(token,btoa(binary),name);" +
                 "}).catch(function(error){try{window." + DOWNLOAD_BRIDGE + ".fail(token,String(error&&error.message||error));}catch(e){}});}" +
                 "send(anchorName());})()";
-        web.evaluateJavascript(script, null);
+        view.evaluateJavascript(script, null);
+        view.postDelayed(() -> {
+            if (blobDownloads.take(token) != null) toast("读取导出内容超时，请重试");
+        }, 30_000);
         toast("正在准备导出文件…");
     }
 
@@ -341,13 +508,13 @@ public class MainActivity extends Activity {
     private final class BlobDownloadBridge {
         @JavascriptInterface
         public void deliver(String token, String base64, String name) {
-            if (token == null || !token.equals(blobToken)) return;
-            blobToken = null;
-            String suggested = (name == null || name.trim().isEmpty()) ? pendingBlobName : name;
-            String safeName = sanitizeName(suggested, pendingBlobMime);
+            PendingBlobDownloads.Download download = blobDownloads.take(token);
+            if (download == null) return;
+            String suggested = (name == null || name.trim().isEmpty()) ? download.name : name;
+            String safeName = sanitizeName(suggested, download.mime);
             try {
                 byte[] bytes = Base64.decode(base64, Base64.DEFAULT);
-                writeBlob(safeName, pendingBlobMime, bytes);
+                writeBlob(safeName, download.mime, bytes);
                 runOnUiThread(() -> toast("导出完成：已保存到下载目录（" + safeName + "）"));
             } catch (Exception error) {
                 String message = error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage();
@@ -357,8 +524,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void fail(String token, String message) {
-            if (token == null || !token.equals(blobToken)) return;
-            blobToken = null;
+            if (blobDownloads.take(token) == null) return;
             String detail = message == null || message.isEmpty() ? "未知错误" : message;
             runOnUiThread(() -> toast("读取导出内容失败：" + detail));
         }
@@ -510,16 +676,27 @@ public class MainActivity extends Activity {
     /** Persist the bytes and only return after they are written. */
     private void writeBlob(String name, String mime, byte[] bytes) throws IOException {
         if (bytes == null || bytes.length == 0) throw new IOException("导出内容为空");
+        writeDownload(name, mime, new ByteArrayInputStream(bytes));
+    }
+
+    private static void copyDownload(InputStream source, OutputStream target) throws IOException {
+        byte[] buffer = new byte[64 * 1024];
+        int count;
+        while ((count = source.read(buffer)) != -1) target.write(buffer, 0, count);
+    }
+
+    private void writeDownload(String name, String mime, InputStream source) throws IOException {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ContentValues values = new ContentValues();
             values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
             values.put(MediaStore.MediaColumns.MIME_TYPE, mime);
             values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+            values.put(MediaStore.MediaColumns.IS_PENDING, 1);
             Uri target = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
             if (target == null) throw new IOException("系统未能创建下载文件");
             try (OutputStream out = getContentResolver().openOutputStream(target)) {
                 if (out == null) throw new IOException("无法打开下载文件");
-                out.write(bytes);
+                copyDownload(source, out);
                 out.flush();
             } catch (IOException error) {
                 // A failed write must not leave a 0-byte "export" in Downloads.
@@ -529,14 +706,20 @@ public class MainActivity extends Activity {
                 try { getContentResolver().delete(target, null, null); } catch (Exception ignored) { }
                 throw error;
             }
+            ContentValues ready = new ContentValues();
+            ready.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            getContentResolver().update(target, ready, null, null);
             return;
         }
         File downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
         if (!downloads.exists() && !downloads.mkdirs()) throw new IOException("无法创建下载目录");
         File target = new File(downloads, name);
         try (FileOutputStream out = new FileOutputStream(target)) {
-            out.write(bytes);
+            copyDownload(source, out);
             out.flush();
+        } catch (IOException error) {
+            target.delete();
+            throw error;
         }
     }
 
@@ -618,14 +801,19 @@ public class MainActivity extends Activity {
     /** Keep the configured pairing origin in the app, open other sites externally. */
     private boolean isPairingOrigin(Uri uri) {
         String saved = prefs.getString(KEY_URL, "");
-        if (saved.isEmpty()) return true;
+        if (saved.isEmpty()) return false;
         try {
             Uri base = Uri.parse(saved);
             return base.getHost() != null && base.getHost().equalsIgnoreCase(uri.getHost())
-                    && base.getPort() == uri.getPort();
+                    && base.getScheme() != null && base.getScheme().equalsIgnoreCase(uri.getScheme())
+                    && effectivePort(base) == effectivePort(uri);
         } catch (Exception ignored) {
-            return true;
+            return false;
         }
+    }
+
+    private static int effectivePort(Uri uri) {
+        return uri.getPort() != -1 ? uri.getPort() : "https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80;
     }
 
     private void askForUrl() {
@@ -644,7 +832,7 @@ public class MainActivity extends Activity {
                         return;
                     }
                     prefs.edit().putString(KEY_URL, value).apply();
-                    web.loadUrl(value);
+                    openWebView(null);
                 })
                 .setNegativeButton("稍后", null)
                 .show();
@@ -675,7 +863,10 @@ public class MainActivity extends Activity {
         if (web != null && web.canGoBack()) {
             web.goBack();
         } else {
-            super.onBackPressed();
+            new AlertDialog.Builder(this).setMessage("返回平板桌面？")
+                    .setPositiveButton("返回桌面", (dialog, which) -> moveTaskToBack(true))
+                    .setNeutralButton("修改配对地址", (dialog, which) -> askForUrl())
+                    .setNegativeButton("继续阅读", null).show();
         }
     }
 
@@ -686,19 +877,12 @@ public class MainActivity extends Activity {
     }
 
     @Override
-    protected void onPause() {
-        if (web != null) web.onPause();
-        super.onPause();
-    }
-
-    @Override
-    protected void onResume() {
-        super.onResume();
-        if (web != null) web.onResume();
-    }
-
-    @Override
     protected void onDestroy() {
+        blobDownloads.clear();
+        if (fileChooser != null) {
+            fileChooser.onReceiveValue(null);
+            fileChooser = null;
+        }
         if (web != null) {
             web.stopLoading();
             web.loadUrl("about:blank");

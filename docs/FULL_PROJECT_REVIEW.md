@@ -187,7 +187,7 @@
 
 ## 模块五：前端视觉审美与交互体验重构（UI/UX 设计层）
 
-> 本模块完整对应 [FRONTEND_UX_REVIEW.md](file:///home/bynshard/themoonlight/docs/FRONTEND_UX_REVIEW.md) 的前端专项规范。
+> 本模块完整对应 [FRONTEND_UX_REVIEW.md](./FRONTEND_UX_REVIEW.md) 的前端专项规范。
 
 ### 1. 必改的 4 个硬伤级 UI/定位 Bug（P0）
 1. **阅读器模式下左侧导航栏常驻且“点击假死”**（`App.tsx#L209-L288`）：

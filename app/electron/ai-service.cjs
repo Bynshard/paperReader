@@ -12,7 +12,7 @@ function createAiService({directory,call,openExternal,emit,client,codexBinary}){
   // Best-effort on purpose: an older sidecar without the RPC must never make
   // saving or loading settings fail.
   const syncChatModel=async()=>{try{await call('set_chat_model',{model:settings.chat_model||''},5000);}catch{/* older sidecar or a timeout */}};
-  const flushDelta=()=>{clearTimeout(deltaTimer);deltaTimer=null;if(lastDelta){emit({event:'ai_delta',...lastDelta});lastDelta=null;}};
+  const flushDelta=()=>{clearTimeout(deltaTimer);deltaTimer=null;if(lastDelta&&!current?.cancelled)emit({event:'ai_delta',...lastDelta});lastDelta=null;};
   // Rust broadcasts `ai_delta` itself on the API path (answer + reasoning); the
   // Codex path lands here.  Normalise the payload so a reasoning delta is never
   // silently dropped, whichever spelling the backend uses.
@@ -31,12 +31,24 @@ function createAiService({directory,call,openExternal,emit,client,codexBinary}){
     lastDelta=lastDelta?{...lastDelta,...next,answer:next.answer||lastDelta.answer||''}:next;
     if(!deltaTimer)deltaTimer=setTimeout(flushDelta,50);
   });
-  codex.on('status',p=>emit({event:'ai_status',...p}));
+  codex.on('status',p=>{loginId=null;emit({event:'ai_status',...p});});
   codex.on('account',p=>{
     if(p.method==='account/login/completed'){
       loginId=null;emit({event:'ai_status',error:p.success?null:(p.error||'登录未完成')});
     }else if(p.method==='account/updated'||p.method==='account/rateLimits/updated')emit({event:'ai_status'});
   });
+  function startTurn(id, provider) {
+    let settle;
+    const finished = new Promise((resolve) => { settle = resolve; });
+    current = { id, provider, cancelled: false, finished, settle };
+    busy = true;
+  }
+  function finishTurn() {
+    flushDelta();
+    current?.settle();
+    busy = false;
+    current = null;
+  }
   const service={
     async load(){try{const v=JSON.parse(await fs.readFile(file,'utf8'));if(!['api','codex'].includes(v.provider)||typeof v.model!=='string'||(v.chat_model!==undefined&&typeof v.chat_model!=='string'))throw new Error('Invalid AI settings');settings={provider:v.provider,model:v.model,chat_model:v.chat_model||''};}catch(e){if(e.code!=='ENOENT'){settingsError='AI 设置无法读取，请重新保存问答服务设置';}}
       // `load()` runs after the sidecar is ready (main.cjs awaits startSidecar
@@ -48,7 +60,7 @@ function createAiService({directory,call,openExternal,emit,client,codexBinary}){
     isBusy:()=>busy,
     async status(){
       let account=null,models=[],limits=null,error=null;
-      try{account=await codex.account();if(account){models=await codex.models();try{limits=(await codex.request('account/rateLimits/read')).rateLimits;}catch{/* Limits may be unavailable for this account. */}}}catch(e){error=e.message;}
+      try{if(settings.provider==='codex')account=await codex.account();if(account){models=await codex.models();try{limits=(await codex.request('account/rateLimits/read')).rateLimits;}catch{/* Limits may be unavailable for this account. */}}}catch(e){error=e.message;}
       return {...settings,account,models,limits,error:settingsError||error,loginPending:!!loginId,busy};
     },
     async configure(p){
@@ -69,7 +81,7 @@ function createAiService({directory,call,openExternal,emit,client,codexBinary}){
       try{await openExternal(validateAuthUrl(r.authUrl));}catch(e){await service.cancelLogin();throw e;}
       return {pending:!!loginId};
     },
-    async cancelLogin(){if(loginId){await codex.request('account/login/cancel',{loginId});loginId=null;}return {};},
+    async cancelLogin(){const activeLogin=loginId;loginId=null;if(activeLogin)await codex.request('account/login/cancel',{loginId:activeLogin});return {};},
     async logout(){if(busy)throw new Error('请先停止当前对话');await service.cancelLogin();await codex.start();await codex.request('account/logout');return {};},
     async preview(p){
       const context=await call('ai_prepare',p);
@@ -91,26 +103,26 @@ function createAiService({directory,call,openExternal,emit,client,codexBinary}){
         // per-turn switch (Batch G2/G6): it must reach the sidecar untouched so
         // Rust can route DeepSeek's `{"thinking":{"type":"enabled"}}` per request.
         const thinking=typeof p?.thinking==='boolean'?p.thinking:undefined;
-        const request={...p,...(settings.chat_model?{model:settings.chat_model}:{}),...(thinking===undefined?{}:{thinking})};
+        const request={...p, ...(thinking===undefined?{}:{thinking})};
         // Older callers omit request_id; keep the plain buffered path for them and
         // only take over the busy lock when this turn can actually be streamed.
         if(!p||typeof p.paper_id!=='string'||typeof p.request_id!=='string'||!/^[a-zA-Z0-9-]{1,80}$/.test(p.request_id))return call('explain',request,300000);
         if(busy)throw new Error('已有对话正在生成，请先停止');
         // The sidecar streams ai_delta events for this request_id while it waits
         // for the answer; stopping flips the same flag it polls between chunks.
-        busy=true;current={id:p.request_id,provider:'api',cancelled:false};
+        startTurn(p.request_id, 'api');
         try{
           const result=await call('explain',request,300000);
           if(current.cancelled)throw new Error('已停止生成');
           return result;
-        }finally{flushDelta();busy=false;current=null;}
+        }finally{finishTurn();}
       }
       if(!p||typeof p.paper_id!=='string'||typeof p.question!=='string'||typeof p.request_id!=='string'||!/^[a-zA-Z0-9-]{1,80}$/.test(p.request_id))throw new Error('无效的对话请求');
       // The Codex CLI protocol path is text-only; a cropped figure/table can
       // only go through the OpenAI-compatible API provider (Vision).
       if(typeof p.image_data_url==='string'&&p.image_data_url)throw new Error('Codex 问答暂不支持框选图片解读，请在「设置 → AI 问答服务」切换到 API 服务后重试');
       if(busy)throw new Error('已有对话正在生成，请先停止');
-      busy=true;current={id:p.request_id,provider:'codex',cancelled:false};
+      startTurn(p.request_id, 'codex');
       try{
         const context=await service.preview(p);
         const history=context.history;
@@ -125,13 +137,22 @@ function createAiService({directory,call,openExternal,emit,client,codexBinary}){
         if(p.kind!=='translate'&&invalid)warnings.push('回答含无法对应当前原文片段的引用，请核对原文');
         if(context.truncated)warnings.push('原文超过上下文上限，仅使用了部分片段');
         return {answer:result.answer,sources:context.sources,warnings,context_info:{...context.context_info,history_count:context.history_count}};
-      }finally{flushDelta();busy=false;current=null;}
+      }finally{finishTurn();}
     },
-    cancel:p=>{
-      if(!current||current.id!==p?.request_id)return codex.cancel(p?.request_id);
-      current.cancelled=true;
-      if(current.provider==='codex')return codex.cancel(p?.request_id);
-      return call('ai_cancel',{request_id:p.request_id},5000).catch(()=>undefined);
+    async cancel(p) {
+      const turn = current;
+      if (!turn || turn.id !== p?.request_id) return codex.cancel(p?.request_id);
+      turn.cancelled = true;
+      const result = turn.provider === 'codex'
+        ? await codex.cancel(turn.id)
+        : await call('ai_cancel', { request_id: turn.id }, 5000).catch(() => undefined);
+      if (p.wait_for_idle) {
+        let timer;
+        try {
+          await Promise.race([turn.finished, new Promise((resolve) => { timer = setTimeout(resolve, 3000); })]);
+        } finally { clearTimeout(timer); }
+      }
+      return result;
     },
     stop:()=>{clearTimeout(deltaTimer);lastDelta=null;codex.stop();},
   };

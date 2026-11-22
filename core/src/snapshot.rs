@@ -8,20 +8,38 @@ pub fn is_html(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
 }
 
+/// Snapshot assets live in one content-addressed directory beside the entry page.
+pub(crate) fn managed_bundle(rel: &str) -> Option<&str> {
+    if !is_html(Path::new(rel)) { return None; }
+    fn digest(value: &str) -> bool {
+        value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }
+    let (folder, _) = rel.rsplit_once('/')?;
+    let segments: Vec<_> = folder.split('/').collect();
+    match segments.as_slice() {
+        ["files", dir] if dir.strip_prefix("zotero-").is_some_and(digest) => Some(folder),
+        ["imports", "zotero", source, "attachments", item, hash]
+            if digest(source) && digest(item) && digest(hash) => Some(folder),
+        _ => None,
+    }
+}
+
 pub struct Snapshot {
     files: BTreeMap<PathBuf, PathBuf>,
 }
 
 impl Snapshot {
     pub fn read(main: &Path) -> Result<Self> {
+        let filename = main.file_name().ok_or_else(|| anyhow!("网页快照缺少文件名"))?.to_owned();
         let main = main.canonicalize()?;
         let root = main.parent().ok_or_else(|| anyhow!("网页快照缺少父目录"))?;
-        let filename = main.file_name().ok_or_else(|| anyhow!("网页快照缺少文件名"))?;
+        let root_url = Url::from_directory_path(root).map_err(|_| anyhow!("网页快照路径无效"))?;
+        let url_root = root_url.to_file_path().map_err(|_| anyhow!("网页快照路径无效"))?;
         let mut files = BTreeMap::from([(PathBuf::from(filename), main.clone())]);
         let attributes = Regex::new(r#"(?i)[\s<](srcset|src|href|poster)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))"#)?;
         let css = Regex::new(r#"(?i)(?:\burl\(\s*|@import\s+)(?:"([^"]+)"|'([^']+)'|([^\s)]+))"#)?;
-        let mut pending = vec![main.clone()];
-        while let Some(document) = pending.pop() {
+        let mut pending = vec![(main.clone(), vec![main.clone()])];
+        while let Some((document, ancestors)) = pending.pop() {
             let base = Url::from_file_path(&document).map_err(|_| anyhow!("网页快照路径无效"))?;
             let bytes = fs::read(&document)?;
             let content = String::from_utf8_lossy(&bytes);
@@ -49,7 +67,7 @@ impl Snapshot {
                 }
                 let Ok(url) = base.join(&reference.replace("&amp;", "&")) else { continue };
                 let Ok(path) = url.to_file_path() else { continue };
-                let Ok(relative) = path.strip_prefix(root) else { continue };
+                let Ok(relative) = path.strip_prefix(&url_root) else { continue };
                 if !relative.components().all(|component| matches!(component, Component::Normal(_))) {
                     continue;
                 }
@@ -61,7 +79,10 @@ impl Snapshot {
                     continue;
                 }
                 if is_html(&path) || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("css")) {
-                    pending.push(path.clone());
+                    if ancestors.contains(&source) { continue; }
+                    let mut next_ancestors = ancestors.clone();
+                    next_ancestors.push(source.clone());
+                    pending.push((path.clone(), next_ancestors));
                 }
                 files.insert(relative.to_path_buf(), source);
             }

@@ -95,7 +95,7 @@
 [data-theme="dark"] .matrix-wrap,
 [data-theme="dark"] .matrix-table thead th,
 [data-theme="dark"] .matrix-table tbody th,
-[data-theme="dark"] .agent-plan-row,
+:where([data-theme="dark"]) .agent-plan-row,
 [data-theme="dark"] .mcp-card,
 [data-theme="dark"] .menu,
 [data-theme="dark"] .floating-layer {
@@ -110,14 +110,14 @@
 [data-theme="dark"] .floating-layer,
 [data-theme="dark"] .settings-section,
 [data-theme="dark"] .mcp-card,
-[data-theme="dark"] .agent-plan-row,
+:where([data-theme="dark"]) .agent-plan-row,
 [data-theme="dark"] .tag-editor,
-[data-theme="dark"] .tag-list-row,
-[data-theme="dark"] .folder-row,
-[data-theme="dark"] .outline-row,
+:where([data-theme="dark"]) .tag-list-row,
+:where([data-theme="dark"]) .folder-row,
+:where([data-theme="dark"]) .outline-row,
 [data-theme="dark"] .paper-row,
 [data-theme="dark"] .paper-table-row,
-[data-theme="dark"] .thumb,
+:where([data-theme="dark"]) .thumb,
 [data-theme="dark"] .paper-table-th {
   background-color: var(--panel);
   color: var(--ink);
@@ -129,7 +129,7 @@
 [data-theme="dark"] .paper-row:hover,
 [data-theme="dark"] .menu button:hover,
 [data-theme="dark"] .nav-item:hover,
-[data-theme="dark"] .thumb:hover { background-color: #242827; }
+:where([data-theme="dark"]) .thumb:hover { background-color: #242827; }
 [data-theme="dark"] .paper-table-row.selected,
 [data-theme="dark"] .paper-row.selected { background-color: var(--accent-soft); }
 [data-theme="dark"] .paper-table-row.inspected { background-color: #26302d; }
@@ -149,8 +149,8 @@
 [data-theme="dark"] td { border-color: var(--line); }
 [data-theme="dark"] .modal-backdrop,
 [data-theme="dark"] .confirm-overlay { background: rgba(0, 0, 0, 0.62); }
-[data-theme="dark"] .btn { background: var(--panel-strong); color: var(--ink); border-color: var(--line); }
-[data-theme="dark"] .btn:hover { background: #2a2e2d; border-color: #3a3f3d; }
+:where([data-theme="dark"]) .btn:where(:not(.primary, .danger, .ghost, .on)) { background: var(--panel-strong); color: var(--ink); border-color: var(--line); }
+:where([data-theme="dark"]) .btn:where(:not(.primary, .danger, .ghost, .on)):hover { background: #2a2e2d; border-color: #3a3f3d; }
 [data-theme="dark"] .btn.ghost:hover { background: rgba(255, 255, 255, 0.06); }
 [data-theme="dark"] .paper-table-header-scroll,
 [data-theme="dark"] .paper-table-scroll { scrollbar-color: #3a3f3d #141615; }
@@ -212,3 +212,6 @@
 .style-btn .swatch-line { width: 14px; height: 8px; border-radius: 2px; background: #f7ce4b; }
 .style-btn.underline .swatch-line { height: 0; border-bottom: 2px solid #f7ce4b; border-radius: 0; background: transparent; }
 .style-btn.strikeout .swatch-line { height: 0; border-top: 1.5px solid #f7ce4b; border-radius: 0; background: transparent; }
+
+[data-theme="dark"] :is(.lan-hint, .figure-card, .zotero-collections) { background: var(--panel); color: var(--ink); }
+[data-theme="dark"] :is(.lan-hint p, .figure-card *, .task-human-error pre) { color: var(--ink); }

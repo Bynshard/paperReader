@@ -110,8 +110,22 @@ fn goal_rules(goal: &str) -> (&'static str, &'static str, &'static str) {
 /// 纯函数：组装整理计划的提示词，便于离线回归“模型到底看到了什么”。
 fn organize_plan_prompt(goal: &str, papers: &[Value], taxonomy: &Value) -> String {
     let (label, rule, after_example) = goal_rules(goal);
-    let papers_json = serde_json::to_string_pretty(papers).unwrap_or_else(|_| "[]".into());
-    let taxonomy_json = serde_json::to_string_pretty(taxonomy).unwrap_or_else(|_| "{}".into());
+    fn bounded_entries(items: impl Iterator<Item = String>, limit: usize) -> String {
+        let mut entries = Vec::new();
+        let mut used = 0;
+        for item in items {
+            let cost = item.chars().count() + 2;
+            if used + cost <= limit {
+                entries.push(item);
+                used += cost;
+            }
+        }
+        format!("[{}]", entries.join(","))
+    }
+    let papers_json = bounded_entries(papers.iter().map(|paper| serde_json::to_string_pretty(paper).unwrap_or_default()), 30_000);
+    let categories = bounded_entries(taxonomy["categories"].as_array().into_iter().flatten().map(Value::to_string), 12_000);
+    let tags = bounded_entries(taxonomy["tags"].as_array().into_iter().flatten().map(Value::to_string), 6_000);
+    let taxonomy_json = format!(r#"{{"categories":{categories},"tags":{tags}}}"#);
     format!(
         "你在帮用户整理本地论文库。只依据下面的元数据、导读与现有分类体系提出建议，不要臆造论文内容、目录或标签。\n\n\
          整理目标：{goal}（{label}）\n规则：{rule}\n\n\
@@ -223,12 +237,15 @@ fn validate_plan(
         .flatten()
         .filter_map(|category| category["id"].as_str().map(str::to_string))
         .collect();
-    let category_by_name: HashMap<String, String> = taxonomy["categories"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|category| Some((category["name"].as_str()?.to_lowercase(), category["id"].as_str()?.to_string())))
-        .collect();
+    let mut names = HashMap::<String, Vec<String>>::new();
+    for category in taxonomy["categories"].as_array().into_iter().flatten() {
+        if let (Some(name), Some(id)) = (category["name"].as_str(), category["id"].as_str()) {
+            names.entry(name.to_lowercase()).or_default().push(id.to_string());
+        }
+    }
+    let category_by_name = names.into_iter().filter_map(|(name, mut ids)| {
+        (ids.len() == 1).then(|| (name, ids.pop().unwrap()))
+    }).collect();
     let tag_by_name: HashMap<String, String> = taxonomy["tags"]
         .as_array()
         .into_iter()

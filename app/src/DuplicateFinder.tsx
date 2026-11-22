@@ -1,3 +1,4 @@
+import ModalBackdrop from "./ModalBackdrop";
 import { useEffect, useMemo, useState } from "react";
 import { CopyCheck, Loader2, Trash2, X } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -38,8 +39,11 @@ export default function DuplicateFinder({ onClose, onOpen, onChanged }: Props) {
   const load = async () => {
     const result = await api.listDuplicates();
     const next = result.groups || [];
-    const ids = [...new Set(next.slice(0, 30).flatMap((group) => group.paper_ids))];
-    const rows = await Promise.all(ids.map((id) => api.getPaper(id).catch(() => null)));
+    const ids = [...new Set(next.flatMap((group) => group.paper_ids))];
+    const rows: Array<Paper | null> = [];
+    for (let i = 0; i < ids.length; i += 16) {
+      rows.push(...await Promise.all(ids.slice(i, i + 16).map((id) => api.getPaper(id).catch(() => null))));
+    }
     return { next, rows: rows.filter(Boolean) as Paper[] };
   };
 
@@ -82,7 +86,7 @@ export default function DuplicateFinder({ onClose, onOpen, onChanged }: Props) {
   const merge = async (group: Group) => {
     const key = groupKey(group);
     const { primaryId, others, versions, notes } = impactOf(group);
-    if (!primaryId || others.length === 0) return;
+    if (busy || !primaryId || others.length === 0 || group.paper_ids.some((id) => !papers[id])) return;
     const title = papers[primaryId]?.title || primaryId;
     const ok = await askConfirm({
       title: `将 ${others.length} 条重复记录合并到「${title}」？`,
@@ -118,11 +122,11 @@ export default function DuplicateFinder({ onClose, onOpen, onChanged }: Props) {
     }
   };
 
-  return <div className="modal-backdrop" onClick={onClose}>
+  return <ModalBackdrop onClose={onClose} busy={!!busy}>
     <section className="modal duplicate-modal" onClick={(event) => event.stopPropagation()} aria-label="查找重复论文">
       <header className="modal-head">
         <div><h2>查找重复论文</h2><p className="muted small">按 DOI、arXiv（忽略 vN 版本号）与归一化标题分组。选择每组保留的主条目后合并：PDF 版本、批注、笔记、标签与目录都会迁移到主条目。</p></div>
-        <button className="icon-btn" aria-label="关闭重复论文" onClick={onClose}><X size={18} /></button>
+        <button className="icon-btn" aria-label="关闭重复论文" disabled={!!busy} onClick={onClose}><X size={18} /></button>
       </header>
       {groups === null && <p className="muted small"><Loader2 className="spin" size={13} /> 正在扫描论文库…</p>}
       {groups && groups.length === 0 && <div className="tag-empty"><CopyCheck size={24} /><p>{error ? `扫描失败：${error}` : "没有发现重复论文。"}</p></div>}
@@ -166,7 +170,7 @@ export default function DuplicateFinder({ onClose, onOpen, onChanged }: Props) {
       </>}
       {status && <p className="small dup-status" role="status">{status}</p>}
       {error && groups && groups.length > 0 && <p className="small error-box" role="alert">{error}</p>}
-      <div className="modal-actions"><button className="btn" onClick={onClose}>关闭</button></div>
+      <div className="modal-actions"><button className="btn" disabled={!!busy} onClick={onClose}>关闭</button></div>
     </section>
-  </div>;
+  </ModalBackdrop>;
 }

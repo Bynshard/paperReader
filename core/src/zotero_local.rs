@@ -1,6 +1,6 @@
 //! Read-only Zotero SQLite migration. Original records remain in a consistent
 //! SQLite archive; supported data is projected into the working library.
-use crate::library::{now_ms, sha256_file, Library};
+use crate::library::{copy_verified_pdf, now_ms, preserve_historical_pdf, sha256_file, Library};
 use anyhow::{anyhow, Result};
 use regex::Regex;
 use rusqlite::{backup::Backup, params, Connection, OpenFlags, OptionalExtension};
@@ -43,7 +43,19 @@ fn snapshot(dir: &Path) -> Result<Snapshot> {
     let temp=TempDir(std::env::temp_dir().join(format!("moonlight-zotero-{}",Uuid::new_v4())));
     fs::create_dir_all(&temp.0)?;
     let mut conn=Connection::open(temp.0.join("snapshot.sqlite"))?;
-    Backup::new(&source,&mut conn)?.run_to_completion(256,Duration::from_millis(5),None)?;
+    {
+        use rusqlite::backup::StepResult;
+        let backup = Backup::new(&source, &mut conn)?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            match backup.step(256)? {
+                StepResult::Done => break,
+                StepResult::More => {}
+                _ => std::thread::sleep(Duration::from_millis(25)),
+            }
+            anyhow::ensure!(std::time::Instant::now() < deadline, "读取 Zotero 数据库超时，请稍后重试");
+        }
+    }
     conn.execute_batch("PRAGMA query_only=ON;")?;
     Ok(Snapshot {conn,_dir:temp})
 }
@@ -54,9 +66,10 @@ fn find_dir(explicit: Option<&str>) -> Option<PathBuf> {
         dirs.push(if path.is_file() {path.parent()?.to_path_buf()} else {path});
     } else {
         if let Ok(p)=std::env::var("MOONLIGHT_ZOTERO_DIR") {dirs.push(p.into());}
+        let mut defaults = Vec::new();
         for var in ["HOME","USERPROFILE"] {
             if let Some(home)=std::env::var_os(var).map(PathBuf::from) {
-                dirs.push(home.join("Zotero"));
+                defaults.push(home.join("Zotero"));
                 // Zotero keeps custom data directories in the profile prefs.
                 for base in [home.join(".zotero/zotero"),home.join("Library/Application Support/Zotero/Profiles"),home.join("AppData/Roaming/Zotero/Zotero/Profiles")] {
                     dirs.push(base.clone());
@@ -74,13 +87,18 @@ fn find_dir(explicit: Option<&str>) -> Option<PathBuf> {
                 }
             }
         }
+        dirs.extend(defaults);
     }
     dirs.into_iter().find(|p|p.join("zotero.sqlite").is_file())
 }
 #[derive(Clone)]
 struct Collection { id:i64, key:String, name:String, parent:Option<i64>, path:String, library:i64, count:i64 }
 fn collections(conn:&Connection)->Result<Vec<Collection>> {
-    let mut stmt=conn.prepare("SELECT c.collectionID,c.key,c.collectionName,c.parentCollectionID,c.libraryID,COUNT(ci.itemID) FROM collections c LEFT JOIN collectionItems ci ON ci.collectionID=c.collectionID GROUP BY c.collectionID")?;
+    let excluding_deleted = if table(conn, "deletedCollections") {
+        "WHERE NOT EXISTS(SELECT 1 FROM deletedCollections d WHERE d.collectionID=c.collectionID)"
+    } else { "" };
+    let mut stmt = conn.prepare(&format!("SELECT c.collectionID,c.key,c.collectionName,c.parentCollectionID,c.libraryID,COUNT(ci.itemID)
+        FROM collections c LEFT JOIN collectionItems ci ON ci.collectionID=c.collectionID {excluding_deleted} GROUP BY c.collectionID"))?;
     let rows=stmt.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let names:HashMap<_,_>=rows.iter().map(|r|(r.0,(r.2.clone(),r.3))).collect();
     let mut groups=HashMap::<i64,String>::new();
@@ -185,8 +203,8 @@ struct PreparedAnnotation {
 /// them instead of leaving orphan copies behind.
 struct PreparedFile {
     key: String, title: String, mime: String, raw: Option<String>,
-    sha: Option<String>, is_pdf: bool, stored: Option<String>, status: &'static str,
-    pages: Option<i64>, bytes: Option<i64>, annotations: Vec<PreparedAnnotation>,
+    sha: Option<String>, source_path: Option<String>, is_pdf: bool, stored: Option<String>, status: &'static str,
+    pages: Option<i64>, bytes: Option<i64>, text: String, annotations: Vec<PreparedAnnotation>,
     created: Vec<PathBuf>,
 }
 
@@ -236,43 +254,61 @@ impl ContextData<'_> {
         let mut first_pdf_sha=None;
         let mut first_pdf=true;
         let mut pdf_count=0usize;
-        for a in &atts {
-            let mut file=PreparedFile{key:a.key.clone(),title:a.title.clone(),mime:a.mime.clone(),raw:a.raw.clone(),
-                sha:None,is_pdf:false,stored:None,status:"missing",pages:None,bytes:None,annotations:vec![],created:vec![]};
-            if let Some(path)=&a.path {
-                let sha=sha256_file(path)?;
-                let is_pdf=a.mime.contains("pdf") || path.extension().is_some_and(|s|s.eq_ignore_ascii_case("pdf"));
-                file.sha=Some(sha.clone());file.is_pdf=is_pdf;
-                // ZOT-02: validate/decode the PDF BEFORE copying it into the
-                // managed directory, otherwise a corrupt file leaves an orphan.
-                // WIDE-07: a single bad attachment is skipped with a warning;
-                // the item and its other valid attachments still migrate.
-                if is_pdf {
-                    match crate::pdfmeta::validate_for_import(path) {
-                        Ok(pages) => {
-                            pdf_count+=1;
-                            if first_pdf {first_pdf_sha=Some(sha.clone());first_pdf=false;}
-                            file.pages=Some(pages);
-                            file.bytes=Some(fs::metadata(path)?.len() as i64);
-                            if self.annotations {file.annotations=self.prepare_annotations(a,path,&mut warnings)?;}
-                            let stored=if self.copy {self.store_pdf(path,&sha,&mut file.created)?}
-                                else {path.canonicalize()?.to_string_lossy().to_string()};
-                            file.status=if self.copy {"copied"} else {"linked"};file.stored=Some(stored);
+        let prepared=(|| -> Result<()> {
+            for a in &atts {
+                files.push(PreparedFile{key:a.key.clone(),title:a.title.clone(),mime:a.mime.clone(),raw:a.raw.clone(),
+                    sha:None,source_path:None,is_pdf:false,stored:None,status:"missing",pages:None,bytes:None,text:String::new(),annotations:vec![],created:vec![]});
+                let file=files.last_mut().unwrap();
+                if let Some(path)=&a.path {
+                    let sha=sha256_file(path)?;
+                    let is_pdf=a.mime.contains("pdf") || path.extension().is_some_and(|s|s.eq_ignore_ascii_case("pdf"));
+                    file.sha=Some(sha.clone());file.is_pdf=is_pdf;
+                    // ZOT-02: validate/decode the PDF BEFORE copying it into the
+                    // managed directory, otherwise a corrupt file leaves an orphan.
+                    // WIDE-07: a single bad attachment is skipped with a warning;
+                    // the item and its other valid attachments still migrate.
+                    if is_pdf {
+                        match crate::pdfmeta::validate_for_import(path) {
+                            Ok(pages) => {
+                                pdf_count+=1;
+                                if first_pdf {first_pdf_sha=Some(sha.clone());first_pdf=false;}
+                                file.source_path=Some(path.canonicalize()?.to_string_lossy().to_string());
+                                file.pages=Some(pages);
+                                let indexed: bool = self.lib.conn().query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM versions v JOIN blocks b ON b.version_id=v.id WHERE v.sha256=? AND v.kind='source')",
+                                    [&sha], |row| row.get(0),
+                                )?;
+                                if !indexed {
+                                    match crate::pdfmeta::inspect(path) {
+                                        Ok((_, text)) => file.text = text,
+                                        Err(error) => warnings.push(json!({"item":key,"attachment":a.key,"reason":format!("全文索引失败：{error}")})),
+                                    }
+                                }
+                                file.bytes=Some(fs::metadata(path)?.len() as i64);
+                                if self.annotations {file.annotations=self.prepare_annotations(a,path,&mut warnings)?;}
+                                let stored=if self.copy {self.store_pdf(path,&sha,&mut file.created)?}
+                                    else {path.canonicalize()?.to_string_lossy().to_string()};
+                                file.status=if self.copy {"copied"} else {"linked"};file.stored=Some(stored);
+                            }
+                            Err(error) => {
+                                file.status="failed";
+                                warnings.push(json!({"item":key,"attachment":a.key,"reason":error.to_string()}));
+                            }
                         }
-                        Err(error) => {
-                            file.status="failed";
-                            warnings.push(json!({"item":key,"attachment":a.key,"reason":error.to_string()}));
-                        }
+                    } else {
+                        let stored=if self.copy {self.store_attachment(library,a,path,&sha,&mut file.created)?}
+                            else {path.canonicalize()?.to_string_lossy().to_string()};
+                        file.status=if self.copy {"copied"} else {"linked"};file.stored=Some(stored);
                     }
                 } else {
-                    let stored=if self.copy {self.store_attachment(library,a,path,&sha,&mut file.created)?}
-                        else {path.canonicalize()?.to_string_lossy().to_string()};
-                    file.status=if self.copy {"copied"} else {"linked"};file.stored=Some(stored);
+                    missing.push(json!({"item":key,"attachment":a.key,"path":a.raw,"reason":if a.raw.as_deref().is_some_and(|s|s.starts_with("attachments:")) && self.base.is_none(){"linked_base_directory_required"}else{"not_available_locally"}}));
                 }
-            } else {
-                missing.push(json!({"item":key,"attachment":a.key,"path":a.raw,"reason":if a.raw.as_deref().is_some_and(|s|s.starts_with("attachments:")) && self.base.is_none(){"linked_base_directory_required"}else{"not_available_locally"}}));
             }
-            files.push(file);
+            Ok(())
+        })();
+        if let Err(error)=prepared {
+            drop_created(self.lib,&files);
+            return Err(error);
         }
         let item=PreparedItem{key:key.to_string(),library,data,notes_html,notes,title,authors,year,venue,doi,arxiv,projection,tags,
             collections:self.item_cols.get(&id).cloned().unwrap_or_default(),
@@ -285,13 +321,14 @@ impl ContextData<'_> {
     /// Copy the shared content-addressed PDF.  A `tmp` copy plus rename keeps a
     /// half-written file from ever becoming a version.
     fn store_pdf(&self,path:&Path,sha:&str,created:&mut Vec<PathBuf>)->Result<String> {
-        let rel=format!("files/{sha}.pdf");let dest=self.lib.root().join(&rel);
-        if !dest.exists() {
-            let temp=self.lib.root().join("tmp").join(Uuid::new_v4().to_string());
-            if let Err(e)=fs::copy(path,&temp) {let _=fs::remove_file(&temp);return Err(e.into());}
-            if let Err(e)=fs::rename(&temp,&dest) {let _=fs::remove_file(&temp);return Err(e.into());}
-            created.push(dest);
+        let rel=format!("files/{sha}.pdf");
+        let dest=self.lib.root().join(&rel);
+        if sha256_file(&dest).ok().as_deref()==Some(sha) {
+            return Ok(rel);
         }
+        let existed=dest.exists();
+        copy_verified_pdf(self.lib.root(),path,&dest,sha)?;
+        if !existed { created.push(dest); }
         Ok(rel)
     }
 
@@ -346,6 +383,10 @@ impl ContextData<'_> {
         let tx=batch.savepoint()?;
         let projection=&item.projection;
         let mapped:Option<(String,String,String)>=tx.query_row("SELECT z.paper_id,z.notes_html,z.metadata FROM zotero_items z JOIN papers p ON p.id=z.paper_id WHERE source_id=? AND library_id=? AND item_key=?",params![self.source_id,item.library,item.key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        if let Some((paper, _, _)) = &mapped {
+            let deleted: bool = tx.query_row("SELECT deleted_at IS NOT NULL FROM papers WHERE id=?", [paper], |row| row.get(0))?;
+            if deleted { return Ok(json!({"status":"duplicate", "paper_id":paper, "attachments":0, "annotations":0})); }
+        }
         let mut existing=mapped.as_ref().map(|v|v.0.clone());
         if existing.is_none() {
             if let Some(doi)=&item.doi {existing=tx.query_row("SELECT id FROM papers WHERE lower(doi)=? AND deleted_at IS NULL",[doi],|r|r.get(0)).optional()?;}
@@ -362,7 +403,7 @@ impl ContextData<'_> {
         } else if let Some((_,old_html,old_metadata))=&mapped {
             let old:Value=serde_json::from_str(old_metadata)?;
             for field in ["title","authors","year","venue","doi","arxiv","abstract"] {
-                if old["projection"].get(field).is_some() {
+                if old["projection"].get(field).is_some() && old["projection"][field] != projection[field] {
                     tx.execute(&format!("UPDATE papers SET {field}=?,updated_at=? WHERE id=? AND {field} IS ?"),params![projection[field].as_str(),now_ms(),paper,old["projection"][field].as_str()])?;
                 }
             }
@@ -370,7 +411,9 @@ impl ContextData<'_> {
             if self.notes {
                 let old_html:Vec<String>=serde_json::from_str(old_html).unwrap_or_default();
                 let old=old_html.iter().map(|s|plain(s)).collect::<Vec<_>>().join("\n\n");
-                tx.execute("UPDATE papers SET notes=?,updated_at=? WHERE id=? AND notes=?",params![item.notes,now_ms(),paper,old])?;
+                if old != item.notes {
+                    tx.execute("UPDATE papers SET notes=?,updated_at=max(updated_at+1,?) WHERE id=? AND notes=?",params![item.notes,now_ms(),paper,old])?;
+                }
             }
         } else if self.notes && !item.notes.is_empty() {
             tx.execute("UPDATE papers SET notes=CASE WHEN notes='' THEN ? ELSE notes||char(10)||char(10)||? END WHERE id=?",params![item.notes,item.notes,paper])?;
@@ -432,20 +475,19 @@ impl ContextData<'_> {
                     // still points at this same path must become historical
                     // BEFORE the new bytes are registered, otherwise its
                     // annotations resolve to the new document.
-                    if Path::new(stored).is_absolute() {
+                    if let Some(source_path)=f.source_path.as_deref() {
                         let stale:Vec<(String,String)>={
-                            let mut stmt=tx.prepare("SELECT id,sha256 FROM versions WHERE paper_id=? AND kind='source' AND rel_path=? AND sha256<>?")?;
-                            let rows=stmt.query_map(params![paper,stored,sha],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                            let mut stmt=tx.prepare("SELECT id,sha256 FROM versions WHERE kind='source' AND rel_path=? AND sha256<>?")?;
+                            let rows=stmt.query_map(params![source_path,sha],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
                             rows
                         };
                         for (old_id,old_sha) in stale {
                             let legacy=crate::library::historical_pdf_path(&old_sha);
                             let historical=self.lib.root().join(&legacy);
-                            let managed=self.lib.root().join(format!("files/{old_sha}.pdf"));
-                            if !historical.is_file() && managed.is_file() {
-                                fs::copy(&managed,&historical)?;
-                            }
+                            let recovered=preserve_historical_pdf(self.lib.root(),&old_sha,&historical)?;
                             tx.execute("UPDATE versions SET rel_path=? WHERE id=?",params![legacy,old_id])?;
+                            let (rel,status) = if recovered {(Some(legacy.as_str()),"copied")} else {(None,"missing")};
+                            tx.execute("UPDATE zotero_files SET rel_path=?,status=? WHERE version_id=? AND rel_path=?",params![rel,status,old_id,source_path])?;
                         }
                     }
                     let existing:Option<(String,String)>=tx.query_row("SELECT id,rel_path FROM versions WHERE paper_id=? AND kind='source' AND sha256=?",params![paper,sha],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
@@ -453,7 +495,9 @@ impl ContextData<'_> {
                         Some((id,existing_rel))=>{
                             // R-04: a previously copied managed file stays managed
                             // even when this migration was configured as "link".
-                            let managed=!Path::new(&existing_rel).is_absolute() && self.lib.root().join(&existing_rel).is_file();
+                            let managed=!Path::new(&existing_rel).is_absolute()
+                                && ((self.copy && stored==existing_rel)
+                                    || sha256_file(&self.lib.root().join(&existing_rel)).ok().as_deref()==Some(sha));
                             if !managed {
                                 tx.execute("UPDATE versions SET rel_path=?,pages=?,bytes=? WHERE id=?",params![stored,f.pages.unwrap_or(0),f.bytes.unwrap_or(0),id])?;
                             }
@@ -461,27 +505,43 @@ impl ContextData<'_> {
                         }
                         None=>{
                             let id=Uuid::new_v4().to_string();
-                            tx.execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,lang,engine,created_at) VALUES(?,?,'source',?,?,?,?,'','zotero',?)",params![id,paper,sha,stored,f.pages.unwrap_or(0),f.bytes.unwrap_or(0),now_ms()])?;
+                            // Readers pick the oldest source as primary. Several
+                            // attachments can be committed in the same millisecond.
+                            tx.execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,lang,engine,created_at)
+                                VALUES(?1,?2,'source',?3,?4,?5,?6,'','zotero',max(?7,
+                                    (SELECT coalesce(max(created_at)+1,0) FROM versions WHERE paper_id=?2 AND kind='source')))",
+                                params![id,paper,sha,stored,f.pages.unwrap_or(0),f.bytes.unwrap_or(0),now_ms()])?;
                             id
                         }
                     };
                     version=Some(vid.clone());
+                    if !f.text.is_empty() && !tx.query_row("SELECT EXISTS(SELECT 1 FROM blocks WHERE version_id=?)", [&vid], |row| row.get::<_, bool>(0))? {
+                        Library::index_coarse_text(&tx, &paper, &vid, &f.text)?;
+                    }
                     if self.annotations {ann_count+=self.commit_annotations(&tx,&paper,&vid,&f.annotations)?;}
-                    // Keep the existing copied attachment row when it still
-                    // points at the same immutable managed version (R-04).
-                    let previous:Option<(String,Option<String>,Option<String>,String)>=tx.query_row(
-                        "SELECT status,rel_path,version_id,paper_id FROM zotero_files WHERE id=?",[&file_id],
-                        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
-                    ).optional()?;
-                    if let Some((previous_status,previous_rel,previous_version,previous_paper))=previous {
-                        let same_version=previous_version.as_deref()==Some(vid.as_str());
-                        let managed_ok=previous_rel.as_deref().is_some_and(|rel|{
-                            !Path::new(rel).is_absolute() && self.lib.root().join(rel).is_file()
-                        });
-                        if previous_paper==paper && previous_status=="copied" && same_version && managed_ok {
-                            stored_for_file=previous_rel;
-                            status_for_file="copied".to_string();
+                }
+            }
+            // A link-only reimport leaves a usable managed copy in place for
+            // any attachment type. A newly selected PDF version has its own id.
+            if f.status=="linked" {
+                let previous:Option<(String,Option<String>,Option<String>,String)>=tx.query_row(
+                    "SELECT status,rel_path,version_id,paper_id FROM zotero_files WHERE id=?",[&file_id],
+                    |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+                ).optional()?;
+                if let Some((previous_status,previous_rel,previous_version,previous_paper))=previous {
+                    let same_version=previous_version==version;
+                    let managed_ok=previous_rel.as_deref().is_some_and(|rel|{
+                        if Path::new(rel).is_absolute() { return false; }
+                        let path=self.lib.root().join(rel);
+                        if f.is_pdf {
+                            sha256_file(&path).ok().as_deref()==f.sha.as_deref()
+                        } else {
+                            path.is_file()
                         }
+                    });
+                    if previous_paper==paper && previous_status=="copied" && same_version && managed_ok {
+                        stored_for_file=previous_rel;
+                        status_for_file="copied".to_string();
                     }
                 }
             }
@@ -524,12 +584,12 @@ fn absorb(report:&mut Value,item:&Value) {
 
 /// Remove files this item copied but never referenced, because its commit
 /// failed (or the whole batch could not be committed).
-fn drop_created(lib:&Library,item:&PreparedItem) {
-    for file in &item.files {
+fn drop_created(lib:&Library,files:&[PreparedFile]) {
+    for file in files {
         for path in file.created.iter().rev() {
             // ZOT-01: another successful item in the batch may share this
             // content-addressed file.  Never delete a path the DB references.
-            let rel = path.strip_prefix(lib.root()).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+            let rel = path.strip_prefix(lib.root()).map(|p| p.to_string_lossy().replace('\\',"/")).unwrap_or_default();
             if !rel.is_empty() {
                 let referenced: bool = lib.conn().query_row(
                     "SELECT EXISTS(SELECT 1 FROM versions WHERE rel_path=?) OR EXISTS(SELECT 1 FROM zotero_files WHERE rel_path=? OR rel_path LIKE ?||'/%')",
@@ -549,25 +609,35 @@ fn commit_batch(ctx:&ContextData,lib:&Library,pending:&mut Vec<PreparedItem>,rep
     if pending.is_empty() {return Ok(());}
     let mut errors=Vec::new();
     let mut failed=Vec::new();
-    {
+    let committed=(|| -> Result<Vec<Value>> {
         let conn=lib.conn();
-        let mut tx=match conn.unchecked_transaction() {
-            Ok(tx)=>tx,
-            Err(e)=>{for item in pending.iter() {drop_created(lib,item);} return Err(e.into());}
-        };
+        let mut tx=conn.unchecked_transaction()?;
+        let mut successful=Vec::new();
         for item in pending.iter() {
             match ctx.commit_item(&mut tx,item) {
-                Ok(done)=>absorb(report,&done),
-                Err(e)=>{errors.push(json!({"item":item.key,"library":item.library,"error":format!("{e:#}")}));failed.push(item);}
+                Ok(done)=>successful.push(done),
+                Err(e)=>{
+                    if tx.is_autocommit() {return Err(e);}
+                    errors.push(json!({"item":item.key,"library":item.library,"error":format!("{e:#}")}));
+                    failed.push(item);
+                }
             }
         }
-        if let Err(e)=tx.commit() {
-            // Nothing in this batch was persisted: the copies are orphans.
-            for item in pending.iter() {drop_created(lib,item);}
-            return Err(e.into());
+        tx.commit()?;
+        Ok(successful)
+    })();
+    // Cleanup reads the library connection to check file ownership.
+    // The write connection must be released before cleanup on any error.
+    match committed {
+        Ok(successful)=>{
+            for item in successful {absorb(report,&item);}
+            for item in failed {drop_created(lib,&item.files);}
+        }
+        Err(error)=>{
+            for item in pending.iter() {drop_created(lib,&item.files);}
+            return Err(error);
         }
     }
-    for item in failed {drop_created(lib,item);}
     report["errors"].as_array_mut().unwrap().extend(errors);
     pending.clear();
     Ok(())
@@ -626,6 +696,17 @@ pub fn import(lib:&Library,opts:&Value)->Result<Value> {
         }
         if selected.is_empty() {return Err(anyhow!("所选分类不存在；未导入任何条目"));}
     }
+    let cols = if wanted.is_some() {
+        let mut included: std::collections::HashSet<i64> = selected.iter().copied().collect();
+        for id in &selected {
+            let mut parent = cols.iter().find(|collection| collection.id == *id).and_then(|collection| collection.parent);
+            while let Some(id) = parent {
+                if !included.insert(id) { break; }
+                parent = cols.iter().find(|collection| collection.id == id).and_then(|collection| collection.parent);
+            }
+        }
+        cols.into_iter().filter(|collection| included.contains(&collection.id)).collect()
+    } else { cols };
     let source_id=hash(&dir.to_string_lossy());
     let copy=opts["copy_attachments"].as_bool().unwrap_or(true);
     let archive=lib.root().join("imports/zotero").join(&source_id);
@@ -1052,6 +1133,12 @@ INSERT INTO itemAnnotations VALUES(3,2,1,'quoted text','a comment','#5fb236','{"
     #[test]
     fn changed_linked_pdf_gets_a_new_version_and_old_annotations_stay_historical() {
         let _serial=serial();
+        for copy_attachments in [false, true] {
+            check_changed_linked_pdf(copy_attachments);
+        }
+    }
+
+    fn check_changed_linked_pdf(copy_attachments: bool) {
         let root=temp("lib");let dir=temp("data");
         zotero_fixture(&dir);
         let lib=Library::new(&root).unwrap();
@@ -1063,15 +1150,28 @@ INSERT INTO itemAnnotations VALUES(3,2,1,'quoted text','a comment','#5fb236','{"
             [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
         let ann_version:String=lib.conn().query_row("SELECT version_id FROM annotations LIMIT 1",[],|r|r.get(0)).unwrap();
         assert_eq!(ann_version,old_version);
+        let original=dir.join("storage/ATT1/paper.pdf");
+        let historical=root.join(crate::library::historical_pdf_path(&old_sha));
+        if copy_attachments {
+            fs::copy(&original,root.join(format!("files/{old_sha}.pdf"))).unwrap();
+            fs::write(&historical,b"incomplete historical copy").unwrap();
+        }
         // The external linked file is replaced by a two-page revision.
-        write_pages_pdf(&dir.join("storage/ATT1/paper.pdf"),2);
-        let second=import(&lib,&opts).unwrap();
+        write_pages_pdf(&original,2);
+        let mut next=opts;
+        next["copy_attachments"]=json!(copy_attachments);
+        let second=import(&lib,&next).unwrap();
         assert_eq!(second["updated"],json!(1),"{second}");
         let versions:Vec<(String,String,String,i64)>={let conn=lib.conn();let mut stmt=conn.prepare("SELECT id,rel_path,sha256,pages FROM versions WHERE paper_id=? AND kind='source' ORDER BY created_at,id").unwrap();let mapped=stmt.query_map([&paper],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();mapped.collect::<rusqlite::Result<Vec<_>>>().unwrap()};
         assert_eq!(versions.len(),2,"old and new bytes must be separate versions: {versions:?}");
         assert_eq!(versions[0].0,old_version);
         assert_eq!(versions[0].2,old_sha,"the old version keeps its old hash identity");
         assert!(versions[0].1.starts_with("files/legacy-"),"old linked path becomes historical: {versions:?}");
+        if copy_attachments {
+            assert_eq!(sha256_file(&historical).unwrap(),old_sha,"a damaged history file is restored from verified original bytes");
+        } else {
+            assert!(!historical.exists());
+        }
         assert_ne!(versions[1].0,old_version,"new bytes get a new version id");
         assert_eq!(versions[1].3,2);
         let ann_version:String=lib.conn().query_row("SELECT version_id FROM annotations LIMIT 1",[],|r|r.get(0)).unwrap();

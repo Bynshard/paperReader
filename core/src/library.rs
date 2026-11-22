@@ -27,12 +27,24 @@ CREATE TABLE IF NOT EXISTS papers (
   last_read_page INTEGER, last_read_fraction REAL, last_read_mode TEXT, last_read_at INTEGER,
   digest_json TEXT, digest_version_id TEXT
 );
+CREATE TABLE IF NOT EXISTS verified_pdf_dois (
+  paper_id TEXT PRIMARY KEY REFERENCES papers(id) ON DELETE CASCADE,
+  doi TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS versions (
   id TEXT PRIMARY KEY, paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
   kind TEXT NOT NULL, sha256 TEXT NOT NULL, rel_path TEXT NOT NULL,
   pages INTEGER NOT NULL, bytes INTEGER NOT NULL, lang TEXT NOT NULL DEFAULT '',
   engine TEXT, model TEXT, created_at INTEGER NOT NULL, source_version_id TEXT,
-  page_map TEXT
+  page_map TEXT, translation_coverage TEXT
+);
+CREATE TABLE IF NOT EXISTS reading_positions (
+  version_id TEXT PRIMARY KEY, paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+  page INTEGER NOT NULL, fraction REAL NOT NULL, mode TEXT NOT NULL, read_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reading_positions_paper ON reading_positions(paper_id);
+CREATE TABLE IF NOT EXISTS local_pdf_text_index (
+  version_id TEXT PRIMARY KEY, sha256 TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS blocks (
   id TEXT PRIMARY KEY, paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
@@ -98,7 +110,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, appli
 "#;
 
 /// Bump whenever a migration in [`apply_migrations`] is added.
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 12;
 
 /// Upper bound for expanding a `--pages` selector into a page map.  A selector
 /// is user input (or an engine argument), so an absurd range like `1-99999999`
@@ -202,7 +214,8 @@ impl GatewayConfig {
         Some(crate::engine::ChatRoute {
             upstream: self.chat_upstream.trim().trim_end_matches('/').to_string(),
             model: self.chat_model.trim().to_string(),
-            api_key: if self.chat_api_key.trim().is_empty() {
+            api_key: if self.chat_api_key.trim().is_empty()
+                && self.upstream.trim().trim_end_matches('/') == self.chat_upstream.trim().trim_end_matches('/') {
                 self.api_key.clone()
             } else {
                 self.chat_api_key.trim().to_string()
@@ -216,6 +229,26 @@ impl GatewayConfig {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct ExternalPdfStamp {
+    bytes: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+fn external_pdf_stamp(path: &Path) -> Result<ExternalPdfStamp> {
+    let metadata = fs::metadata(path)?;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Ok(ExternalPdfStamp {
+        bytes: metadata.len(),
+        modified: metadata.modified()?,
+        #[cfg(unix)]
+        identity: (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec()),
+    })
+}
+
 pub struct Library {
     pub(crate) sync: crate::sync::Manager,
     root: PathBuf,
@@ -223,6 +256,7 @@ pub struct Library {
     pub(crate) maintenance: Mutex<()>,
     translation_tx: std::sync::mpsc::Sender<(String,String,PathBuf,Option<String>,Option<String>,bool)>,
     conn: Mutex<Connection>,
+    external_pdf_hashes: Mutex<HashMap<PathBuf, (ExternalPdfStamp, String)>>,
     emitter: Mutex<Option<Emitter>>,
     gateway: Mutex<Option<Gateway>>,
     gateway_config: Mutex<Option<GatewayConfig>>,
@@ -256,6 +290,32 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
 
 pub(crate) fn historical_pdf_path(sha: &str) -> String {
     format!("files/legacy-{sha}.pdf")
+}
+
+pub(crate) fn copy_verified_pdf(root: &Path, source: &Path, dest: &Path, sha: &str) -> Result<()> {
+    let temporary = root.join("tmp").join(Uuid::new_v4().to_string());
+    let result = (|| -> Result<()> {
+        fs::copy(source, &temporary)?;
+        anyhow::ensure!(sha256_file(&temporary)? == sha, "PDF 在复制过程中发生变化，请重试");
+        fs::rename(&temporary, dest)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
+pub(crate) fn preserve_historical_pdf(root: &Path, sha: &str, dest: &Path) -> Result<bool> {
+    if sha256_file(dest).ok().as_deref() == Some(sha) {
+        return Ok(true);
+    }
+    let managed = root.join(format!("files/{sha}.pdf"));
+    if sha256_file(&managed).ok().as_deref() != Some(sha) {
+        return Ok(false);
+    }
+    copy_verified_pdf(root, &managed, dest, sha)?;
+    Ok(true)
 }
 
 /// arXiv v1/v2 share one paper identity; the suffix stays in the stored metadata.
@@ -321,14 +381,14 @@ mod hex {
 
 fn copy_with_retry(from: &Path, to: &Path) -> Result<()> {
     let mut last = None;
-    for attempt in 0..8 {
+    for _attempt in 0..8 {
         match fs::copy(from, to) {
             Ok(_) => return Ok(()),
             Err(err) => {
                 last = Some(err);
                 #[cfg(windows)]
                 if matches!(last.as_ref().map(|e| e.kind()), Some(std::io::ErrorKind::PermissionDenied)) {
-                    std::thread::sleep(Duration::from_millis(40 * (attempt + 1)));
+                    std::thread::sleep(Duration::from_millis(40 * (_attempt + 1)));
                     continue;
                 }
                 break;
@@ -340,7 +400,7 @@ fn copy_with_retry(from: &Path, to: &Path) -> Result<()> {
 
 fn rename_with_retry(from: &Path, to: &Path) -> Result<()> {
     let mut last = None;
-    for attempt in 0..8 {
+    for _attempt in 0..8 {
         match fs::rename(from, to) {
             Ok(()) => return Ok(()),
             Err(err) => {
@@ -349,7 +409,7 @@ fn rename_with_retry(from: &Path, to: &Path) -> Result<()> {
                 // PDF. Retry only the permission/sharing case, then report.
                 #[cfg(windows)]
                 if matches!(last.as_ref().map(|e| e.kind()), Some(std::io::ErrorKind::PermissionDenied)) {
-                    std::thread::sleep(Duration::from_millis(40 * (attempt + 1)));
+                    std::thread::sleep(Duration::from_millis(40 * (_attempt + 1)));
                     continue;
                 }
                 break;
@@ -606,6 +666,39 @@ fn apply_migrations(conn: &Connection, from: i64) -> Result<()> {
         // because it already ran inside the `from < 4` block above.
         ensure_column(conn, "papers", "digest_version_id", "TEXT")?;
     }
+    if from < 11 {
+        // The old cursor had no attachment ID. It was restored on the primary
+        // PDF, so migrate it there and leave other attachment cursors empty.
+        conn.execute_batch("INSERT OR IGNORE INTO reading_positions
+            SELECT v.id,p.id,CASE WHEN v.pages>0 THEN max(0,min(p.last_read_page,v.pages-1)) ELSE max(0,p.last_read_page) END,
+                   coalesce(p.last_read_fraction,0),coalesce(p.last_read_mode,'source'),coalesce(p.last_read_at,0)
+            FROM papers p JOIN versions v ON v.id=(SELECT id FROM versions WHERE paper_id=p.id AND kind='source'
+              ORDER BY (rel_path LIKE 'files/legacy-%.pdf'),created_at,id LIMIT 1)
+            WHERE p.last_read_page IS NOT NULL;")?;
+    }
+    if from < 12 {
+        ensure_column(conn, "versions", "translation_coverage", "TEXT")?;
+        let mut query = conn.prepare("SELECT v.id,v.pages,j.pages FROM versions v
+            JOIN jobs j ON j.output_version_id=v.id
+            WHERE v.kind='translated' AND v.page_map IS NULL AND j.status='completed' AND j.pages IS NOT NULL")?;
+        let rows = query.query_map([], |row| Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,String>(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, page_count, selector) in rows {
+            if let Some(pages) = parse_pages_selector(&selector).filter(|pages| {
+                (pages.len() as i64) < page_count && pages.iter().all(|page| *page < page_count)
+            }) {
+                let coverage = serde_json::to_string(&pages)?;
+                conn.execute("UPDATE versions SET translation_coverage=? WHERE id=?", params![coverage,id])?;
+                conn.execute("DELETE FROM blocks WHERE version_id=? AND page NOT IN (SELECT value FROM json_each(?))",
+                    params![id,coverage])?;
+            }
+        }
+        // Older sync pulls could leave a completed index marker after deleting
+        // the moved attachment's blocks. Let the next sync rebuild those PDFs.
+        conn.execute("DELETE FROM local_pdf_text_index WHERE NOT EXISTS (
+            SELECT 1 FROM versions v JOIN blocks b ON b.paper_id=v.paper_id AND b.version_id=v.id
+            WHERE v.id=local_pdf_text_index.version_id AND v.sha256=local_pdf_text_index.sha256)", [])?;
+    }
     Ok(())
 }
 
@@ -633,6 +726,18 @@ fn initialize_schema(conn: &Connection, root: &Path) -> Result<()> {
     }
     conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_versions_source ON versions(source_version_id);")?;
     Ok(())
+}
+
+const JOB_SELECT: &str = "SELECT j.id,j.paper_id,j.status,j.pages,j.created_at,j.updated_at,j.error,j.output_version_id,j.source_version_id,p.title,j.thinking FROM jobs j LEFT JOIN papers p ON p.id=j.paper_id";
+
+fn job_json(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "id": row.get::<_, String>(0)?, "paper_id": row.get::<_, String>(1)?, "status": row.get::<_, String>(2)?,
+        "pages": row.get::<_, Option<String>>(3)?, "created_at": row.get::<_, i64>(4)?, "updated_at": row.get::<_, i64>(5)?,
+        "error": row.get::<_, Option<String>>(6)?, "output_version_id": row.get::<_, Option<String>>(7)?,
+        "source_version_id": row.get::<_, Option<String>>(8)?, "title": row.get::<_, Option<String>>(9)?,
+        "thinking": row.get::<_, i64>(10).unwrap_or(0) != 0,
+    }))
 }
 
 impl Library {
@@ -665,6 +770,7 @@ impl Library {
             maintenance: Mutex::new(()),
             translation_tx,
             conn: Mutex::new(conn),
+            external_pdf_hashes: Mutex::new(HashMap::new()),
             emitter: Mutex::new(None),
             gateway: Mutex::new(None),
             gateway_config: Mutex::new(None),
@@ -676,9 +782,14 @@ impl Library {
                 let Some(lib)=weak.upgrade() else {break};
                 // WIDE-15: a cancelled/abandoned queued job is skipped instantly
                 // instead of occupying the worker (and old channel slots).
-                let runnable = lib.get_job(&job).ok().and_then(|value| value["status"].as_str().map(str::to_string))
-                    .map(|status| status == "queued").unwrap_or(false);
-                if !runnable { continue; }
+                let runnable = lib.conn().execute(
+                    "UPDATE jobs SET status='preparing',updated_at=? WHERE id=? AND status='queued'",
+                    params![now_ms(), job],
+                ).is_ok_and(|changed| changed == 1);
+                if !runnable {
+                    lib.clear_cancel(&job);
+                    continue;
+                }
                 engine::run_translation(lib,job,paper,source,pages,source_version_id,thinking);
             }
         })?;
@@ -707,6 +818,7 @@ impl Library {
             maintenance: Mutex::new(()),
             translation_tx,
             conn: Mutex::new(conn),
+            external_pdf_hashes: Mutex::new(HashMap::new()),
             emitter: Mutex::new(None),
             gateway: Mutex::new(None),
             gateway_config: Mutex::new(None),
@@ -824,7 +936,7 @@ impl Library {
                 enabled: r.get::<_, i64>(3)? != 0,
             })
         })?;
-        Ok(rows.filter_map(Result::ok).collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn glossary_terms(&self) -> Result<Vec<GlossaryTerm>> {
@@ -1051,8 +1163,8 @@ impl Library {
             }
 
             // Attach the new bytes as another source version of the same paper.
-            if !dest.exists() {
-                fs::rename(&tmp, &dest)?;
+            if sha256_file(&dest).ok().as_deref() != Some(sha.as_str()) {
+                rename_with_retry(&tmp, &dest)?;
             } else {
                 let _ = fs::remove_file(&tmp);
             }
@@ -1074,8 +1186,8 @@ impl Library {
         // Clean install: move the validated snapshot into the managed store.
         let paper_id = Uuid::new_v4().to_string();
         let version_id = Uuid::new_v4().to_string();
-        if !dest.exists() {
-            fs::rename(&tmp, &dest)?;
+        if sha256_file(&dest).ok().as_deref() != Some(sha.as_str()) {
+            rename_with_retry(&tmp, &dest)?;
         } else {
             let _ = fs::remove_file(&tmp);
         }
@@ -1102,6 +1214,9 @@ impl Library {
                 params![version_id, paper_id, "source", sha, rel, meta.pages, bytes_len, "en", now_ms()],
             )?;
             Self::index_coarse_text(&tx, &paper_id, &version_id, &text)?;
+            if let Some(doi) = meta.doi.as_deref() {
+                tx.execute("INSERT OR REPLACE INTO verified_pdf_dois(paper_id,doi) VALUES(?,?)", params![paper_id, crate::citations::doi(doi)])?;
+            }
             tx.commit()?;
             Ok(())
         })();
@@ -1125,7 +1240,7 @@ impl Library {
                 title=CASE WHEN trim(title)='' THEN ? ELSE title END,
                 authors=CASE WHEN trim(authors)='' THEN ? ELSE authors END,
                 year=COALESCE(NULLIF(year,''), ?),
-                venue=CASE WHEN trim(venue)='' THEN ? ELSE venue END,
+                venue=COALESCE(NULLIF(trim(venue),''), ?),
                 doi=COALESCE(NULLIF(trim(doi),''), ?),
                 arxiv=COALESCE(NULLIF(trim(arxiv),''), ?),
                 abstract=COALESCE(NULLIF(trim(abstract),''), ?)
@@ -1135,6 +1250,9 @@ impl Library {
                 meta.doi, meta.arxiv, meta.abstract_text, paper_id
             ],
         )?;
+        if let Some(doi) = meta.doi.as_deref().map(crate::citations::doi).filter(|value| crate::citations::valid_doi(value)) {
+            conn.execute("INSERT OR REPLACE INTO verified_pdf_dois(paper_id,doi) SELECT id,?1 FROM papers WHERE id=?2 AND lower(trim(doi))=?1", params![doi, paper_id])?;
+        }
         Ok(())
     }
 
@@ -1171,16 +1289,34 @@ impl Library {
     }
 
     pub(crate) fn index_coarse_text(tx: &Connection, paper_id: &str, version_id: &str, text: &str) -> Result<()> {
-        for (page, page_text) in text.split('\u{000c}').enumerate() {
+        Self::index_pdf_pages(tx, paper_id, version_id, text, None, false)?;
+        Ok(())
+    }
+
+    pub(crate) fn index_pdf_pages(tx: &Connection, paper_id: &str, version_id: &str, text: &str, page_map: Option<&[i64]>, missing_only: bool) -> Result<bool> {
+        let present = if missing_only {
+            let mut query = tx.prepare("SELECT DISTINCT page FROM blocks WHERE paper_id=? AND version_id=?")?;
+            let rows = query.query_map(params![paper_id,version_id], |row| row.get::<_,i64>(0))?;
+            rows.collect::<rusqlite::Result<std::collections::HashSet<_>>>()?
+        } else { std::collections::HashSet::new() };
+        let coverage: Option<String> = tx.query_row("SELECT translation_coverage FROM versions WHERE id=?", [version_id], |row| row.get(0))?;
+        let coverage = stored_page_map(coverage.as_deref());
+        let mut searchable = !present.is_empty();
+        let mut insert = tx.prepare_cached("INSERT INTO blocks(id,paper_id,version_id,page,block_index,kind,bbox,text) VALUES(?,?,?,?,?,?,?,?)")?;
+        for (index, page_text) in text.split('\u{000c}').enumerate() {
+          let page = match page_map {
+              Some(map) => match map.get(index) { Some(page) => *page, None => break },
+              None => index as i64,
+          };
+          if present.contains(&page) || coverage.as_ref().is_some_and(|pages| pages.binary_search(&page).is_err()) { continue; }
           for (i, chunk) in page_text.split("\n\n").map(str::trim).filter(|c| c.len()>20).take(2000).enumerate() {
             let id = format!("{:x}", Sha256::digest(format!("{version_id}:{page}:{i}:{chunk}")));
-            tx.execute(
-                "INSERT INTO blocks(id,paper_id,version_id,page,block_index,kind,bbox,text) VALUES(?,?,?,?,?,?,?,?)",
-                params![id, paper_id, version_id, page as i64, i as i64, "text", "[]", chunk],
-            )?;
+            insert.execute(params![id, paper_id, version_id, page, i as i64, "text", "[]", chunk])?;
+            searchable = true;
           }
         }
-        Ok(())
+        tx.execute("INSERT OR REPLACE INTO local_pdf_text_index SELECT id,sha256 FROM versions WHERE id=?", [version_id])?;
+        Ok(searchable)
     }
 
     /// Build one paper payload. Takes a `&Connection` so the LAN read pool can
@@ -1189,7 +1325,13 @@ impl Library {
         let mut stmt = conn.prepare("SELECT * FROM papers WHERE id=?")?;
         let mut rows = stmt.query(params![paper_id])?;
         let row = rows.next()?.ok_or_else(|| anyhow!("paper not found"))?;
+        let verified_doi = row.get::<_, Option<String>>("doi")?.map(|doi| crate::citations::doi(&doi));
+        let is_doi_verified: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM verified_pdf_dois WHERE paper_id=? AND doi=?)",
+            params![paper_id, verified_doi], |row| row.get(0),
+        )?;
         let mut value = json!({
+            "is_doi_verified": is_doi_verified,
             "id": row.get::<_, String>("id")?,
             "title": row.get::<_, String>("title")?,
             "authors": row.get::<_, String>("authors")?,
@@ -1222,7 +1364,7 @@ impl Library {
         drop(stmt);
 
         let versions: Vec<Value> = {
-            let mut stmt = conn.prepare("SELECT id,paper_id,kind,sha256,rel_path,pages,bytes,lang,engine,model,created_at,source_version_id,page_map FROM versions WHERE paper_id=? ORDER BY (rel_path LIKE 'files/legacy-%.pdf'),created_at,id")?;
+            let mut stmt = conn.prepare("SELECT id,paper_id,kind,sha256,rel_path,pages,bytes,lang,engine,model,created_at,source_version_id,page_map,translation_coverage FROM versions WHERE paper_id=? ORDER BY (rel_path LIKE 'files/legacy-%.pdf'),created_at,id")?;
             let rows = stmt.query_map(params![paper_id], |r| {
                 let sha: String = r.get(3)?;
                 let rel: String = r.get(4)?;
@@ -1237,21 +1379,36 @@ impl Library {
                     // BUG-01: `null` means a full translation (identity page
                     // mapping); otherwise every entry is a 0-based SOURCE page.
                     "page_map": r.get::<_, Option<String>>(12)?.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()),
+                    "translation_coverage": r.get::<_, Option<String>>(13)?.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()),
                 }))
             })?;
-            rows.filter_map(Result::ok).collect()
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let categories: Vec<Value> = {
             let mut stmt = conn.prepare("SELECT c.id,c.name,c.color,c.parent_id FROM categories c JOIN paper_categories pc ON pc.category_id=c.id WHERE pc.paper_id=?")?;
             let rows = stmt.query_map(params![paper_id], |r| Ok(json!({"id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "color": r.get::<_, Option<String>>(2)?,"parent_id":r.get::<_,Option<String>>(3)?})))?;
-            rows.filter_map(Result::ok).collect()
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let tags: Vec<Value> = {
             let mut stmt = conn.prepare("SELECT t.id,t.name,t.color FROM tags t JOIN paper_tags pt ON pt.tag_id=t.id WHERE pt.paper_id=?")?;
             let rows = stmt.query_map(params![paper_id], |r| Ok(json!({"id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "color": r.get::<_, Option<String>>(2)?})))?;
-            rows.filter_map(Result::ok).collect()
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         value["versions"] = Value::Array(versions);
+        let positions = {
+            let mut stmt = conn.prepare("SELECT r.version_id,r.page,r.fraction,r.mode,r.read_at FROM reading_positions r JOIN versions v ON v.id=r.version_id AND v.paper_id=r.paper_id WHERE r.paper_id=? ORDER BY r.read_at DESC,r.version_id")?;
+            let rows = stmt.query_map([paper_id], |row| Ok(json!({
+                "version_id": row.get::<_,String>(0)?, "page": row.get::<_,i64>(1)?,
+                "fraction": row.get::<_,f64>(2)?, "mode": row.get::<_,String>(3)?,
+                "read_at": row.get::<_,i64>(4)?,
+            })))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        value["last_read_version_id"] = positions.iter()
+            .find(|position| position["read_at"] == value["last_read_at"] && position["page"] == value["last_read_page"]
+                && position["fraction"] == value["last_read_fraction"] && position["mode"] == value["last_read_mode"])
+            .map(|position| position["version_id"].clone()).unwrap_or(Value::Null);
+        value["reading_positions"] = Value::Array(positions);
         value["categories"] = Value::Array(categories);
         value["tags"] = Value::Array(tags);
         Ok(value)
@@ -1263,7 +1420,11 @@ impl Library {
 
     /// Read-only variant for the LAN HTTP read pool (no write mutex).
     pub fn get_paper_on(conn: &Connection, root: &Path, paper_id: &str) -> Result<Value> {
-        Self::paper_json(conn, root, paper_id)
+        if !conn.is_autocommit() { return Self::paper_json(conn, root, paper_id); }
+        let tx = conn.unchecked_transaction()?;
+        let paper = Self::paper_json(&tx, root, paper_id)?;
+        tx.commit()?;
+        Ok(paper)
     }
 
     /// Cache a generated 1-page digest for `paper_id` (§3.4.1).
@@ -1272,6 +1433,7 @@ impl Library {
     /// touches `updated_at`, so generating one cannot reorder the library.
     /// Only an object with a non-empty `markdown` field is accepted, which
     /// keeps `paper_json`'s parse-and-return contract meaningful.
+    #[cfg(test)]
     pub fn save_digest(&self, paper_id: &str, digest: &Value) -> Result<Value> {
         self.save_digest_for(paper_id, digest, None)
     }
@@ -1293,6 +1455,7 @@ impl Library {
 
     /// Read the cached digest as JSON, `None` when the paper has never been
     /// digested (or an older cached value is no longer valid JSON).
+    #[cfg(test)]
     pub fn digest_json(&self, paper_id: &str) -> Result<Option<Value>> {
         self.digest_json_for(paper_id, None)
     }
@@ -1307,18 +1470,20 @@ impl Library {
             .optional()?;
         let Some((raw, stored_version)) = stored else { anyhow::bail!("论文不存在") };
         let Some(raw) = raw else { return Ok(None) };
+        let Ok(digest) = serde_json::from_str::<Value>(&raw) else { return Ok(None) };
         let primary: Option<String> = conn
             .query_row("SELECT id FROM versions WHERE paper_id=? AND kind='source' ORDER BY (rel_path LIKE 'files/legacy-%.pdf'),created_at,id LIMIT 1", [paper_id], |r| r.get(0))
             .optional()?;
         let wanted = version_id.map(str::to_string).or_else(|| primary.clone());
-        let same = match (stored_version.as_deref(), wanted.as_deref()) {
+        let stored_version = stored_version.as_deref().or_else(|| wanted.as_ref().and_then(|_| digest["version_id"].as_str()));
+        let same = match (stored_version, wanted.as_deref()) {
             (Some(stored), Some(wanted)) => stored == wanted,
             (None, Some(wanted)) => primary.as_deref() == Some(wanted),
             (None, None) => true,
             (Some(_), None) => false,
         };
         if !same { return Ok(None); }
-        Ok(serde_json::from_str::<Value>(&raw).ok())
+        Ok(Some(digest))
     }
 
     pub fn list_papers(&self, query: &str, category: Option<&str>, tag: Option<&str>, trashed: bool, status: Option<&str>) -> Result<Vec<Value>> {
@@ -1357,12 +1522,12 @@ impl Library {
         let params_vec: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
         let ids: Vec<String> = stmt
             .query_map(params_vec.as_slice(), |r| r.get::<_, String>(0))?
-            .filter_map(Result::ok)
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
         ids.iter().map(|id| Self::paper_json(&conn, &self.root, id)).collect()
     }
 
+    #[cfg(test)]
     pub fn update_paper(&self, paper_id: &str, fields: &Value) -> Result<Value> {
         self.update_paper_checked(paper_id, fields, None)
     }
@@ -1370,6 +1535,7 @@ impl Library {
     /// NOTE-01: optimistic revision check.  `expected_updated_at` comes from the
     /// renderer's last successful load/save; a delayed older autosave must not
     /// overwrite a newer note.  `None` keeps the legacy contract.
+    #[cfg(test)]
     pub fn update_paper_checked(&self, paper_id: &str, fields: &Value, expected_updated_at: Option<i64>) -> Result<Value> {
         self.update_paper_with_note_base(paper_id, fields, expected_updated_at, None)
     }
@@ -1381,14 +1547,21 @@ impl Library {
         if let Value::Object(map) = fields {
             for key in allowed {
                 if let Some(v) = map.get(key) {
-                    if key=="short_note"{anyhow::ensure!(v.as_str().unwrap_or("").chars().count()<=300,"一句话速记最多 300 字");}
+                    let text = if v.is_null() && matches!(key, "year" | "venue" | "doi" | "arxiv" | "abstract") {
+                        None
+                    } else {
+                        Some(v.as_str().ok_or_else(|| anyhow!("{key} 必须是文本"))?)
+                    };
+                    if key == "title" { anyhow::ensure!(text.is_some_and(|value| !value.trim().is_empty()), "标题不能为空"); }
+                    if key == "read_status" { anyhow::ensure!(matches!(text, Some("unread" | "reading" | "read")), "无效阅读状态"); }
+                    if key == "short_note" { anyhow::ensure!(text.unwrap_or_default().chars().count() <= 300, "一句话速记最多 300 字"); }
                     sets.push(format!("{key}=?"));
-                    args.push(Box::new(v.as_str().unwrap_or_default().to_string()));
+                    args.push(Box::new(text.map(str::to_string)));
                 }
             }
             if let Some(fav) = map.get("favorite") {
                 sets.push("favorite=?".into());
-                args.push(Box::new(if fav.as_bool().unwrap_or(false) { 1i64 } else { 0i64 }));
+                args.push(Box::new(i64::from(fav.as_bool().ok_or_else(|| anyhow!("favorite 必须是布尔值"))?)));
             }
         }
         if sets.is_empty() {
@@ -1425,26 +1598,37 @@ impl Library {
     /// reshuffle the "recently edited" order or invalidate the edit dialog's
     /// optimistic lock.  Out-of-range values are clamped instead of rejected —
     /// a stale page index (or a twitchy swipe on a tablet) is not an error.
-    pub fn set_reading_position(&self, paper_id: &str, page: i64, fraction: f64, mode: &str) -> Result<Value> {
+    pub fn set_reading_position(&self, paper_id: &str, page: i64, fraction: f64, mode: &str, version_id: Option<&str>) -> Result<Value> {
         let mode = match mode {
             "source" | "translated" | "dual" | "paper-code" => mode,
             _ => "source",
         };
         let fraction = if fraction.is_finite() { fraction.clamp(0.0, 1.0) } else { 0.0 };
         let conn = self.conn();
-        let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM papers WHERE id=?)", [paper_id], |r| r.get(0))?;
-        anyhow::ensure!(exists, "论文不存在");
-        // Unknown/zero-page versions must not squeeze the page to -1; a paper
-        // without any version only guarantees a non-negative page.
-        let pages: Option<i64> = conn.query_row("SELECT MAX(pages) FROM versions WHERE paper_id=? AND pages>0", [paper_id], |r| r.get(0))?;
+        let tx = conn.unchecked_transaction()?;
+        let previous: Option<i64> = tx.query_row("SELECT last_read_at FROM papers WHERE id=?", [paper_id], |row| row.get(0))
+            .optional()?.ok_or_else(|| anyhow!("论文不存在"))?;
+        let pages: Option<i64> = if let Some(version) = version_id {
+            let pages: i64 = tx.query_row("SELECT pages FROM versions WHERE id=? AND paper_id=? AND kind='source'", params![version,paper_id], |row| row.get(0))
+                .optional()?.ok_or_else(|| anyhow!("原文附件不存在"))?;
+            (pages > 0).then_some(pages)
+        } else {
+            tx.query_row("SELECT MAX(pages) FROM versions WHERE paper_id=? AND pages>0", [paper_id], |row| row.get(0))?
+        };
         let page = match pages {
             Some(pages) => page.max(0).min(pages - 1),
             None => page.max(0),
         };
-        conn.execute(
+        let read_at = now_ms().max(previous.unwrap_or(0).saturating_add(1));
+        if let Some(version) = version_id {
+            tx.execute("INSERT INTO reading_positions VALUES(?,?,?,?,?,?) ON CONFLICT(version_id) DO UPDATE SET page=excluded.page,fraction=excluded.fraction,mode=excluded.mode,read_at=excluded.read_at",
+                params![version,paper_id,page,fraction,mode,read_at])?;
+        }
+        tx.execute(
             "UPDATE papers SET last_read_page=?,last_read_fraction=?,last_read_mode=?,last_read_at=? WHERE id=?",
-            params![page, fraction, mode, now_ms(), paper_id],
+            params![page, fraction, mode, read_at, paper_id],
         )?;
+        tx.commit()?;
         Ok(json!({"ok": true}))
     }
 
@@ -1491,19 +1675,26 @@ impl Library {
     }
 
     pub fn trash(&self, paper_id: &str) -> Result<()> {
-        self.conn().execute("UPDATE papers SET deleted_at=?,updated_at=? WHERE id=?", params![now_ms(),now_ms(),paper_id])?;
+        let updated = self.conn().execute("UPDATE papers SET deleted_at=?,updated_at=max(updated_at+1,?) WHERE id=?", params![now_ms(),now_ms(),paper_id])?;
+        anyhow::ensure!(updated != 0, "找不到该论文");
         let jobs:Vec<String>={let conn=self.conn();let mut st=conn.prepare("SELECT id FROM jobs WHERE paper_id=? AND status NOT IN ('completed','failed','cancelled')")?;let rows=st.query_map([paper_id],|r|r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;rows};
         for id in jobs {self.cancel_job(&id)?;}
         Ok(())
     }
 
     pub fn restore(&self, paper_id: &str) -> Result<()> {
-        self.conn().execute("UPDATE papers SET deleted_at=NULL,updated_at=? WHERE id=?", params![now_ms(),paper_id])?;
+        let updated = self.conn().execute("UPDATE papers SET deleted_at=NULL,updated_at=max(updated_at+1,?) WHERE id=?", params![now_ms(),paper_id])?;
+        anyhow::ensure!(updated != 0, "找不到该论文");
         Ok(())
     }
 
     fn param_ids(params: &Value) -> Vec<String> {
-        params.get("paper_ids").and_then(Value::as_array).map(|rows| rows.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
+        let Some(rows) = params["paper_ids"].as_array() else { return Vec::new(); };
+        let mut seen = HashSet::new();
+        rows.iter().filter_map(Value::as_str)
+            .filter(|id| !id.is_empty() && seen.insert(*id))
+            .map(str::to_string)
+            .collect()
     }
 
     pub fn bulk_set_status(&self, params: &Value) -> Result<Value> {
@@ -1516,7 +1707,7 @@ impl Library {
             let conn = self.conn();
             let tx = conn.unchecked_transaction()?;
             for id in &ids {
-                updated += tx.execute("UPDATE papers SET read_status=?,updated_at=? WHERE id=? AND deleted_at IS NULL", params![status, now_ms(), id])?;
+                updated += tx.execute("UPDATE papers SET read_status=?,updated_at=max(updated_at+1,?) WHERE id=? AND deleted_at IS NULL", params![status, now_ms(), id])?;
             }
             tx.commit()?;
         }
@@ -1531,7 +1722,7 @@ impl Library {
             let conn = self.conn();
             let tx = conn.unchecked_transaction()?;
             for id in &ids {
-                updated += tx.execute("UPDATE papers SET deleted_at=?,updated_at=? WHERE id=? AND deleted_at IS NULL", params![now_ms(), now_ms(), id])?;
+                updated += tx.execute("UPDATE papers SET deleted_at=?,updated_at=max(updated_at+1,?) WHERE id=? AND deleted_at IS NULL", params![now_ms(), now_ms(), id])?;
             }
             tx.commit()?;
         }
@@ -1555,7 +1746,7 @@ impl Library {
             let conn = self.conn();
             let tx = conn.unchecked_transaction()?;
             for id in &ids {
-                updated += tx.execute("UPDATE papers SET deleted_at=NULL,updated_at=? WHERE id=? AND deleted_at IS NOT NULL", params![now_ms(), id])?;
+                updated += tx.execute("UPDATE papers SET deleted_at=NULL,updated_at=max(updated_at+1,?) WHERE id=? AND deleted_at IS NOT NULL", params![now_ms(), id])?;
             }
             tx.commit()?;
         }
@@ -1565,15 +1756,7 @@ impl Library {
     pub fn bulk_purge(&self, params: &Value) -> Result<Value> {
         let ids = Self::param_ids(params);
         anyhow::ensure!(!ids.is_empty(), "请选择论文");
-        let mut purged = 0usize;
-        let mut failed = Vec::new();
-        for id in &ids {
-            match self.purge(id) {
-                Ok(_) => purged += 1,
-                Err(err) => failed.push(json!({"paper_id":id,"error":err.to_string()})),
-            }
-        }
-        Ok(json!({"purged":purged,"failed":failed}))
+        Ok(self.purge_ids(&ids))
     }
 
     pub fn empty_trash(&self) -> Result<Value> {
@@ -1583,25 +1766,35 @@ impl Library {
             let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             rows
         };
+        Ok(self.purge_ids(&ids))
+    }
+
+    fn purge_ids(&self, ids: &[String]) -> Value {
         let mut purged = 0usize;
+        let mut retained_files = 0usize;
         let mut failed = Vec::new();
-        for id in &ids {
+        for id in ids {
             match self.purge(id) {
-                Ok(_) => purged += 1,
+                Ok(result) => {
+                    purged += 1;
+                    retained_files += result["retained_files"].as_array().map_or(0, Vec::len);
+                }
                 Err(err) => failed.push(json!({"paper_id":id,"error":err.to_string()})),
             }
         }
-        Ok(json!({"purged":purged,"failed":failed}))
+        json!({"purged":purged,"failed":failed,"retained_files":retained_files})
     }
 
     pub fn purge(&self, paper_id: &str) -> Result<Value> {
         let _maintenance=self.maintenance.lock().unwrap();
+        anyhow::ensure!(!crate::sync::is_running(self), "请等待云同步结束后再永久删除");
         let conn = self.conn();
         let trashed:bool=conn.query_row("SELECT deleted_at IS NOT NULL FROM papers WHERE id=?",[paper_id],|r|r.get(0))?;
         anyhow::ensure!(trashed,"请先移到回收站再永久删除");
         let active:i64=conn.query_row("SELECT count(*) FROM jobs WHERE paper_id=? AND status NOT IN ('completed','failed','cancelled')",[paper_id],|r|r.get(0))?;
         anyhow::ensure!(active==0,"请等待该论文的任务停止后再删除");
         let paths:Vec<String>={let mut st=conn.prepare("SELECT rel_path FROM versions WHERE paper_id=? UNION SELECT rel_path FROM zotero_files WHERE paper_id=? AND status='copied' AND rel_path IS NOT NULL")?;let rows=st.query_map([paper_id,paper_id],|r|r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;rows};
+        let canonical_root = self.root.canonicalize()?;
         let tx=conn.unchecked_transaction()?;
         tx.execute("DELETE FROM papers WHERE id=?",[paper_id])?;
         tx.execute("DELETE FROM jobs WHERE paper_id=?",[paper_id])?;
@@ -1612,13 +1805,34 @@ impl Library {
         for rel in paths {
             let p=Path::new(&rel);
             if p.is_absolute()||p.components().any(|c|!matches!(c,std::path::Component::Normal(_))){continue;}
-            let shared:i64=conn.query_row("SELECT (SELECT count(*) FROM versions WHERE rel_path=?)+(SELECT count(*) FROM zotero_files WHERE rel_path=?)",params![rel,rel],|r|r.get(0))?;
-            if shared>0{continue;}
-            let full=self.root.join(p);
+            let bundle = crate::snapshot::managed_bundle(&rel);
+            let target = bundle.unwrap_or(&rel);
+            let shared: bool = if bundle.is_some() {
+                let prefix = format!("{target}/");
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM versions WHERE rel_path=?1 OR substr(rel_path,1,length(?2))=?2)
+                     OR EXISTS(SELECT 1 FROM zotero_files WHERE rel_path=?1 OR substr(rel_path,1,length(?2))=?2)",
+                    params![target,prefix], |row| row.get(0))?
+            } else {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM versions WHERE rel_path=?1) OR EXISTS(SELECT 1 FROM zotero_files WHERE rel_path=?1)",
+                    [target], |row| row.get(0))?
+            };
+            if shared { continue; }
+            let prefix = format!("{target}/");
+            conn.execute("DELETE FROM sync_blob_base WHERE path=?1 OR (?2 AND substr(path,1,length(?3))=?3)", params![target, bundle.is_some(), prefix])?;
+            let Ok(full) = crate::sync::checked_path(&self.root, target) else {
+                retained.push(rel);
+                continue;
+            };
             // Symlink parents must never redirect a managed deletion outside the library.
-            if let Ok(canonical)=full.canonicalize(){
-                if !canonical.starts_with(self.root.canonicalize()?){retained.push(rel);continue;}
-                match fs::remove_file(&full){Ok(())=>removed.push(rel),Err(_)=>retained.push(rel)}
+            match full.canonicalize() {
+                Ok(canonical) if canonical != canonical_root && canonical.starts_with(&canonical_root) => {
+                    let result = if bundle.is_some() { fs::remove_dir_all(&full) } else { fs::remove_file(&full) };
+                    if result.is_ok() { removed.push(rel); } else { retained.push(rel); }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => retained.push(rel),
             }
         }
         Ok(json!({"removed_files":removed,"retained_files":retained}))
@@ -1634,13 +1848,13 @@ impl Library {
         let cats: Vec<Value> = {
             let mut stmt = conn.prepare("SELECT id,name,color,parent_id,(SELECT count(DISTINCT pc.paper_id) FROM paper_categories pc JOIN papers p ON p.id=pc.paper_id AND p.deleted_at IS NULL WHERE pc.category_id=categories.id) AS paper_count FROM categories ORDER BY sort_order,name")?;
             let mapped = stmt.query_map([], |r| Ok(json!({"id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "color": r.get::<_, Option<String>>(2)?,"parent_id":r.get::<_,Option<String>>(3)?,"paper_count":r.get::<_,i64>(4)?})))?;
-            let collected: Vec<Value> = mapped.filter_map(Result::ok).collect();
+            let collected: Vec<Value> = mapped.collect::<rusqlite::Result<Vec<_>>>()?;
             collected
         };
         let tags: Vec<Value> = {
             let mut stmt = conn.prepare("SELECT id,name,color,(SELECT count(*) FROM paper_tags pt JOIN papers p ON p.id=pt.paper_id AND p.deleted_at IS NULL WHERE pt.tag_id=tags.id) AS paper_count FROM tags ORDER BY name")?;
             let mapped = stmt.query_map([], |r| Ok(json!({"id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "color": r.get::<_, Option<String>>(2)?,"paper_count":r.get::<_,i64>(3)?})))?;
-            let collected: Vec<Value> = mapped.filter_map(Result::ok).collect();
+            let collected: Vec<Value> = mapped.collect::<rusqlite::Result<Vec<_>>>()?;
             collected
         };
         Ok(json!({"categories": cats, "tags": tags}))
@@ -1695,7 +1909,6 @@ impl Library {
     // ---- annotations ----------------------------------------------------
     /// G8 Part A: the only three styles the renderer can draw and the
     /// exporter can map onto ISO 32000 subtypes.
-    pub const ANNOTATION_STYLES: [&'static str; 3] = ["highlight", "underline", "strikeout"];
 
     /// Canonicalize one annotation style.  An absent/blank value keeps the
     /// historic behaviour (`highlight`), which is also the v9 column default.
@@ -1736,12 +1949,13 @@ impl Library {
                 "created_at": r.get::<_, i64>("created_at")?,
             }))
         })?;
-        Ok(rows.filter_map(Result::ok).collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Legacy entry point: every highlight written through the original RPC is
     /// a classic `highlight`, so existing callers keep their exact behaviour.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub fn add_annotation(&self, paper_id: &str, page: i64, rects: Value, quote: &str, color: &str, comment: &str, version_kind: &str, version_id: Option<&str>) -> Result<Value> {
         self.add_annotation_with_style(paper_id, page, rects, quote, color, comment, "highlight", version_kind, version_id)
     }
@@ -1819,16 +2033,20 @@ impl Library {
     /// annotations into the wrong document.
     pub fn version_source_path_for_export(&self, version_id: &str) -> Result<(String, String, PathBuf, Option<Vec<i64>>)> {
         let conn = self.conn();
-        let (paper_id, kind, rel_path, page_map): (String, String, String, Option<String>) = conn
+        let (paper_id, kind, rel_path, page_map, sha): (String, String, String, Option<String>, String) = conn
             .query_row(
-                "SELECT paper_id,kind,rel_path,page_map FROM versions WHERE id=?",
+                "SELECT paper_id,kind,rel_path,page_map,sha256 FROM versions WHERE id=?",
                 params![version_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?
             .ok_or_else(|| anyhow!("版本不存在或已被删除"))?;
+        drop(conn);
         let path = PathBuf::from(&rel_path);
-        let path = if path.is_absolute() { path } else { self.root.join(path) };
+        let path = if path.is_absolute() {
+            self.verify_external_pdf(&path, &sha, true)?;
+            path
+        } else { self.root.join(path) };
         anyhow::ensure!(path.exists(), "PDF 文件不存在，无法导出批注");
         Ok((paper_id, kind, path, stored_page_map(page_map.as_deref())))
     }
@@ -1838,10 +2056,10 @@ impl Library {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT page,rects,quote,comment,color,COALESCE(style,'highlight') FROM annotations
-             WHERE version_id=? OR (version_id IS NULL AND paper_id=(SELECT paper_id FROM versions WHERE id=?))
+             WHERE version_id=?1 OR (version_id IS NULL AND (paper_id, version_kind) IN (SELECT paper_id,kind FROM versions WHERE id=?1))
              ORDER BY page,created_at",
         )?;
-        let rows = stmt.query_map(params![version_id, version_id], |r| {
+        let rows = stmt.query_map([version_id], |r| {
             let rects: String = r.get(1)?;
             Ok(crate::pdf_export::AnnotationRow {
                 page: r.get(0)?,
@@ -1909,6 +2127,12 @@ impl Library {
                 page
             }
         };
+        if kind == "translated" {
+            let coverage: Option<String> = conn.query_row("SELECT translation_coverage FROM versions WHERE id=?", [version_id], |row| row.get(0))?;
+            if stored_page_map(coverage.as_deref()).is_some_and(|pages| pages.binary_search(&stored_page).is_err()) {
+                return Ok(());
+            }
+        }
         let prepared: Vec<(String,i64,String,String,String)> = blocks.iter().enumerate().filter_map(|(i,block)| {
             let text=block.get("text").and_then(Value::as_str).unwrap_or("").trim();
             if text.is_empty() { return None; }
@@ -1952,7 +2176,7 @@ impl Library {
                 "text": r.get::<_, String>(5)?,
             }))
         })?;
-        Ok(rows.filter_map(Result::ok).collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn search_blocks(&self, paper_id: &str, query: &str, limit: i64) -> Result<Vec<Value>> {
@@ -1966,7 +2190,7 @@ impl Library {
                 "text": r.get::<_, String>(5)?,
             }))
         })?;
-        Ok(rows.filter_map(Result::ok).collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     // ---- versions / jobs ------------------------------------------------
@@ -1980,45 +2204,93 @@ impl Library {
         Ok(if p.is_absolute() { p } else { self.root.join(p) })
     }
 
+    fn verify_external_pdf(&self, path: &Path, expected: &str, force: bool) -> Result<()> {
+        let stamp = external_pdf_stamp(path).context("Zotero 外链 PDF 不可用，请检查路径或重新迁移附件")?;
+        if !force && self.external_pdf_hashes.lock().unwrap().get(path)
+            .is_some_and(|(cached, hash)| *cached == stamp && hash == expected) {
+            return Ok(());
+        }
+        let actual = sha256_file(path)?;
+        anyhow::ensure!(actual == expected && external_pdf_stamp(path)? == stamp,
+            "Zotero 外链 PDF 已变化，请重新迁移附件。原版本的批注仍然保留。");
+        let mut cache = self.external_pdf_hashes.lock().unwrap();
+        if cache.len() >= 128 && !cache.contains_key(path) { cache.clear(); }
+        cache.insert(path.to_path_buf(), (stamp, actual));
+        Ok(())
+    }
+
+    pub fn pdf_stream_path(&self, version_id: &str) -> Result<PathBuf> {
+        let conn = self.conn();
+        let (rel, sha, linked): (String, String, bool) = conn.query_row(
+            "SELECT v.rel_path,v.sha256, EXISTS(SELECT 1 FROM zotero_files z WHERE z.paper_id=v.paper_id AND z.rel_path=v.rel_path AND z.status='linked') FROM versions v WHERE v.id=?",
+            [version_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?.ok_or_else(|| anyhow!("version not found"))?;
+        drop(conn);
+        let path = Path::new(&rel);
+        let root = self.root.canonicalize()?;
+        let full = if path.is_absolute() {
+            anyhow::ensure!(linked, "未登记的外部 PDF");
+            let full = path.canonicalize()?;
+            self.verify_external_pdf(&full, &sha, false)?;
+            full
+        } else {
+            anyhow::ensure!(crate::sync_model::safe_path(&rel), "无效的 PDF 路径");
+            let full = root.join(path).canonicalize()?;
+            anyhow::ensure!(full.starts_with(&root), "PDF 路径越出论文库");
+            full
+        };
+        anyhow::ensure!(full.is_file() && full.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf")), "无效的 PDF 文件");
+        Ok(full)
+    }
+
     pub fn paper_pdf(&self, paper_id: &str, kind: &str, version_id: Option<&str>) -> Result<Value> {
         let conn = self.conn();
         let row = conn
             .query_row(
-                "SELECT id,rel_path,pages,bytes FROM versions WHERE paper_id=? AND kind=? AND (? IS NULL OR id=?) ORDER BY (rel_path LIKE 'files/legacy-%.pdf'),CASE WHEN kind='source' THEN created_at ELSE -created_at END,id LIMIT 1",
+                "SELECT id,rel_path,pages,bytes,sha256 FROM versions WHERE paper_id=? AND kind=? AND (? IS NULL OR id=?) ORDER BY (rel_path LIKE 'files/legacy-%.pdf'),CASE WHEN kind='source' THEN created_at ELSE -created_at END,id LIMIT 1",
                 params![paper_id, kind, version_id, version_id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?)),
             )
             .optional()?;
-        let (id, rel, pages, bytes) = row.ok_or_else(|| anyhow!("no {kind} version"))?;
-        anyhow::ensure!(!rel.starts_with("files/legacy-") || self.root.join(&rel).is_file(), "此历史版本的 PDF 不可用，批注仍保留。可重新导入原始 PDF。");
-        let path = if Path::new(&rel).is_absolute() { PathBuf::from(rel) } else { self.root.join(rel) };
+        let (id, rel, pages, bytes, sha) = row.ok_or_else(|| anyhow!("no {kind} version"))?;
+        drop(conn);
+        anyhow::ensure!(rel != historical_pdf_path(&sha) || sha256_file(&self.root.join(&rel)).ok().as_deref()==Some(sha.as_str()), "此历史版本的 PDF 不可用，批注仍保留。可重新导入原始 PDF。");
+        let path = if Path::new(&rel).is_absolute() {
+            let full = Path::new(&rel).canonicalize().context("Zotero 外链 PDF 不可用，请检查路径或重新迁移附件")?;
+            self.verify_external_pdf(&full, &sha, true)?;
+            full
+        } else { self.root.join(rel) };
         Ok(json!({"version_id": id, "path": path.to_string_lossy(), "pages": pages, "bytes": bytes}))
     }
 
     /// Resolve a specific source attachment (supplementary PDFs) or the primary one.
     pub fn source_version_for(&self, paper_id: &str, version_id: Option<&str>) -> Result<(String, PathBuf)> {
-        let (id, rel_path): (String, String) = if let Some(version_id) = version_id {
+        let (id, rel_path, sha): (String, String, String) = if let Some(version_id) = version_id {
             self.conn()
                 .query_row(
-                    "SELECT id,rel_path FROM versions WHERE id=? AND paper_id=? AND kind='source'",
+                    "SELECT id,rel_path,sha256 FROM versions WHERE id=? AND paper_id=? AND kind='source'",
                     params![version_id, paper_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?
                 .ok_or_else(|| anyhow!("找不到该原文附件"))?
         } else {
             self.conn()
                 .query_row(
-                    "SELECT id,rel_path FROM versions WHERE paper_id=? AND kind='source' ORDER BY (rel_path LIKE 'files/legacy-%.pdf'),created_at,id LIMIT 1",
+                    "SELECT id,rel_path,sha256 FROM versions WHERE paper_id=? AND kind='source' ORDER BY (rel_path LIKE 'files/legacy-%.pdf'),created_at,id LIMIT 1",
                     params![paper_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?
                 .ok_or_else(|| anyhow!("paper has no source PDF"))?
         };
         anyhow::ensure!(!rel_path.starts_with("files/legacy-") || self.root.join(&rel_path).is_file(), "此历史版本的 PDF 不可用，批注仍保留。可重新导入原始 PDF。");
         let p = PathBuf::from(&rel_path);
-        Ok((id, if p.is_absolute() { p } else { self.root.join(p) }))
+        let path = if p.is_absolute() {
+            self.verify_external_pdf(&p, &sha, true)?;
+            p
+        } else { self.root.join(p) };
+        Ok((id, path))
     }
 
     /// Queue one translation job.  `thinking=false` (the default for the
@@ -2046,9 +2318,14 @@ impl Library {
             // cancelled channel entries.
             let queued:i64=conn.query_row("SELECT count(*) FROM jobs WHERE status='queued'",[],|r|r.get(0))?;
             anyhow::ensure!(queued<32,"翻译队列已满（32 个任务排队），请稍后重试");
+            if let Some(selector) = pages.as_deref() {
+                let source_pages: i64 = conn.query_row("SELECT pages FROM versions WHERE id=?", [&source_id], |row| row.get(0))?;
+                anyhow::ensure!(parse_pages_selector(selector).is_some_and(|selected| selected.iter().all(|page| *page < source_pages)),
+                    "页码范围无效，请输入 1–{source_pages} 内的页码或范围");
+            }
             conn.execute("INSERT INTO jobs(id,paper_id,status,pages,created_at,updated_at,source_version_id,thinking) VALUES(?,?,?,?,?,?,?,?)",params![job_id,paper_id,"queued",pages,now_ms(),now_ms(),source_id,if thinking {1} else {0}])?;
+            self.cancels.lock().unwrap().insert(job_id.clone(),Arc::new(AtomicBool::new(false)));
         }
-        self.cancels.lock().unwrap().insert(job_id.clone(),Arc::new(AtomicBool::new(false)));
         if self.translation_tx.send((job_id.clone(),paper_id.into(),src,pages,Some(source_id),thinking)).is_err(){
             self.set_job_status(&job_id,"failed",Some("翻译队列已满，请稍后重试"),None);
             self.clear_cancel(&job_id);
@@ -2096,29 +2373,27 @@ impl Library {
     }
 
     pub fn shutdown(&self)->Result<Value>{
+        for (id, flag) in self.cancels.lock().unwrap().iter() {
+            if id.starts_with("ai:") { flag.store(true, Ordering::SeqCst); }
+        }
+        crate::sync::cancel(self);
         let ids:Vec<String>={let conn=self.conn();let mut st=conn.prepare("SELECT id FROM jobs WHERE status NOT IN ('completed','failed','cancelled')")?;let rows=st.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;rows};
         for id in &ids{self.cancel_job(id)?;}
+        if let Some(gateway) = self.gateway() { gateway.shutdown(); }
         Ok(json!({"stopping":ids.len()}))
     }
 
     pub fn list_jobs(&self) -> Result<Value> {
-        let ids:Vec<String>={let conn=self.conn();let mut st=conn.prepare("SELECT id FROM jobs ORDER BY created_at DESC,id DESC LIMIT 100")?;let rows=st.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;rows};
-        Ok(Value::Array(ids.iter().map(|id|self.get_job(id)).collect::<Result<Vec<_>>>()?))
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!("{JOB_SELECT} ORDER BY j.created_at DESC,j.id DESC LIMIT 100"))?;
+        let rows = stmt.query_map([], job_json)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Value::Array(rows))
     }
 
     pub fn get_job(&self, job_id: &str) -> Result<Value> {
         let conn = self.conn();
         let row = conn
-            .query_row("SELECT j.id,j.paper_id,j.status,j.pages,j.created_at,j.updated_at,j.error,j.output_version_id,j.source_version_id,p.title,j.thinking FROM jobs j LEFT JOIN papers p ON p.id=j.paper_id WHERE j.id=?", params![job_id], |r| {
-                Ok(json!({
-                    "id": r.get::<_, String>(0)?, "paper_id": r.get::<_, String>(1)?, "status": r.get::<_, String>(2)?,
-                    "pages": r.get::<_, Option<String>>(3)?, "created_at": r.get::<_, i64>(4)?, "updated_at": r.get::<_, i64>(5)?,
-                    "error": r.get::<_, Option<String>>(6)?, "output_version_id": r.get::<_, Option<String>>(7)?,
-                    "source_version_id": r.get::<_, Option<String>>(8)?,
-                    "title": r.get::<_, Option<String>>(9)?,
-                    "thinking": r.get::<_, i64>(10).unwrap_or(0) != 0,
-                }))
-            })
+            .query_row(&format!("{JOB_SELECT} WHERE j.id=?"), [job_id], job_json)
             .optional()?;
         Ok(row.unwrap_or(Value::Null))
     }
@@ -2158,15 +2433,19 @@ impl Library {
                 None => tx.query_row("SELECT pages FROM versions WHERE paper_id=? AND kind='source' ORDER BY (rel_path LIKE 'files/legacy-%.pdf'),created_at,id LIMIT 1", params![paper_id], |r| r.get(0)).optional()?.unwrap_or(pages),
             };
             let selected_map = selected.as_deref().and_then(parse_pages_selector);
-            let page_map = if pages == source_pages {
-                None
+            let (page_map, translation_coverage) = if pages == source_pages {
+                // A full-sized output still uses identity page coordinates.
+                // Record which of those pages were actually translated.
+                let coverage = selected_map.as_ref().filter(|map| (map.len() as i64) < pages)
+                    .map(serde_json::to_string).transpose()?;
+                (None, coverage)
             } else if selected_map.as_ref().map(|map| map.len() as i64) == Some(pages) {
-                selected_map.map(|map| serde_json::to_string(&map).unwrap_or_default())
+                (selected_map.as_ref().map(serde_json::to_string).transpose()?, None)
             } else {
                 anyhow::bail!("翻译输出页数（{pages}）与请求页码/页码映射不一致，已拒绝发布；请重试或整篇翻译");
             };
             rename_with_retry(&tmp,&dest)?;
-            tx.execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,lang,engine,model,created_at,source_version_id,page_map) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",params![version_id,paper_id,"translated",sha,dest_rel,pages,bytes,"zh-CN","babeldoc",model,now_ms(),source_version_id,page_map])?;
+            tx.execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,lang,engine,model,created_at,source_version_id,page_map,translation_coverage) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![version_id,paper_id,"translated",sha,dest_rel,pages,bytes,"zh-CN","babeldoc",model,now_ms(),source_version_id,page_map,translation_coverage])?;
             tx.execute("UPDATE papers SET updated_at=? WHERE id=?",params![now_ms(),paper_id])?;
             tx.execute("UPDATE jobs SET status='completed',updated_at=?,output_version_id=?,error=NULL WHERE id=?",params![now_ms(),version_id,job_id])?;
             tx.commit()?;
@@ -2474,10 +2753,10 @@ impl Library {
     // ---- gateway --------------------------------------------------------
     pub fn ensure_gateway(&self) -> Result<()> {
         let key = std::env::var("MOONLIGHT_UPSTREAM_KEY").unwrap_or_default();
-        if key.is_empty() {
+        let upstream = std::env::var("MOONLIGHT_UPSTREAM").unwrap_or_else(|_| "https://api.deepseek.com/v1".into());
+        if key.is_empty() && !engine::is_loopback_upstream(&upstream) {
             return Err(anyhow!("model credential is not configured"));
         }
-        let upstream = std::env::var("MOONLIGHT_UPSTREAM").unwrap_or_else(|_| "https://api.deepseek.com/v1".into());
         let model = std::env::var("MOONLIGHT_MODEL").unwrap_or_else(|_| "deepseek-flash".into());
         // Batch G4 fix: an older saved config (or a plain env override) may have
         // no MOONLIGHT_PRESET.  Inferring "deepseek" from its absence injected
@@ -2571,6 +2850,13 @@ impl Library {
         }
     }
 
+    pub fn fallback_chat_model(&self) -> Option<String> {
+        if self.gateway_config().is_some_and(|config| !config.chat_upstream.is_empty()) {
+            return None;
+        }
+        self.chat_model()
+    }
+
     /// Hot-reload the loopback gateway from a saved configuration
     /// (`reload_gateway`): same port, same token, only upstream/model/key swap.
     pub fn reload_gateway(&self, params: &Value) -> Result<Value> {
@@ -2599,6 +2885,18 @@ impl Library {
         }))
     }
 
+    pub fn saved_key_for(&self, upstream: &str) -> Option<String> {
+        let same = |saved: &str| {
+            engine::normalize_upstream(saved).ok().zip(engine::normalize_upstream(upstream).ok())
+                .is_some_and(|(saved, requested)| saved == requested)
+        };
+        if let Some(config) = self.gateway_config() {
+            return (same(&config.upstream) && !config.api_key.is_empty()).then_some(config.api_key);
+        }
+        let saved = std::env::var("MOONLIGHT_UPSTREAM").unwrap_or_else(|_| "https://api.deepseek.com/v1".into());
+        same(&saved).then(|| std::env::var("MOONLIGHT_UPSTREAM_KEY").ok()).flatten().filter(|key| !key.trim().is_empty())
+    }
+
     /// Merge one request over the current (or environment) configuration.
     fn resolve_gateway_config(&self, params: &Value) -> Result<GatewayConfig> {
         let current = self.gateway_config();
@@ -2617,13 +2915,14 @@ impl Library {
             .unwrap_or_else(|| {
                 std::env::var("MOONLIGHT_UPSTREAM").unwrap_or_else(|_| "https://api.deepseek.com/v1".into())
             });
+        let upstream = engine::normalize_upstream(&upstream)?;
         let model = field("model")
             .or_else(|| current.as_ref().map(|config| config.model.clone()))
             .unwrap_or_else(|| std::env::var("MOONLIGHT_MODEL").unwrap_or_else(|_| "deepseek-flash".into()));
         let api_key = field("api_key")
-            .or_else(|| current.as_ref().map(|config| config.api_key.clone()).filter(|key| !key.is_empty()))
-            .or_else(|| std::env::var("MOONLIGHT_UPSTREAM_KEY").ok().filter(|key| !key.is_empty()))
-            .ok_or_else(|| anyhow!("缺少 API Key：请先填写 API Key"))?;
+            .or_else(|| self.saved_key_for(&upstream))
+            .or_else(|| engine::is_loopback_upstream(&upstream).then(String::new))
+            .ok_or_else(|| anyhow!("缺少 API Key：请先填写该 API 地址的 Key"))?;
         let qps = match params.get("qps").and_then(Value::as_i64) {
             Some(value) if (1..=20).contains(&value) => value as u32,
             Some(_) => return Err(anyhow!("翻译 QPS 应为 1–20 的整数")),
@@ -2690,7 +2989,7 @@ impl Library {
             .unwrap_or_default();
         let chat_api_key = chat_field("chat_api_key")
             .or_else(|| chat_field("chat_key"))
-            .or_else(|| current.as_ref().map(|config| config.chat_api_key.clone()))
+            .or_else(|| current.as_ref().filter(|config| config.chat_upstream == chat_upstream).map(|config| config.chat_api_key.clone()))
             .unwrap_or_default();
         let chat_preset = chat_field("chat_preset")
             .or_else(|| chat_field("chat_provider_preset"))
@@ -3161,7 +3460,7 @@ mod gateway_tests {
         let result = lib.translation_probe(&json!({"base_url": draft.base_url, "model": "draft-model"})).unwrap();
         assert_eq!(result["ok"], json!(true), "{result}");
         assert_eq!(result["model"], json!("draft-model"));
-        assert_eq!(draft.seen.lock().unwrap()[0].auth, "Bearer fixture-key");
+        assert!(draft.seen.lock().unwrap()[0].auth.is_empty(), "draft addresses must never receive the saved key");
         assert_eq!(lib.gateway().unwrap().base_url, live_gateway);
         drop(lib);
         std::fs::remove_dir_all(root).unwrap();
@@ -3780,7 +4079,7 @@ mod gateway_tests {
             params![Uuid::new_v4().to_string(), paper_id, "source", "sha-reading", "files/reading.pdf", 12i64, 1i64, "en", now_ms()],
         ).unwrap();
 
-        assert_eq!(lib.set_reading_position(&paper_id, 99, 1.8, "dual").unwrap(), json!({"ok": true}));
+        assert_eq!(lib.set_reading_position(&paper_id, 99, 1.8, "dual", None).unwrap(), json!({"ok": true}));
         let paper = lib.get_paper(&paper_id).unwrap();
         assert_eq!(paper["last_read_page"], json!(11), "page must clamp to pages-1");
         assert_eq!(paper["last_read_fraction"], json!(1.0), "fraction must clamp to 1");
@@ -3788,7 +4087,7 @@ mod gateway_tests {
         assert!(paper["last_read_at"].as_i64().unwrap() > 0, "last_read_at must be stamped: {paper}");
         assert_eq!(paper["updated_at"], json!(1234), "阅读进度不得改动 updated_at");
 
-        lib.set_reading_position(&paper_id, -5, -0.4, "bogus-mode").unwrap();
+        lib.set_reading_position(&paper_id, -5, -0.4, "bogus-mode", None).unwrap();
         let paper = lib.get_paper(&paper_id).unwrap();
         assert_eq!(paper["last_read_page"], json!(0), "negative page clamps to 0");
         assert_eq!(paper["last_read_fraction"], json!(0.0), "fraction must clamp to 0");
@@ -3802,12 +4101,12 @@ mod gateway_tests {
             "INSERT INTO papers(id,title,authors,imported_at,updated_at) VALUES(?,?,?,?,?)",
             params![versionless, "No PDF", "A", now_ms(), 7i64],
         ).unwrap();
-        lib.set_reading_position(&versionless, -2, 0.5, "paper-code").unwrap();
+        lib.set_reading_position(&versionless, -2, 0.5, "paper-code", None).unwrap();
         let versionless_paper = lib.get_paper(&versionless).unwrap();
         assert_eq!(versionless_paper["last_read_page"], json!(0));
         assert_eq!(versionless_paper["last_read_mode"], json!("paper-code"));
 
-        let error = lib.set_reading_position("no-such-paper", 0, 0.0, "source").err().expect("missing paper must error").to_string();
+        let error = lib.set_reading_position("no-such-paper", 0, 0.0, "source", None).err().expect("missing paper must error").to_string();
         assert!(error.contains("论文不存在"), "{error}");
         drop(lib);
         fs::remove_dir_all(root).unwrap();
@@ -3821,7 +4120,7 @@ mod gateway_tests {
             "INSERT INTO papers(id,title,authors,imported_at,updated_at) VALUES(?,?,?,?,?)",
             params![paper_id, "Synced", "A", now_ms(), now_ms()],
         ).unwrap();
-        lib.set_reading_position(&paper_id, 3, 0.25, "translated").unwrap();
+        lib.set_reading_position(&paper_id, 3, 0.25, "translated", None).unwrap();
         let documents = crate::sync_model::export(&lib.conn()).unwrap();
         let key = format!("paper:{paper_id}");
         let doc = &documents[&key];
@@ -3837,6 +4136,33 @@ mod gateway_tests {
         let applied = lib.get_paper(&paper_id).unwrap();
         assert_eq!(applied["last_read_fraction"], json!(0.25));
         assert_eq!(applied["last_read_mode"], json!("translated"));
+        drop(lib);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn attachment_positions_are_clamped_separately_and_survive_sync() {
+        let (lib, root) = temp_library();
+        let conn = lib.conn();
+        conn.execute("INSERT INTO papers(id,title,authors,imported_at,updated_at) VALUES('p','Two PDFs','',0,1)", []).unwrap();
+        conn.execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,created_at) VALUES
+            ('main','p','source','m','files/main.pdf',12,1,1),('appendix','p','source','a','files/appendix.pdf',3,1,2)", []).unwrap();
+        drop(conn);
+        lib.set_reading_position("p", 5, 0.3, "source", Some("main")).unwrap();
+        lib.set_reading_position("p", 8, 0.5, "dual", Some("appendix")).unwrap();
+        let doc = crate::sync_model::load(&lib.conn(), "paper:p").unwrap();
+        assert_eq!(doc["reading_positions"]["main"]["page"], 5);
+        assert_eq!(doc["reading_positions"]["appendix"]["page"], 2);
+        {
+            let conn = lib.conn();
+            conn.execute("DELETE FROM reading_positions", []).unwrap();
+            crate::sync_model::apply(&conn, "paper:p", &doc).unwrap();
+        }
+        let paper = lib.get_paper("p").unwrap();
+        assert_eq!(paper["last_read_version_id"], "appendix");
+        assert_eq!(paper["reading_positions"].as_array().unwrap().len(), 2);
+        assert_eq!(paper["updated_at"], 1);
+        assert!(lib.set_reading_position("p", 0, 0.0, "source", Some("unknown")).is_err());
         drop(lib);
         fs::remove_dir_all(root).unwrap();
     }
@@ -4382,6 +4708,48 @@ mod gateway_tests {
     }
 
     #[test]
+    fn full_sized_partial_translation_keeps_coverage_across_upgrade_and_sync() {
+        let (lib, root) = temp_library();
+        let pdf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../corpus/raw/attn.pdf");
+        let imported = lib.import_one(&pdf).unwrap();
+        let paper = imported["paper_id"].as_str().unwrap();
+        let source = imported["version_id"].as_str().unwrap();
+        lib.conn().execute("INSERT INTO jobs(id,paper_id,status,pages,created_at,updated_at,source_version_id)
+            VALUES('job-coverage',?,'translating','2',1,1,?)", params![paper, source]).unwrap();
+        let version = lib.attach_translation(paper, &pdf, "job-coverage", Some(source)).unwrap();
+        let read_coverage = |lib: &Library| {
+            lib.get_paper(paper).unwrap()["versions"].as_array().unwrap().iter()
+                .find(|row| row["id"] == version).unwrap()["translation_coverage"].clone()
+        };
+        assert_eq!(read_coverage(&lib), json!([1]));
+        let blocks = vec![json!({"text":"an untranslated reference should never be indexed"})];
+        lib.set_blocks(paper, &version, 4, blocks.clone()).unwrap();
+        assert!(lib.blocks(paper, &version, 4).unwrap().is_empty());
+
+        lib.conn().execute_batch("ALTER TABLE versions DROP COLUMN translation_coverage;
+            DELETE FROM schema_migrations WHERE version=12;").unwrap();
+        // Populate the stale index state a v11 library could have accumulated.
+        lib.conn().execute("INSERT INTO blocks(id,paper_id,version_id,page,block_index,kind,bbox,text)
+            VALUES('stale',?,?,4,0,'text','[]','untranslated text')", params![paper,version]).unwrap();
+        drop(lib);
+
+        let lib = Library::new(&root).unwrap();
+        assert_eq!(read_coverage(&lib), json!([1]));
+        assert!(lib.blocks(paper, &version, 4).unwrap().is_empty());
+        let key = format!("paper:{paper}");
+        let doc = crate::sync_model::load(&lib.conn(), &key).unwrap();
+        assert!(doc["versions"][&version].get("translation_coverage").is_none());
+        assert_eq!(doc["translation_coverage"][&version], json!([1]));
+        let (receiver, receiver_root) = temp_library();
+        crate::sync_model::apply(&receiver.conn(), &key, &doc).unwrap();
+        assert_eq!(read_coverage(&receiver), json!([1]));
+        drop(receiver);
+        drop(lib);
+        fs::remove_dir_all(receiver_root).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn mcp_does_not_create_a_missing_library() {
         let root = std::env::temp_dir().join(format!("moonlight-mcp-missing-{}", Uuid::new_v4()));
         assert!(Library::open_for_mcp(&root).is_err());
@@ -4434,9 +4802,12 @@ mod gateway_tests {
         assert!(lib.get_job(&job_id).is_ok());
         lib.cancel_job(&job_id).unwrap();
         // A genuinely queued backlog still rejects new work.
+        // Use a separate paper because the first job may still be cancelling.
+        lib.conn().execute("INSERT INTO papers(id,title,authors,imported_at,updated_at) VALUES('probe','Probe','',0,0)",[]).unwrap();
+        lib.conn().execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,created_at) VALUES('probe-v','probe','source','h','files/x.pdf',1,1,0)",[]).unwrap();
         lib.conn().execute("UPDATE jobs SET status='queued' WHERE id LIKE 'cancelled-%'",[]).unwrap();
         assert_eq!(lib.conn().query_row("SELECT COUNT(*) FROM jobs WHERE status='queued'",[],|r|r.get::<_,i64>(0)).unwrap(), 32);
-        let error = lib.start_translation("p", None, None, false).unwrap_err().to_string();
+        let error = lib.start_translation("probe", None, None, false).unwrap_err().to_string();
         assert!(error.contains("队列已满"), "{error}");
         if let Some(gateway) = lib.gateway() { gateway.shutdown(); }
         drop(lib);

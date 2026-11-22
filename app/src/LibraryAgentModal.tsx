@@ -1,3 +1,4 @@
+import ModalBackdrop from "./ModalBackdrop";
 import { useMemo, useState } from "react";
 import { Check, Sparkles, X } from "lucide-react";
 import { api } from "./api";
@@ -255,14 +256,14 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
   const allSelected = !!plan?.length && selected.size === plan.length;
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <ModalBackdrop onClose={onClose} busy={applying || loading}>
       <section className="modal library-agent-modal" role="dialog" aria-label="整理 Agent" onClick={(event) => event.stopPropagation()}>
         <header className="modal-head">
           <div>
             <h2>🤖 整理 Agent</h2>
             <p className="muted small">先预览变更（Plan），逐条勾选确认后再应用（Apply）；不会静默修改论文库。已选 {paperIds.length} 篇。</p>
           </div>
-          <button className="icon-btn" aria-label="关闭整理 Agent" onClick={onClose}><X size={18} /></button>
+          <button className="icon-btn" aria-label="关闭整理 Agent" disabled={applying || loading} onClick={onClose}><X size={18} /></button>
         </header>
 
         <div className="segmented agent-goals" role="group" aria-label="整理目标">
@@ -324,12 +325,12 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
 
         <div className="modal-actions">
           <span className="muted small agent-count">已选 {selected.size} / {plan?.length ?? 0} 条{appliedIds.size ? ` · 已应用 ${appliedIds.size} 条` : ""}</span>
-          <button type="button" className="btn" disabled={applying} onClick={onClose}>取消</button>
+          <button type="button" className="btn" disabled={applying || loading} onClick={onClose}>取消</button>
           <button type="button" className="btn primary" disabled={busy || !pendingRows.length} onClick={() => void apply()}>
             <Check size={14} />{applying ? "正在应用…" : "应用已选变更"}
           </button>
         </div>
       </section>
-    </div>
+    </ModalBackdrop>
   );
 }

@@ -38,10 +38,11 @@ pub fn folder_delete(lib:&Library,p:&Value)->Result<Value> {
     let id=category_param(p,"请选择要删除的目录")?;
     let conn=lib.conn();let tx=conn.unchecked_transaction()?;
     let parent:Option<String>=tx.query_row("SELECT parent_id FROM categories WHERE id=?",[&id],|r|r.get(0)).optional()?.ok_or_else(||anyhow!("目录不存在"))?;
+    ensure_children_can_move(&tx, &id, parent.as_deref())?;
     let children=tx.execute("UPDATE categories SET parent_id=? WHERE parent_id=?",params![parent,id])?;
     let papers=tx.execute("DELETE FROM paper_categories WHERE category_id=?",[&id])?;
     tx.execute("DELETE FROM categories WHERE id=?",[&id])?;
-    validate_tree(&tx)?;ensure_siblings_unique(&tx)?;tx.commit()?;
+    validate_tree(&tx)?;tx.commit()?;
     Ok(json!({"ok":true,"deleted":id,"parent_id":parent,"reparented":children,"papers_unassigned":papers}))
 }
 pub fn folder_move(lib:&Library,p:&Value)->Result<Value> {
@@ -60,10 +61,11 @@ pub fn folder_merge(lib:&Library,p:&Value)->Result<Value> {
     let parent:Option<String>=tx.query_row("SELECT parent_id FROM categories WHERE id=?",[source],|r|r.get(0)).optional()?.ok_or_else(||anyhow!("目录不存在"))?;
     ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM categories WHERE id=?)",[target],|r|r.get::<_,bool>(0))?,"目标目录不存在");
     let papers=tx.execute("INSERT OR IGNORE INTO paper_categories(paper_id,category_id) SELECT paper_id,? FROM paper_categories WHERE category_id=?",params![target,source])?;
+    ensure_children_can_move(&tx, source, parent.as_deref())?;
     let children=tx.execute("UPDATE categories SET parent_id=? WHERE parent_id=?",params![parent,source])?;
     tx.execute("DELETE FROM paper_categories WHERE category_id=?",[source])?;
     tx.execute("DELETE FROM categories WHERE id=?",[source])?;
-    validate_tree(&tx)?;ensure_siblings_unique(&tx)?;tx.commit()?;
+    validate_tree(&tx)?;tx.commit()?;
     Ok(json!({"ok":true,"merged":source,"into":target,"papers_moved":papers,"reparented":children}))
 }
 fn category_param(p:&Value,missing:&str)->Result<String> {
@@ -77,7 +79,13 @@ pub fn bulk_assign(lib:&Library,p:&Value)->Result<Value> {
     let conn=lib.conn();let tx=conn.unchecked_transaction()?;
     if let Some(folder)=folder{ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM categories WHERE id=?)",[folder],|r|r.get::<_,bool>(0))?,"目录不存在");}
     let mut tag_ids=vec![];
-    for tag in tags {let name=tag.as_str().unwrap_or("").trim();ensure!(!name.is_empty()&&name.chars().count()<=100,"标签应为 1–100 字");let id=uuid::Uuid::new_v4().to_string();tx.execute("INSERT OR IGNORE INTO tags(id,name) VALUES(?,?)",params![id,name])?;tag_ids.push(tx.query_row("SELECT id FROM tags WHERE name=?",[name],|r|r.get::<_,String>(0))?);}
+    for tag in tags {let name=tag.as_str().unwrap_or("").trim();ensure!(!name.is_empty()&&name.chars().count()<=100,"标签应为 1–100 字");let existing: Option<String> = tx.query_row("SELECT id FROM tags WHERE name=? COLLATE NOCASE ORDER BY name=? DESC,id LIMIT 1", params![name,name], |r|r.get(0)).optional()?;
+        let id = if let Some(id) = existing { id } else {
+            let id = uuid::Uuid::new_v4().to_string();
+            tx.execute("INSERT INTO tags(id,name) VALUES(?,?)", params![id,name])?;
+            id
+        };
+        tag_ids.push(id);}
     let unique:HashSet<&str>=ids.iter().map(|id|id.as_str().ok_or_else(||anyhow!("无效论文 ID"))).collect::<Result<_>>()?;
     for id in &unique {
         ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM papers WHERE id=? AND deleted_at IS NULL)",[id],|r|r.get::<_,bool>(0))?,"论文不存在或已移入回收站");
@@ -162,25 +170,46 @@ pub fn short_note(lib:&Library,p:&Value)->Result<Value> {
     tx.commit()?;Ok(json!({"saved":true}))
 }
 // Safe flattening also tolerates malformed/orphaned parent links from older synced libraries.
-pub fn validate_tree(conn:&rusqlite::Connection)->Result<()> {
+pub(crate) fn directory_parents(conn: &rusqlite::Connection) -> Result<std::collections::BTreeMap<String, Option<String>>> {
     let mut stmt=conn.prepare("SELECT id,parent_id FROM categories")?;
-    let parents=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?)))?.collect::<rusqlite::Result<HashMap<_,_>>>()?;
-    for start in parents.keys(){let mut cursor=Some(start.clone());let mut seen=HashSet::new();while let Some(id)=cursor{ensure!(seen.insert(id.clone()),"目录同步产生循环，请先调整目录层级");ensure!(seen.len()<=32,"目录层级超过限制");cursor=parents.get(&id).cloned().flatten();}}
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn invalid_directory_path(parents: &std::collections::BTreeMap<String, Option<String>>) -> Option<(&'static str, Vec<String>)> {
+    for start in parents.keys() {
+        let mut chain: Vec<String> = Vec::new();
+        let mut cursor = Some(start);
+        while let Some(id) = cursor {
+            if let Some(at) = chain.iter().position(|ancestor| ancestor == id) {
+                return Some(("目录同步产生循环，请先调整目录层级", chain.split_off(at)));
+            }
+            chain.push(id.clone());
+            if chain.len() > 32 { return Some(("目录层级超过限制", chain)); }
+            cursor = parents.get(id).and_then(Option::as_ref);
+        }
+    }
+    None
+}
+
+pub fn validate_tree(conn:&rusqlite::Connection)->Result<()> {
+    if let Some((error, _)) = invalid_directory_path(&directory_parents(conn)?) {
+        anyhow::bail!("{error}");
+    }
     Ok(())
 }
 
 /// LIB-03: organization operations that lift children must not create two
 /// siblings with the same name.  (Global imports/sync may legitimately have
 /// same-named roots from different sources, so this is not in `validate_tree`.)
-fn ensure_siblings_unique(conn:&rusqlite::Connection)->Result<()> {
-    let mut names=conn.prepare("SELECT parent_id,name FROM categories")?;
-    let rows=names.query_map([],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut seen=HashSet::new();
-    for (parent,name) in rows {
-        // DS-15: the move path uses COLLATE NOCASE, so the reparent path must
-        // also treat `Case Collision` and `case collision` as the same name.
-        let key=(parent,name.to_lowercase());
-        ensure!(seen.insert(key),"同级目录不能重名：{name}（请先重命名冲突目录）");
+fn ensure_children_can_move(conn: &rusqlite::Connection, source: &str, parent: Option<&str>) -> Result<()> {
+    let mut statement = conn.prepare("SELECT name FROM categories WHERE id<>?1 AND parent_id IS ?2")?;
+    let mut used = statement.query_map(params![source, parent], |row| row.get::<_, String>(0))?
+        .map(|row| row.map(|name| name.to_lowercase()))
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    for row in statement.query_map(params![source, source], |row| row.get::<_, String>(0))? {
+        let name = row?;
+        ensure!(used.insert(name.to_lowercase()), "同级目录不能重名：{name}（请先重命名冲突目录）");
     }
     Ok(())
 }
@@ -350,7 +379,7 @@ pub fn merge_papers(lib: &Library, p: &Value) -> Result<Value> {
             let versions: Vec<(String, String, String)> = {
                 let mut stmt = tx.prepare("SELECT id,sha256,kind FROM versions WHERE paper_id=?")?;
                 let rows = stmt.query_map([secondary_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-                rows.filter_map(std::result::Result::ok).collect()
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
             let mut skipped_versions: Vec<(String, String)> = Vec::new();
             for (version_id, sha, kind) in versions {
@@ -365,6 +394,7 @@ pub fn merge_papers(lib: &Library, p: &Value) -> Result<Value> {
                     Some(existing_id) => skipped_versions.push((version_id, existing_id)),
                     None => {
                         tx.execute("UPDATE versions SET paper_id=? WHERE id=?", params![primary_id, version_id])?;
+                        tx.execute("UPDATE reading_positions SET paper_id=? WHERE version_id=?", params![primary_id, version_id])?;
                     }
                 }
             }
@@ -372,8 +402,17 @@ pub fn merge_papers(lib: &Library, p: &Value) -> Result<Value> {
             // blocks would otherwise survive under a re-pointed paper_id.
             tx.execute("UPDATE blocks SET paper_id=? WHERE paper_id=?", params![primary_id, secondary_id])?;
             let _ = tx.execute("UPDATE blocks_fts SET paper_id=? WHERE paper_id=?", params![primary_id, secondary_id]);
-            for (skipped_id, _) in &skipped_versions {
-                tx.execute("DELETE FROM blocks WHERE paper_id=? AND version_id=?", params![primary_id, skipped_id])?;
+            for (skipped_id, kept_id) in &skipped_versions {
+                tx.execute("DELETE FROM blocks WHERE version_id=?1 AND kind<>'ocr' AND page IN (
+                    SELECT page FROM blocks WHERE version_id=?2 AND kind='ocr'
+                    EXCEPT SELECT page FROM blocks WHERE version_id=?1 AND kind='ocr'
+                )", params![kept_id, skipped_id])?;
+                tx.execute("WITH missing(page) AS MATERIALIZED (
+                    SELECT page FROM blocks WHERE version_id=?1
+                    EXCEPT SELECT page FROM blocks WHERE version_id=?2
+                ) UPDATE blocks SET version_id=?2 WHERE version_id=?1 AND page IN (SELECT page FROM missing)",
+                    params![skipped_id, kept_id])?;
+                tx.execute("DELETE FROM blocks WHERE version_id=?", [skipped_id])?;
             }
             // LIB-04: chat citations embed version ids in their `sources` JSON;
             // remap them before the secondary paper (and its version rows) is deleted.

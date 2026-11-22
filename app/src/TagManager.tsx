@@ -1,3 +1,4 @@
+import ModalBackdrop from "./ModalBackdrop";
 import { useEffect, useMemo, useState } from "react";
 import { Palette, Tag, Trash2 } from "lucide-react";
 import { api } from "./api";
@@ -22,12 +23,12 @@ export default function TagManager({ tags, onChanged, onClose }: { tags: TagType
   useEffect(() => {
     setName(current?.name || "");
     setColor(current?.color || "");
-    setError(""); setMessage("");
+    setError("");
   }, [selected, current?.name, current?.color]);
 
-  const run = async (action: () => Promise<void>, done: string) => {
-    setBusy(true); setError("");
-    try { await action(); await onChanged(); setMessage(done); }
+  const run = async (action: () => Promise<string | void>, done: string) => {
+    setBusy(true); setError(""); setMessage("");
+    try { const detail = await action(); await onChanged(); setMessage(detail || done); }
     catch (e) { setError((e as Error).message); }
     finally { setBusy(false); }
   };
@@ -50,16 +51,16 @@ export default function TagManager({ tags, onChanged, onClose }: { tags: TagType
       void run(async () => {
         const result = await api.tagDelete(current.id);
         setSelected("");
-        setMessage(`标签已删除，${result.papers_unassigned} 篇论文解除关联`);
+        return `标签已删除，${result.papers_unassigned} 篇论文解除关联`;
       }, "标签已删除");
     });
   };
 
-  return <div className="modal-backdrop" onClick={onClose}>
+  return <ModalBackdrop onClose={onClose} busy={busy}>
     <section className="modal tag-manager" onClick={(event) => event.stopPropagation()} aria-label="管理标签">
       <header className="modal-head">
         <div><h2>管理标签</h2><p className="muted small">重命名、改色或删除标签；删除只解除论文关联。</p></div>
-        <button className="icon-btn" aria-label="关闭标签管理" onClick={onClose}>×</button>
+        <button className="icon-btn" aria-label="关闭标签管理" disabled={!!busy} onClick={onClose}>×</button>
       </header>
       <div className="tag-manager-body">
         <div className="tag-list">
@@ -82,8 +83,6 @@ export default function TagManager({ tags, onChanged, onClose }: { tags: TagType
               <button className={`swatch clear ${color ? "" : "on"}`} aria-label="清除颜色" onClick={() => setColor("")}>无</button>
             </div>
             <p className="muted small">颜色会显示在论文标签胶囊上，保存后立即生效。</p>
-            {error && <p className="error-box" role="alert">{error}</p>}
-            {message && <p className="report-box" role="status">{message}</p>}
             <div className="row-actions">
               <button className="btn primary" disabled={busy} onClick={save}>保存标签</button>
               <button className="btn danger" disabled={busy} onClick={remove}><Trash2 size={13} />删除标签</button>
@@ -91,6 +90,8 @@ export default function TagManager({ tags, onChanged, onClose }: { tags: TagType
           </>}
         </div>
       </div>
+      {error && <p className="error-box" role="alert">{error}</p>}
+      {message && <p className="report-box" role="status">{message}</p>}
     </section>
-  </div>;
+  </ModalBackdrop>;
 }

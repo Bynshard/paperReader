@@ -49,7 +49,10 @@ describe('LAN / PWA PDF export fallback (Batch G2)', () => {
       expect(anchors).toHaveLength(1);
       const anchor = anchors[0];
       expect(anchor.download).toBe('论文译文.pdf');
-      expect(anchor.href.endsWith('/api/pdf/v-7?token=abc123')).toBe(true);
+      const url = new URL(anchor.href);
+      expect(url.pathname).toBe('/api/pdf/v-7');
+      expect(url.searchParams.get('token')).toBe('abc123');
+      expect(url.searchParams.get('download')).toBe('论文译文.pdf');
       expect(anchor.isConnected, 'anchor must not stay in the DOM').toBe(false);
     } finally {
       restore();

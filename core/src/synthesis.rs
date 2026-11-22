@@ -101,7 +101,7 @@ pub fn matrix(lib: &Arc<Library>, params: &Value) -> Result<Value> {
     // scores pages against the comparison rather than one arbitrary sub-topic.
     let question = format!(
         "对比维度：{}。请检索各维度相关的原文证据（方法、数据集、指标、局限）。",
-        dimensions.join("、")
+        truncate_chars(&dimensions.join("、"), 15_000)
     );
     let mut contexts = Vec::with_capacity(paper_ids.len());
     for paper_id in &paper_ids {
@@ -216,11 +216,7 @@ fn load_context(lib: &Library, paper_id: &str, question: &str) -> Result<PaperCo
             .chars()
             .take(300)
             .collect(),
-        digest: metadata["digest"]["markdown"]
-            .as_str()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_string),
+        digest: None,
         excerpts: Vec::new(),
     };
     let request = json!({
@@ -230,7 +226,11 @@ fn load_context(lib: &Library, paper_id: &str, question: &str) -> Result<PaperCo
     });
     // `prepare` fails when there is no readable body at all; the digest-only
     // fallback above is legitimate for a paper whose PDF has not been opened.
-    if let Ok(prepared) = ai::prepare(lib, &request) {
+    let prepared = ai::prepare(lib, &request).ok();
+    let version_id = prepared.as_ref().and_then(|value| value["context_info"]["version_id"].as_str());
+    context.digest = lib.digest_json_for(paper_id, version_id)?
+        .and_then(|digest| digest["markdown"].as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_string));
+    if let Some(prepared) = prepared {
         if let Some(sources) = prepared["sources"].as_array() {
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             for source in sources {
@@ -300,10 +300,11 @@ fn render_paper(
     } else {
         for (excerpt_index, excerpt) in context.excerpts.iter().enumerate() {
             out.push_str(&format!(
-                "[P{}-{}] (p.{}) {}\n",
+                "[P{}-{}] (p.{}) version_id={} {}\n",
                 index + 1,
                 excerpt_index + 1,
                 excerpt.page + 1,
+                excerpt.version_id.as_deref().unwrap_or(""),
                 truncate_chars(&excerpt.text, excerpt_cap)
             ));
         }
@@ -348,19 +349,15 @@ fn assemble_prompt(dimensions: &[String], contexts: &[PaperContext], budget: usi
 /// Strip a ```json … ``` fence while preserving the payload.
 fn strip_code_fence(reply: &str) -> &str {
     let trimmed = reply.trim();
-    let body = if let Some(rest) = trimmed.strip_prefix("```") {
+    let Some(rest) = trimmed.strip_prefix("```") else { return trimmed };
+    let body = {
         let rest = rest
             .strip_prefix("json")
             .or_else(|| rest.strip_prefix("JSON"))
             .unwrap_or(rest);
-        rest.trim_start()
-    } else {
-        trimmed
+        rest.trim()
     };
-    match body.rfind("```") {
-        Some(end) => body[..end].trim_end(),
-        None => body,
-    }
+    body.strip_suffix("```").unwrap_or(body).trim_end()
 }
 
 /// First `{` … last `}` slice, for models that wrap JSON in prose.
@@ -411,18 +408,15 @@ fn normalize_cell(cell: &Value, context: &PaperContext) -> Option<Value> {
     }
     let mut out = json!({"text": truncate_chars(text, CELL_TEXT_CHARS)});
     // The model cites human 1-based pages; evidence pages are 0-based.
-    if let Some(page) = page.and_then(cell_page) {
-        if page >= 1 && context.excerpts.iter().any(|excerpt| excerpt.page + 1 == page) {
+    if let Some(page) = page.and_then(cell_page).filter(|page| *page >= 1) {
+        let mut candidates = context.excerpts.iter().filter(|excerpt| excerpt.page + 1 == page);
+        let evidence = match version_id {
+            Some(id) => candidates.find(|excerpt| excerpt.version_id.as_deref() == Some(id)),
+            None => candidates.next(),
+        };
+        if let Some(evidence) = evidence {
             out["page"] = json!(page);
-        }
-    }
-    if let Some(version_id) = version_id {
-        if context
-            .excerpts
-            .iter()
-            .any(|excerpt| excerpt.version_id.as_deref() == Some(version_id))
-        {
-            out["version_id"] = json!(version_id);
+            if let Some(version) = &evidence.version_id { out["version_id"] = json!(version); }
         }
     }
     Some(out)
@@ -713,6 +707,23 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("至少"), "unexpected error: {error}");
+        drop(lib);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn primary_evidence_does_not_use_the_supplement_digest() {
+        let (lib, root) = temp_library("supplement-digest");
+        seed_paper(&lib, "p1", "Paper One", &["Primary transformer attention evidence is indexed."]);
+        lib.conn().execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,created_at) VALUES('supplement','p1','source','s','files/appendix.pdf',1,1,99)", []).unwrap();
+        lib.save_digest_for("p1", &json!({"markdown":"Supplement only finding"}), Some("supplement")).unwrap();
+        let context = load_context(&lib, "p1", "attention evidence").unwrap();
+        assert!(!context.excerpts.is_empty());
+        assert!(context.excerpts.iter().all(|excerpt| excerpt.version_id.as_deref() != Some("supplement")));
+        assert!(context.digest.is_none());
+        assert!(normalize_cell(&json!({"text":"wrong attachment", "page":context.excerpts[0].page+1,"version_id":"supplement"}), &context).unwrap().get("page").is_none());
+        lib.save_digest_for("p1", &json!({"markdown":"Legacy supplement finding","version_id":"supplement"}), None).unwrap();
+        assert!(load_context(&lib, "p1", "attention evidence").unwrap().digest.is_none());
         drop(lib);
         std::fs::remove_dir_all(root).unwrap();
     }

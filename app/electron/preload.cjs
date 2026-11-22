@@ -2,8 +2,8 @@ const { contextBridge, ipcRenderer, webUtils } = require("electron");
 
 const draftFlushers = new Set();
 ipcRenderer.on("app:flush-drafts", async (_event, request) => {
-  await Promise.allSettled([...draftFlushers].map((flush) => Promise.resolve().then(flush)));
-  ipcRenderer.send("app:drafts-flushed", request);
+  const results = await Promise.allSettled([...draftFlushers].map((flush) => Promise.resolve().then(flush)));
+  ipcRenderer.send("app:drafts-flushed", request, results.every((result) => result.status === "fulfilled" && result.value !== false));
 });
 
 /**
@@ -36,6 +36,7 @@ contextBridge.exposeInMainWorld("moonlight", {
   pickDirectory: () => ipcRenderer.invoke("dialog:pick-directory"),
   revealAttachment: (paperId, fileId) => ipcRenderer.invoke("attachment:reveal", { paperId, fileId }),
   syncSettings: () => ipcRenderer.invoke('sync:settings'),
+  testSync: (profile) => ipcRenderer.invoke('sync:test', { profile }),
   configureSync: (input) => ipcRenderer.invoke('sync:configure',input),
   lanInfo: () => ipcRenderer.invoke('lan:info'),
   configureLan: (input) => ipcRenderer.invoke('lan:configure',input),

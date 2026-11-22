@@ -1,4 +1,5 @@
 import { chromium } from '@playwright/test';
+import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -94,7 +95,7 @@ async function main() {
     window.moonlight = {
       call: (method, params) => send(method, params),
       pickPdfs: async () => [],
-      readPdf: async () => ({ bytes: pdf, versionId: 'v1', pages: 3 }),
+      readPdf: async (_paperId, kind, versionId) => ({ bytes: pdf, versionId: versionId ?? (kind === 'translated' ? 'v2' : 'v1'), pages: 3 }),
       pickDirectory: async () => null,
       revealAttachment: async () => undefined,
       syncSettings: async () => ({ profile: null, credentials_saved: false, auto_minutes: 0 }),
@@ -123,7 +124,16 @@ async function main() {
   await page.getByText('编辑资料').click();
   await page.waitForSelector('.paper-editor');
   await shot('14-paper-editor');
-  await page.click('button[aria-label="关闭编辑"]');
+  const editor = page.getByRole('dialog', { name: '编辑论文资料' });
+  const note = editor.getByRole('textbox', { name: '论文笔记' });
+  await note.fill('未保存的试验笔记');
+  await page.keyboard.press('Escape');
+  const confirm = page.getByRole('alertdialog');
+  await confirm.getByRole('button', { name: '继续编辑' }).click();
+  assert.equal(await note.inputValue(), '未保存的试验笔记');
+  await editor.getByRole('button', { name: '关闭编辑' }).click();
+  await confirm.getByRole('button', { name: '放弃修改' }).click();
+  await editor.waitFor({ state: 'hidden' });
   await page.getByRole('button', { name: '卡片', exact: true }).click();
   await page.waitForSelector('.card-row');
   await shot('15-cards');
@@ -142,8 +152,14 @@ async function main() {
   await page.click('button[aria-label="关闭任务中心"]');
   await page.getByText('设置与状态').click();
   await page.waitForSelector('.settings-modal');
+  const settingsFocus = () => page.evaluate(() => !!document.activeElement?.closest('.settings-modal'));
+  assert.equal(await settingsFocus(), true);
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(await settingsFocus(), true);
+  await page.keyboard.press('Tab');
+  assert.equal(await settingsFocus(), true);
   await shot('03-settings-general');
-  await page.getByRole('button', { name: '翻译引擎' }).click();
+  await page.getByRole('button', { name: '模型与 API（DeepSeek）', exact: true }).click();
   await shot('04-settings-translation');
   await page.getByRole('button', { name: '测试 API 连接' }).click();
   await page.waitForTimeout(400);

@@ -18,8 +18,22 @@ const queryClient = new QueryClient({ defaultOptions: { queries: {
   staleTime: 30_000, gcTime: 60_000, retry: 1, refetchOnWindowFocus: false,
 } } });
 
+class ErrorBoundary extends React.Component<React.PropsWithChildren, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() { return { failed: true }; }
+
+  render() {
+    if (this.state.failed) return <main className="empty" role="alert">
+      <h2>阅读界面发生错误</h2>
+      <button className="btn primary" onClick={() => window.location.reload()}>重新加载</button>
+    </main>;
+    return this.props.children;
+  }
+}
+
 createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    <QueryClientProvider client={queryClient}><ConfirmProvider><App /></ConfirmProvider></QueryClientProvider>
+    <ErrorBoundary><QueryClientProvider client={queryClient}><ConfirmProvider><App /></ConfirmProvider></QueryClientProvider></ErrorBoundary>
   </React.StrictMode>,
 );

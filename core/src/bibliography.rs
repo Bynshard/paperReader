@@ -182,7 +182,7 @@ fn decode_bib_value(raw: &str, macros: &HashMap<String, String>) -> String {
             } else {
                 segment
             };
-            if !inner.starts_with(['{', '"']) && !inner.contains(' ') {
+            if segment == inner && !inner.contains(' ') {
                 if let Some(value) = macros.get(&inner.to_ascii_lowercase()) {
                     return value.clone();
                 }
@@ -287,10 +287,9 @@ fn entry_from_bib_fields(fields: &[(String, String)]) -> Result<BibEntry, String
     if doi.is_empty() {
         doi = doi_from_url(&url);
     }
-    let mut arxiv = get("eprint");
-    if arxiv.is_empty() {
-        arxiv = get("arxiv");
-    }
+    let arxiv = [get("arxiv"), get("eprint")]
+        .into_iter()
+        .find(|id| crate::citations::valid_arxiv(&crate::citations::arxiv(id))).unwrap_or_default();
     let venue = {
         let journal = get("journal");
         if !journal.is_empty() {
@@ -490,7 +489,7 @@ pub fn parse_ris(text: &str) -> Vec<Result<BibEntry, String>> {
             year,
             venue,
             doi: doi.trim().to_string(),
-            arxiv: arxiv.trim().to_string(),
+            arxiv: if crate::citations::valid_arxiv(&crate::citations::arxiv(&arxiv)) { arxiv.trim().to_string() } else { String::new() },
             abstract_text: taken
                 .get("abstract")
                 .cloned()
@@ -508,9 +507,9 @@ pub fn parse_ris(text: &str) -> Vec<Result<BibEntry, String>> {
         }
         let mut chars = line.chars();
         let tag: String = chars.by_ref().take(2).collect::<String>().trim().to_ascii_uppercase();
-        if tag.len() != 2 || !tag.chars().all(|c| c.is_ascii_alphanumeric()) {
+        if tag.len() != 2 || !tag.chars().all(|c| c.is_ascii_alphanumeric()) || !chars.as_str().trim_start().starts_with('-') {
             // BIB-05: RIS wraps long abstracts on indented continuation lines.
-            if line.starts_with(' ') && matches!(last_tag.as_str(), "AB" | "N2") {
+            if matches!(last_tag.as_str(), "AB" | "N2") {
                 if let Some(existing) = fields.get_mut("abstract") {
                     if !existing.is_empty() {
                         existing.push(' ');

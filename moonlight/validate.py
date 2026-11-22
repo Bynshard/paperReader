@@ -225,7 +225,7 @@ def gate_table(
     range_results: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     gates = []
-    geo_ok = all(r["analysis"]["geometry"]["ok"] for r in results if r.get("analysis"))
+    geo_ok = bool(results) and all(r.get("analysis") and r["analysis"]["geometry"]["ok"] for r in results)
     gates.append(
         {
             "id": "document_geometry",
@@ -316,7 +316,7 @@ def gate_table(
         )
 
     if range_results is not None:
-        ok = all(r.get("status") == "completed" and r.get("geometry_ok") for r in range_results)
+        ok = bool(range_results) and all(r.get("status") == "completed" and r.get("geometry_ok") for r in range_results)
         gates.append(
             {
                 "id": "page_range_mapping",

@@ -83,11 +83,12 @@ pub fn create(lib:&Library,parent:&Path)->Result<Value>{
             if !key.starts_with("file:") {continue;}
             let Ok(remote)=serde_json::from_str::<Value>(&remote) else {continue;};
             let Some(hash)=remote["hash"].as_str().filter(|hash|hash.len()==64&&hash.chars().all(|c|c.is_ascii_hexdigit())) else {continue;};
-            let from=lib.root().join(".sync").join(&target).join("objects").join(&hash[..2]).join(hash);
+            let from=crate::sync::cached_object_path(lib.root(),&target,hash);
             if !from.is_file() {continue;}
-            let to=temp.join(".sync").join(&target).join("objects").join(&hash[..2]).join(hash);
+            let to=crate::sync::cached_object_path(&temp,&target,hash);
             fs::create_dir_all(to.parent().unwrap())?;
             fs::copy(&from,&to)?;
+            ensure!(sha256_file(&to)?==hash,"同步冲突缓存校验失败：{key}");
         }
         snapshot.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;drop(snapshot);
         let mut files=vec![];manifest(&temp,&temp,&mut files)?;
@@ -196,8 +197,8 @@ mod tests {
     fn restore_preserves_sync_seen_state_and_objects() {
         let root = temp_dir("sync");
         let lib = Library::new(&root.join("library")).unwrap();
-        let hash = format!("ab{}", "b".repeat(62));
-        let object = lib.root().join(format!(".sync/target/objects/ab/{hash}"));
+        let hash = crate::library::sha256_bytes(b"blob");
+        let object = lib.root().join(format!(".sync/target/objects/{hash}"));
         fs::create_dir_all(object.parent().unwrap()).unwrap();
         fs::write(&object, b"blob").unwrap();
         lib.conn().execute("INSERT INTO sync_seen(target,id,device,sequence) VALUES('target','commit-1','device',1)", []).unwrap();
@@ -205,7 +206,7 @@ mod tests {
         lib.conn().execute("INSERT INTO sync_conflicts(id,target,key,base,remote,paths,created_at) VALUES('c1','target','file:files/x.pdf','null',?,'[\"files/x.pdf\"]',0)", params![serde_json::json!({"hash":hash,"bytes":4}).to_string()]).unwrap();
         // R-05: an orphaned object that no conflict references must not leak into
         // a new backup after the paper was permanently deleted.
-        let orphan = lib.root().join(format!(".sync/target/objects/ab/{}", "c".repeat(64)));
+        let orphan = lib.root().join(format!(".sync/target/objects/{}", "c".repeat(64)));
         fs::create_dir_all(orphan.parent().unwrap()).unwrap();
         fs::write(&orphan, b"deleted-pdf-bytes").unwrap();
         let backup = create(&lib, &root.join("backups")).unwrap();
@@ -213,8 +214,8 @@ mod tests {
         let restored_lib = Library::new(Path::new(restored["path"].as_str().unwrap())).unwrap();
         let seen: i64 = restored_lib.conn().query_row("SELECT COUNT(*) FROM sync_seen WHERE id='commit-1'", [], |r| r.get(0)).unwrap();
         assert_eq!(seen, 1, "restore must not replay already-seen commits");
-        assert!(restored_lib.root().join(format!(".sync/target/objects/ab/{hash}")).is_file(), "conflict blobs survive restore");
-        assert!(!restored_lib.root().join(format!(".sync/target/objects/ab/{}", "c".repeat(64))).exists(), "orphaned deleted bytes must not be backed up");
+        assert!(restored_lib.root().join(format!(".sync/target/objects/{hash}")).is_file(), "conflict blobs survive restore");
+        assert!(!restored_lib.root().join(format!(".sync/target/objects/{}", "c".repeat(64))).exists(), "orphaned deleted bytes must not be backed up");
         let revision: i64 = restored_lib.conn().query_row("SELECT value FROM sync_export_revision WHERE target='target'", [], |r| r.get(0)).unwrap();
         assert_eq!(revision, 3);
         drop(restored_lib);

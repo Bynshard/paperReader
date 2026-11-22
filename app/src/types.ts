@@ -15,14 +15,16 @@ export type Version = {
   available?: boolean;
   /** Partial translation: 0-based SOURCE page indexes; null/absent = identity. */
   page_map?: number[] | null;
+  /** 0-based covered pages when a partial translation retains all PDF pages. */
+  translation_coverage?: number[] | null;
 };
 
 export type Category = { id: string; name: string; color?: string | null; parent_id?:string|null; paper_count?: number };
 export type ImportedAttachment = { id:string; title:string; content_type:string; status:"copied"|"linked"|"missing"|"failed"; version_id?:string|null };
 export type SyncProfile = {provider:'qiniu'|'aliyun'|'webdav'|'s3';endpoint:string;bucket:string;region:string;prefix:string;username:string;password?:string;access_key?:string;secret_key?:string;force_path_style:boolean;request_rate?:number};
 export type SyncSettings = {profile:SyncProfile|null;credentials_saved:boolean;auto_minutes:number};
-export type SyncStatus = {id?:string;configured:boolean;running:boolean;status?:'idle'|'running'|'completed'|'failed'|'cancelled';phase?:string;error?:string;conflicts?:number;report?:{pulled:number;pushed:number;changed_documents:number;uploaded_files:number}};
-export type SyncConflict = {id:string;key:string;local:any;remote:any;base:any;paths:string[];created_at:number};
+export type SyncStatus = {id?:string;configured:boolean;running:boolean;status?:'idle'|'running'|'completed'|'failed'|'cancelled';phase?:string;error?:string;conflicts?:number;report?:{pulled:number;pushed:number;changed_documents:number;uploaded_files:number;indexed_documents?:number;index_needs_ocr?:number;index_failed?:number}};
+export type SyncConflict = {id:string;key:string;local:any;remote:any;base:any;paths:string[];created_at:number;directory?:{local_parent:string;remote_parent:string}};
 
 export type Tag = { id: string; name: string; color?: string | null; paper_count?: number };
 
@@ -52,6 +54,12 @@ export type Paper = {
   digest?: { markdown: string; generated_at: number; model?: string | null; version_id?: string | null } | null;
   /** DS-16: source attachment that produced the cached digest. */
   digest_version_id?: string | null;
+  last_read_page?: number | null;
+  last_read_fraction?: number | null;
+  last_read_mode?: string | null;
+  last_read_at?: number | null;
+  last_read_version_id?: string | null;
+  reading_positions?: { version_id: string; page: number; fraction: number; mode: string; read_at: number }[];
   versions: Version[];
 };
 

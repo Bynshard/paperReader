@@ -42,7 +42,7 @@ describe('TaskCenter humanised failures',()=>{
   it('shows the human card, the suggested action and a collapsed raw-log details block',async()=>{
     render(<TaskCenter onClose={vi.fn()} onOpen={vi.fn()}/>);
     expect(await screen.findByText('API Key 无效或未配置')).toBeTruthy();
-    expect(screen.getByText(/请前往「设置 → AI 问答服务」/)).toBeTruthy();
+    expect(screen.getByText(/请前往「设置 → 模型与 API/)).toBeTruthy();
     const summary=screen.getByText('查看原始技术日志');
     const details=summary.closest('details');
     expect(details).toBeTruthy();
@@ -52,11 +52,11 @@ describe('TaskCenter humanised failures',()=>{
     expect(screen.getByRole('button',{name:/关闭思考快速重试/})).toBeTruthy();
   });
 
-  it('opens AI settings for the open-settings action',async()=>{
+  it('opens the document translation settings when its key is rejected',async()=>{
     const onOpenSettings=vi.fn();
     render(<TaskCenter onClose={vi.fn()} onOpen={vi.fn()} onOpenSettings={onOpenSettings}/>);
     fireEvent.click(await screen.findByRole('button',{name:/前往设置填写 Key/}));
-    expect(onOpenSettings).toHaveBeenCalledWith('ai');
+    expect(onOpenSettings).toHaveBeenCalledWith('translation');
   });
 
   it('quick-retries a thinking job with thinking disabled',async()=>{
@@ -81,6 +81,23 @@ describe('TaskCenter humanised failures',()=>{
     expect(await screen.findByText('42%')).toBeTruthy();
     expect(screen.getByRole('progressbar',{name:'翻译进度'}).getAttribute('aria-valuenow')).toBe('42');
     expect(screen.getByText('Translating 42%')).toBeTruthy();
+    act(()=>{callbacks[0]({event:'job',jobId:'j1',phase:'typesetting'} as JobEvent);});
+    expect(screen.getByRole('progressbar',{name:'翻译进度'}).getAttribute('aria-valuenow')).toBe('42');
+    expect(screen.getByText('Translating 42%')).toBeTruthy();
+  });
+
+  it('ignores an older job list that resolves after the completion refresh',async()=>{
+    let listener!: Parameters<typeof api.onEvent>[0];
+    let finishOld!: (rows:LibraryJob[])=>void;
+    listJobs.mockImplementationOnce(()=>new Promise((resolve)=>{finishOld=resolve;}))
+      .mockResolvedValue([job({status:'completed',error:undefined})]);
+    onEvent.mockImplementation((callback)=>{listener=callback;return ()=>undefined;});
+    render(<TaskCenter onClose={vi.fn()} onOpen={vi.fn()}/>);
+    act(()=>listener({event:'job',jobId:'j1',status:'completed'}));
+    expect(await screen.findByText('已完成')).toBeTruthy();
+    await act(async()=>finishOld([job({status:'translating',error:undefined})]));
+    expect(screen.getByText('已完成')).toBeTruthy();
+    expect(screen.queryByRole('button',{name:'停止'})).toBeNull();
   });
 
   it('keeps the legacy onClose / onOpen contract without the new callbacks',async()=>{

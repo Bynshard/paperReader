@@ -51,7 +51,7 @@ function isVisibleOnAnyDisplay(bounds, displays) {
 }
 
 function clamp(value, min, max) {
-  return Math.min(Math.max(value, min), Math.max(min, max));
+  return Math.min(Math.max(value, min), max);
 }
 
 /**

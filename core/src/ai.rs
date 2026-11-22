@@ -7,7 +7,7 @@
 //! 3. 用词频 + IDF + 文档长度归一（BM25 风格）给块打分，再按页聚合。
 
 use crate::cjk;
-use crate::engine::{chat, chat_with_role, chat_stream, Gateway, ThinkingMode};
+use crate::engine::{chat, chat_with_role, chat_stream_with_role, Gateway, ThinkingMode};
 use crate::library::{now_ms, Library};
 use anyhow::Result;
 use std::sync::{atomic::AtomicBool, Arc};
@@ -381,8 +381,8 @@ fn translation_hits(conn: &Connection, paper_id: &str, source_version: &str, ter
     // 译文批注（划线引文与批注）同样可以指出相关页。新批注直接存原文页；
     // 旧的部分页译文批注可能是子集页码，按其 `version_id` 的 page_map 纠正。
     let annotations: Vec<(i64, String, String, Option<String>, Option<String>)> = conn
-        .prepare("SELECT a.page,a.quote,a.comment,a.version_id,v.page_map FROM annotations a LEFT JOIN versions v ON v.id=a.version_id WHERE a.paper_id=? AND a.version_kind='translated' LIMIT 500")?
-        .query_map([paper_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+        .prepare("SELECT a.page,a.quote,a.comment,a.version_id,v.page_map FROM annotations a LEFT JOIN versions v ON v.id=a.version_id WHERE a.paper_id=? AND a.version_kind='translated' AND (v.source_version_id=? OR (v.source_version_id IS NULL AND ?)) LIMIT 500")?
+        .query_map(params![paper_id, source_version, primary.as_deref() == Some(source_version)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (page, quote, comment, _, page_map) in annotations {
         let page = translated_source_page(page_map.as_deref(), page);
@@ -494,6 +494,7 @@ fn select_ranked_pages(ranked: &[(i64, f64)], coverage: &std::collections::HashM
     pages
 }
 
+#[cfg(test)]
 fn load_evidence(
     lib: &Library,
     paper_id: &str,
@@ -1315,20 +1316,6 @@ pub fn user_content(prompt: &str, image_data_url: &Option<String>) -> Result<Val
     ]))
 }
 
-pub fn explain(
-    lib: &Library,
-    gateway: &Gateway,
-    paper_id: &str,
-    question: &str,
-    block_ids: Option<Vec<String>>,
-    page: Option<i64>,
-    kind: &str,
-    version_id: Option<&str>,
-    scope:&str,
-) -> Result<Value> {
-    explain_with(lib, gateway, paper_id, question, block_ids, page, kind, version_id, scope, true, true, None, None, None)
-}
-
 /// 最近若干轮问答，供 `explain_with` 组装多轮上下文。
 ///
 /// 与桌面端上下文预览（`ai-service.cjs` 的 `ai_history` 过滤）共用同一套语义：
@@ -1418,9 +1405,19 @@ pub fn explain_with(
     } else {
         ThinkingMode::from_bool(thinking.unwrap_or_else(|| lib.chat_thinking()))
     };
+    let role = if kind == "translate" { "translate" } else { "chat" };
     let (answer, reasoning) = match stream {
         Some(stream) => {
-            let output = chat_stream(gateway, messages, 0.1, mode, &stream.cancel, |answer, reasoning| {
+            let mut last_delta = None;
+            let mut pending_delta = false;
+            let output = chat_stream_with_role(gateway, messages, 0.1, mode, &stream.cancel, role, |answer, reasoning| {
+                let now = std::time::Instant::now();
+                if last_delta.is_some_and(|last| now.duration_since(last) < std::time::Duration::from_millis(50)) {
+                    pending_delta = true;
+                    return;
+                }
+                last_delta = Some(now);
+                pending_delta = false;
                 // The renderer reads both fields; older consumers that only read
                 // `answer` keep working unchanged.
                 lib.emit(json!({
@@ -1430,9 +1427,17 @@ pub fn explain_with(
                     "reasoning": reasoning,
                 }));
             })?;
+            if pending_delta {
+                lib.emit(json!({
+                    "event": "ai_delta",
+                    "request_id": stream.request_id,
+                    "answer": output.answer,
+                    "reasoning": output.reasoning,
+                }));
+            }
             (output.answer, output.reasoning)
         }
-        None => (chat(gateway, messages, 0.1, mode)?, String::new()),
+        None => (chat_with_role(gateway, messages, 0.1, mode, role)?, String::new()),
     };
     let mut warnings=citation_warnings(&answer,context["sources"].as_array().map_or(0,Vec::len),false);
     warnings.extend(context["warnings"].as_array().into_iter().flatten().filter_map(|v|v.as_str().map(str::to_string)));
@@ -1523,7 +1528,7 @@ pub fn digest(lib: &Library, p: &Value) -> Result<Value> {
     // the persisted fallback a digest request from the LAN bridge silently
     // ignored the user's quick-model choice.
     let requested = p["model"].as_str().map(str::trim).filter(|model| !model.is_empty() && model.len() <= 200).map(str::to_string);
-    if let Some(model) = requested.or_else(|| lib.chat_model()) {
+    if let Some(model) = requested.or_else(|| lib.fallback_chat_model()) {
         gateway.model = model;
     }
     let mut request = json!({
@@ -1532,7 +1537,7 @@ pub fn digest(lib: &Library, p: &Value) -> Result<Value> {
         "scope": "full",
         "kind": "digest",
     });
-    if let Some(version_id) = p["version_id"].as_str() {
+    if let Some(version_id) = p["version_id"].as_str().map(str::trim).filter(|value| !value.is_empty()) {
         request["version_id"] = json!(version_id);
     }
     // `prepare` owns the evidence budget, page numbering and truncation
@@ -1768,7 +1773,7 @@ pub fn claim_verify(lib: &Library, params: &Value) -> Result<Value> {
     let mut gateway = lib.gateway().ok_or_else(|| anyhow::anyhow!("模型未配置，无法核查原文依据；请先在设置中配置 AI 服务"))?;
     // 与 `explain`/`digest` 同一优先级：请求里的 model → 设置里保存的对话模型。
     let requested = params["model"].as_str().map(str::trim).filter(|model| !model.is_empty() && model.len() <= 200).map(str::to_string);
-    if let Some(model) = requested.or_else(|| lib.chat_model()) {
+    if let Some(model) = requested.or_else(|| lib.fallback_chat_model()) {
         gateway.model = model;
     }
     let prompt = claim_verify_prompt(claim, context["prompt"].as_str().unwrap_or(""));
@@ -1871,14 +1876,15 @@ pub fn prepare(lib: &Library, p: &Value) -> Result<Value> {
     anyhow::ensure!(["related","page","full"].contains(&scope),"无效上下文范围");
     if scope=="page" {anyhow::ensure!(p["page"].as_i64().map_or(false,|page|page>=0&&page<total_pages),"请指定有效的当前页");}
     let block_ids=p["block_ids"].as_array().map(|a|a.iter().filter_map(|v|v.as_str().map(str::to_string)).take(100).collect());
-    let (evidence, stats) = load_evidence_detailed(lib, paper, question, &block_ids, &p["page"].as_i64(), version,scope=="full")?;
+    let requested_page = if scope == "page" { p["page"].as_i64() } else { None };
+    let (evidence, stats) = load_evidence_detailed(lib, paper, question, &block_ids, &requested_page, version, scope == "full")?;
     let total_chars:usize=evidence.iter().map(|e|e.text.chars().count()).sum();
     let mut warnings:Vec<String>=vec![];
     let extracted:i64=lib.conn().query_row("SELECT count(DISTINCT page) FROM blocks WHERE paper_id=? AND version_id=? AND length(trim(text))>0",params![paper,selected],|r|r.get(0))?;
     if p["kind"]!="translate" {
         anyhow::ensure!(!evidence.is_empty(),"所选范围没有可读取的正文，请先解析当前页；扫描 PDF 请执行 OCR");
         if extracted<total_pages{warnings.push(format!("正文索引覆盖 {extracted}/{total_pages} 页；未解析页、空白页或扫描页不在当前证据中"));}
-        if scope=="related"&&p["page"].is_null() {
+        if scope=="related" {
             if stats.sampled {
                 warnings.push("未检索到关键词或中英术语命中，已按页均匀取样；语义型问题可能遗漏相关页，可切换全文顺序范围".into());
             } else if stats.ranked_pages>0 {

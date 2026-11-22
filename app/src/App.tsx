@@ -1,3 +1,6 @@
+import { writeClipboard } from "./clipboard";
+import ModalBackdrop, { hasOpenDialog } from "./ModalBackdrop";
+import ShortcutsModal from "./ShortcutsModal";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Circle, FileText, LibraryBig, ListChecks, MailOpen, Moon, Settings, Star, Trash2, UploadCloud, X } from "lucide-react";
@@ -20,6 +23,8 @@ import type { CitationFormat } from "./PaperMenu";
 import type { JobProgress } from "./PaperTable";
 import { jobPercent } from "./PaperTable";
 import type { AppInfo, Paper, PaperPageOptions, PaperSort, PaperSummary } from "./types";
+
+import type { ReaderDraftStatus } from "./Reader";
 
 const Reader = lazy(() => import("./Reader"));
 
@@ -47,13 +52,13 @@ const PILL_FILTERS: Record<LibraryFilterKind, Filter> = {
   has_translation: { kind: "has_translation" },
 };
 
-const ACTIVE_JOB_STATUSES = ["queued", "pending", "running", "translating", "indexing"];
+const ACTIVE_JOB_STATUSES = ["queued", "pending", "running", "preparing", "parsing", "translating", "typesetting", "validating", "indexing", "cancelling"];
 
 type InspectState = { summary: PaperSummary; paper: Paper | null; loading: boolean; error?: string };
 
 /** A lightweight deep-link used by search hits and the task centre. */
 export type ReaderJump = { page: number; query?: string; versionId?: string };
-type WorkspaceTab = { paper: Paper; jump?: ReaderJump; lastActive: number };
+type WorkspaceTab = { paper: Paper; jump?: ReaderJump & { id: number }; lastActive: number };
 
 export default function App() {
   const client = useQueryClient();
@@ -69,20 +74,32 @@ export default function App() {
   const [activeTabId, setActiveTabId] = useState<string>("library");
   const activeTab = tabs.find((tab) => tab.paper.id === activeTabId);
   const reading = !!activeTab;
+  const readerFlushers = useRef(new Map<string, () => Promise<ReaderDraftStatus>>());
+  const registerReaderFlush = useCallback((id: string, flush: (() => Promise<ReaderDraftStatus>) | null) => {
+    if (flush) readerFlushers.current.set(id, flush);
+    else readerFlushers.current.delete(id);
+  }, []);
   const tabsRef = useRef<WorkspaceTab[]>([]);
   tabsRef.current = tabs;
   const completedSync = useRef<string>();
   const openRequest = useRef(0);
+  const readerJumpSequence = useRef(0);
   const inspectRequest = useRef(0);
+  const inspectorFlush = useRef<(() => Promise<boolean>) | null>(null);
+  const registerInspectorFlush = useCallback((flush: (() => Promise<boolean>) | null) => {
+    inspectorFlush.current = flush;
+  }, []);
   const [inspect, setInspect] = useState<InspectState | null>(null);
   const [navOpen, setNavOpen] = useState(false);
   const [importing, setImporting] = useState(false);
   const [importProgress, setImportProgress] = useState<string>();
   const [toast, setToast] = useState<string | null>(null);
   const [info, setInfo] = useState<AppInfo | null>(null);
+  const desktopClient = info?.headless !== true && (api.isDesktop?.() ?? true);
   /** PAD-02: why `app_info` failed (e.g. browser opened without a pairing token). */
   const [appInfoError, setAppInfoError] = useState("");
   const [showSettings, setShowSettings] = useState(false);
+  const [libraryShortcuts, setLibraryShortcuts] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
   const [editPaper, setEditPaper] = useState<Paper | null>(null);
   const [showFolders, setShowFolders] = useState(false);
@@ -91,6 +108,7 @@ export default function App() {
   const [organizeIds, setOrganizeIds] = useState<string[] | null>(null);
   /** FEAT-AI-02: cross-paper question / comparison matrix over the batch selection. */
   const [synthesis, setSynthesis] = useState<{ ids: string[]; mode: "matrix" | "ask" } | null>(null);
+  const [synthesisHidden, setSynthesisHidden] = useState(false);
   /** FEAT-AI-04: reviewable library-organising agent over the batch selection. */
   const [agentIds, setAgentIds] = useState<string[] | null>(null);
   const [showTasks, setShowTasks] = useState(false);
@@ -113,7 +131,7 @@ export default function App() {
   if (filter.kind === "tag") opts.tag = filter.name;
   const pageQuery = useQuery({ queryKey: ["papers", opts], queryFn: () => api.paperPage(opts), enabled: activeTabId === "library" });
   const taxQuery = useQuery({ queryKey: ["taxonomy"], queryFn: api.taxonomy, staleTime: 300_000 });
-  const syncQuery = useQuery({ queryKey: ["sync-status"], queryFn: api.syncStatus, refetchInterval: 5000, retry: false });
+  const syncQuery = useQuery({ queryKey: ["sync-status"], queryFn: api.syncStatus, enabled: desktopClient, refetchInterval: 5000, retry: false });
   const jobsQuery = useQuery({ queryKey: ["jobs"], queryFn: () => (api.listJobs ? api.listJobs() : Promise.resolve([])), refetchInterval: 5000, retry: false });
   const activeJobs = (jobsQuery.data || []).filter((job) => !["completed", "failed", "cancelled"].includes(job.status)).length;
 
@@ -127,18 +145,18 @@ export default function App() {
   const progressTouched = useRef<Record<string, number>>({});
   useEffect(() => {
     const rows = (jobsQuery.data || []) as { id?: string; paper_id?: string; status?: string; progress?: number; phase?: string }[];
-    const mapped: Record<string, string> = {};
     const active: Record<string, JobProgress> = {};
+    const finished = new Set<string>();
     for (const row of rows) {
       const paperId = (row as { paper_id?: string }).paper_id;
       const jobId = (row as { id?: string }).id;
       const status = String((row as { status?: string }).status || "");
       const extra = row as { progress?: number; phase?: string };
-      if (paperId && jobId) mapped[String(jobId)] = paperId;
-      if (!paperId || !ACTIVE_JOB_STATUSES.includes(status)) continue;
+      if (paperId && jobId) jobsById.current[jobId] = paperId;
+      if (!paperId) continue;
+      if (!ACTIVE_JOB_STATUSES.includes(status)) { finished.add(paperId); continue; }
       active[paperId] = { status, progress: typeof extra.progress === "number" ? extra.progress : undefined, phase: extra.phase };
     }
-    jobsById.current = mapped;
     setJobProgress((previous) => {
       // Keep locally-known percentages (events / optimistic starts) when the
       // 5s polling snapshot does not carry a progress number.
@@ -153,7 +171,7 @@ export default function App() {
         };
       }
       for (const [paperId, entry] of Object.entries(previous)) {
-        if (next[paperId] || !ACTIVE_JOB_STATUSES.includes(entry.status)) continue;
+        if (next[paperId] || finished.has(paperId) || !ACTIVE_JOB_STATUSES.includes(entry.status)) continue;
         // An optimistically started job may not be in list_jobs yet; prune it
         // after two minutes if the backend never acknowledges it.
         if (now - (progressTouched.current[paperId] || 0) < 120_000) next[paperId] = entry;
@@ -179,9 +197,20 @@ export default function App() {
         setActiveTabId((current) => current === tab.paper.id ? "library" : current);
       })));
   }, [client]);
+  const refreshSettings = useCallback(() => {
+    void api.appInfo().then(setInfo).catch(() => undefined);
+    refreshCloud();
+  }, [refreshCloud]);
   useEffect(() => {
     const state = syncQuery.data;
-    if (state?.id && !state.running && state.status === "completed" && completedSync.current !== state.id) { completedSync.current = state.id; refreshCloud(); }
+    if (state?.id && !state.running && state.status === "completed" && completedSync.current !== state.id) {
+      completedSync.current = state.id;
+      refreshCloud();
+      const reminders: string[] = [];
+      if (state.report?.index_needs_ocr) reminders.push(`${state.report.index_needs_ocr} 份 PDF 可用 OCR 补建正文索引`);
+      if (state.report?.index_failed) reminders.push(`${state.report.index_failed} 份 PDF 会在下次同步重试索引`);
+      if (reminders.length) setToast(`同步完成 · ${reminders.join(" · ")}`);
+    }
   }, [syncQuery.data, refreshCloud]);
   const papers = pageQuery.data?.items || [];
   const taxonomy = taxQuery.data || { categories: [], tags: [] };
@@ -194,8 +223,7 @@ export default function App() {
   const pairingError = [appInfoError, pageQuery.error?.message]
     .find((message): message is string => !!message && /尚未配对|配对已失效/.test(message));
   const unpaired = !!pairingError;
-  const browserMode = info?.headless === true;
-  const localImport = !browserMode && !unpaired;
+  const localImport = desktopClient && !unpaired;
   useEffect(() => {
     if (pageQuery.data && offset >= pageQuery.data.total && offset > 0) setOffset(Math.max(0, Math.floor((pageQuery.data.total - 1) / 100) * 100));
   }, [pageQuery.data, offset]);
@@ -203,9 +231,10 @@ export default function App() {
 
   /** FEAT-UX-01: open settings directly on a specific pane (translation/AI CTA). */
   const openSettings = useCallback((tab: SettingsTab = "general") => {
+    if (!desktopClient && tab !== "general") { setToast("请在桌面端配置模型与翻译引擎"); return; }
     setSettingsTab(tab);
     setShowSettings(true);
-  }, []);
+  }, [desktopClient]);
 
   /** FEAT-UX-04: copy a formatted citation for the focused / selected paper. */
   const copyCitation = async (paper: PaperSummary, format: CitationFormat) => {
@@ -230,6 +259,12 @@ export default function App() {
   };
 
   useEffect(() => api.onEvent((event) => {
+    if ((event.event as string) === "core_disconnected") setToast("论文库服务已断开");
+    if ((event.event as string) === "core_reconnected") {
+      setToast("论文库服务已恢复");
+      refreshCloud();
+      void client.invalidateQueries({ queryKey: ["jobs"] });
+    }
     if (event.event === "job") {
       const payload = event as { jobId?: string; status?: string; progress?: number; phase?: string };
       const paperId = payload.jobId ? jobsById.current[payload.jobId] : undefined;
@@ -267,42 +302,105 @@ export default function App() {
     return () => window.removeEventListener("keydown", key);
   }, [navOpen]);
 
-  const changeFilter = (next: Filter) => { setFilter(next); setOffset(0); setActiveTabId("library"); setNavOpen(false); };
+  const closeInspector = async () => {
+    const request = ++inspectRequest.current;
+    if (inspectorFlush.current && !await inspectorFlush.current()) return false;
+    if (request !== inspectRequest.current) return false;
+    setInspect(null);
+    return true;
+  };
+  const changeFilter = async (next: Filter) => {
+    const request = ++openRequest.current;
+    if (!await closeInspector() || request !== openRequest.current) return;
+    setFilter(next); setOffset(0); setActiveTabId("library"); setNavOpen(false);
+  };
   const title = filter.kind === "category" ? filter.name : filter.kind === "tag" ? `#${filter.name}` : filter.kind === "favorite" ? "星标" : filter.kind === "unread" ? "未读" : filter.kind === "reading" ? "在读" : filter.kind === "read" ? "已读" : filter.kind === "has_translation" ? "已有译文" : filter.kind === "trash" ? "回收站" : "论文库";
   /** Batch G5: quick-filter pill state (undefined while a folder/tag/trash view is active). */
   const activePill: LibraryFilterKind | undefined = filter.kind === "category" || filter.kind === "tag" || filter.kind === "trash" ? undefined : filter.kind;
 
-  const activateTab = (id: string) => {
+  useEffect(() => {
+    if (activeTabId !== "library") return;
+    const showShortcuts = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (event.key !== "?" || event.isComposing || target?.closest("input,textarea,select,[contenteditable]") ||
+        hasOpenDialog()) return;
+      event.preventDefault();
+      setLibraryShortcuts(true);
+    };
+    window.addEventListener("keydown", showShortcuts);
+    return () => window.removeEventListener("keydown", showShortcuts);
+  }, [activeTabId]);
+  const activateTab = async (id: string) => {
+    const request = ++openRequest.current;
+    if (id !== "library" && (inspectorFlush.current || inspect) && !await closeInspector()) return;
+    if (request !== openRequest.current) return;
     setActiveTabId(id);
     setTabs((current) => current.map((tab) => tab.paper.id === id ? { ...tab, lastActive: Date.now() } : tab));
   };
-  const openTab = (paper: Paper, jump?: ReaderJump) => {
-    const now = Date.now();
-    setTabs((current) => {
-      const existing = current.some((tab) => tab.paper.id === paper.id);
-      const next = existing
-        ? current.map((tab) => tab.paper.id === paper.id ? { ...tab, paper, jump: jump ?? tab.jump, lastActive: now } : tab)
-        : [...current, { paper, jump, lastActive: now }];
-      // LRU cap: keep at most five live readers so memory stays bounded.
-      while (next.length > 5) {
-        let oldest = 0;
-        for (let i = 1; i < next.length; i++) if (next[i].lastActive < next[oldest].lastActive) oldest = i;
-        next.splice(oldest, 1);
+  const openTab = async (paper: Paper, jump?: ReaderJump) => {
+    const request = openRequest.current;
+    const current = tabsRef.current;
+    let evict: string | undefined;
+    if (current.length >= 5 && !current.some((tab) => tab.paper.id === paper.id)) {
+      const ordered = [...current].sort((left, right) => left.lastActive - right.lastActive);
+      let recoverable: WorkspaceTab | undefined;
+      for (const candidate of ordered) {
+        const status = await readerFlushers.current.get(candidate.paper.id)?.();
+        if (request !== openRequest.current) return;
+        if (!status || status === "saved") {
+          evict = candidate.paper.id;
+          break;
+        }
+        if (status === "draft") recoverable ??= candidate;
       }
-      return next;
-    });
+      if (!evict && recoverable) {
+        evict = recoverable.paper.id;
+        setToast(`已在本机保留《${recoverable.paper.title}》的草稿，重新打开可继续编辑`);
+      }
+      if (!evict) {
+        setActiveTabId(ordered[0].paper.id);
+        setToast(`《${ordered[0].paper.title}》的草稿仍未保存。请处理冲突或关闭其他标签后重试。`);
+        return;
+      }
+    }
+    const now = Date.now();
+    const readerJump = jump && { ...jump, id: ++readerJumpSequence.current };
+    setTabs((current) => current.some((tab) => tab.paper.id === paper.id)
+      ? current.map((tab) => tab.paper.id === paper.id ? { ...tab, paper, jump: readerJump ?? tab.jump, lastActive: now } : tab)
+      : [...current.filter((tab) => tab.paper.id !== evict), { paper, jump: readerJump, lastActive: now }]);
     setActiveTabId(paper.id);
   };
-  const closeTab = (id: string) => {
-    const index = tabs.findIndex((tab) => tab.paper.id === id);
-    const next = tabs.filter((tab) => tab.paper.id !== id);
+  const removeTabs = (ids: readonly string[]) => {
+    const current = tabsRef.current;
+    const next = current.filter((tab) => !ids.includes(tab.paper.id));
+    if (next.length === current.length) return;
     setTabs(next);
-    if (activeTabId === id) setActiveTabId(next[Math.min(index, next.length - 1)]?.paper.id ?? "library");
+    setActiveTabId((active) => {
+      if (!ids.includes(active)) return active;
+      const index = current.findIndex((tab) => tab.paper.id === active);
+      return next[Math.min(index, next.length - 1)]?.paper.id ?? "library";
+    });
+  };
+  const closeTab = async (id: string) => {
+    const status = await readerFlushers.current.get(id)?.();
+    const paper = tabsRef.current.find((tab) => tab.paper.id === id)?.paper;
+    if (status === "blocked") {
+      setActiveTabId(id);
+      setToast(`《${paper?.title ?? "当前论文"}》的草稿未保存。请处理冲突或复制当前文本后再关闭。`);
+      return;
+    }
+    if (status === "draft" && !await askConfirm({
+      title: "保留草稿并关闭标签？",
+      description: `《${paper?.title ?? "当前论文"}》的草稿已保存在本机，重开后可以继续编辑。`,
+      confirmLabel: "保留草稿并关闭",
+    })) return;
+    removeTabs([id]);
     void client.invalidateQueries({ queryKey: ["papers"] });
   };
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "w" && activeTabId !== "library") {
+      if (event.defaultPrevented || event.isComposing || hasOpenDialog()) return;
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "w" && activeTabId !== "library") {
         event.preventDefault();
         closeTab(activeTabId);
         return;
@@ -312,23 +410,27 @@ export default function App() {
         const ids = ["library", ...tabs.map((tab) => tab.paper.id)];
         const at = ids.indexOf(activeTabId);
         const next = ids[(at + (event.shiftKey ? -1 : 1) + ids.length) % ids.length];
-        if (next === "library") setActiveTabId("library");
-        else activateTab(next);
+        void activateTab(next);
       }
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   }, [tabs, activeTabId]);
-  const open = async (summary: PaperSummary | Paper, jump?: ReaderJump) => {
+  const open = async (summary: Pick<PaperSummary, "id">, jump?: ReaderJump) => {
     const request = ++openRequest.current;
+    if (!await closeInspector() || request !== openRequest.current) return;
+    const inspection = inspectRequest.current;
     try {
       const paper = await api.getPaper(summary.id);
-      if (request === openRequest.current) { openTab(paper, jump); setInspect(null); setNavOpen(false); }
-    } catch (e) { if (request === openRequest.current) setToast(`打开失败：${String(e)}`); }
+      if (request === openRequest.current && inspection === inspectRequest.current) { await openTab(paper, jump); setNavOpen(false); }
+    } catch (e) { if (request === openRequest.current && inspection === inspectRequest.current) setToast(`打开失败：${String(e)}`); }
   };
 
   const inspectPaper = async (summary: PaperSummary) => {
+    openRequest.current++;
     const request = ++inspectRequest.current;
+    if (inspectorFlush.current && !await inspectorFlush.current()) return;
+    if (request !== inspectRequest.current) return;
     setInspect({ summary, paper: null, loading: true });
     try {
       const paper = await api.getPaper(summary.id);
@@ -340,7 +442,7 @@ export default function App() {
 
   /** After an import, quietly complete venue/year/abstract for verified DOI/arXiv papers. */
   const backfillMetadata = useCallback(async (ids: string[]) => {
-    const missing: string[] = [];
+    const missing: Array<{ id: string; arxivOnly: boolean }> = [];
     for (const id of ids) {
       try {
         const paper = await api.getPaper(id);
@@ -350,17 +452,19 @@ export default function App() {
         // paper's identifier. Never send an unverified DOI to the online
         // registry (the backend must mark it verified, or say it came from
         // metadata rather than references).
-        if (hasDoi && !doiIsTrusted(paper)) continue;
-        if ((hasDoi || hasArxiv) && (!paper.venue || !paper.year || !paper.abstract)) missing.push(id);
+        const trustedDoi = hasDoi && doiIsTrusted(paper);
+        if ((trustedDoi || hasArxiv) && (!paper.venue || !paper.year || !paper.abstract)) {
+          missing.push({ id, arxivOnly: hasDoi && !trustedDoi });
+        }
       } catch { /* a deleted/unreadable row must not break the import */ }
     }
     if (!missing.length) return;
     let filled = 0, cursor = 0;
     const worker = async () => {
       while (cursor < missing.length) {
-        const id = missing[cursor++];
+        const { id, arxivOnly } = missing[cursor++];
         try {
-          const fresh = await api.refreshMetadata(id, false);
+          const fresh = arxivOnly ? await api.refreshMetadata(id, false, true) : await api.refreshMetadata(id, false);
           if (fresh?.metadata_source) filled++;
         } catch { /* offline / registry miss stays silent */ }
       }
@@ -415,17 +519,19 @@ export default function App() {
 
   const markMany = async (ids: string[], read_status: "read" | "unread") => {
     try {
-      await api.bulkSetStatus(ids, read_status);
+      const result = await api.bulkSetStatus(ids, read_status);
       void client.invalidateQueries({ queryKey: ["papers"] });
-      setToast(`已将 ${ids.length} 篇标记为${read_status === "read" ? "已读" : "未读"}`);
+      setToast(`已将 ${result.updated} 篇标记为${read_status === "read" ? "已读" : "未读"}`);
     } catch (e) { setToast(`批量更新失败：${(e as Error).message}`); }
   };
   const trashMany = async (ids: string[]) => {
-    try { await api.bulkTrash(ids); setToast(`已移入回收站 ${ids.length} 篇`); await reload(); }
+    if (inspect && ids.includes(inspect.summary.id) && !await closeInspector()) return;
+    try { const result = await api.bulkTrash(ids); setToast(`已移入回收站 ${result.updated} 篇`); await reload(); }
     catch (e) { setToast(`批量移入回收站失败：${(e as Error).message}`); }
   };
   const restoreMany = async (ids: string[]) => {
-    try { await api.bulkRestore(ids); setToast(`已恢复 ${ids.length} 篇`); await reload(); }
+    if (inspect && ids.includes(inspect.summary.id) && !await closeInspector()) return;
+    try { const result = await api.bulkRestore(ids); setToast(`已恢复 ${result.updated} 篇`); await reload(); }
     catch (e) { setToast(`批量恢复失败：${(e as Error).message}`); }
   };
   const purgeMany = async (ids: string[]) => {
@@ -436,7 +542,15 @@ export default function App() {
       danger: true,
     });
     if (!ok) return;
-    try { const result = await api.bulkPurge(ids); await reload(); setToast(`已永久删除 ${result.purged} 篇${result.failed.length ? `，失败 ${result.failed.length} 篇` : ""}`); }
+    if (inspect && ids.includes(inspect.summary.id) && !await closeInspector()) return;
+    try {
+      const result = await api.bulkPurge(ids);
+      removeTabs(ids.filter((id) => !result.failed.some((failure) => failure.paper_id === id)));
+      await reload();
+      const failed = result.failed.length ? `，失败 ${result.failed.length} 篇。 ${result.failed[0].error}` : "";
+      const retained = result.retained_files ? `。仍有 ${result.retained_files} 个附件未能清理` : "";
+      setToast(`已永久删除 ${result.purged} 篇${failed}${retained}`);
+    }
     catch (e) { setToast(`批量删除失败：${(e as Error).message}`); }
   };
   const emptyTrash = async () => {
@@ -447,8 +561,25 @@ export default function App() {
       danger: true,
     });
     if (!ok) return;
-    try { const result = await api.emptyTrash(); await reload(); setToast(`回收站已清空：删除 ${result.purged} 篇${result.failed.length ? `，失败 ${result.failed.length} 篇` : ""}`); }
+    if (inspect && !await closeInspector()) return;
+    try {
+      const result = await api.emptyTrash();
+      const checked = await Promise.all(tabsRef.current.map(async ({ paper }) => {
+        try { await api.getPaper(paper.id); return null; }
+        catch (error) { return /paper not found|论文不存在|paper missing/i.test(String(error)) ? paper.id : null; }
+      }));
+      removeTabs(checked.filter((id): id is string => id !== null));
+      await reload();
+      const removed = result.failed.length ? `删除 ${result.purged} 篇，仍有 ${result.failed.length} 篇留在回收站。 ${result.failed[0].error}` : `回收站已清空，删除 ${result.purged} 篇`;
+      setToast(result.retained_files ? `${removed}。仍有 ${result.retained_files} 个附件未能清理` : removed);
+    }
     catch (e) { setToast(`清空回收站失败：${(e as Error).message}`); }
+  };
+  const trackJob = (paperId: string, jobId: string) => {
+    jobsById.current[jobId] = paperId;
+    progressTouched.current[paperId] = Date.now();
+    setJobProgress((previous) => ({ ...previous, [paperId]: { status: "queued" } }));
+    void client.invalidateQueries({ queryKey: ["jobs"] });
   };
   const translateMany = async (ids: string[]) => {
     const ok = await askConfirm({
@@ -459,9 +590,11 @@ export default function App() {
     if (!ok) return;
     let started = 0;
     try {
-      for (const id of ids) { await api.startTranslate(id); started++; progressTouched.current[id] = Date.now(); }
-      setJobProgress((previous) => { const next = { ...previous }; for (const id of ids) next[id] = { status: "queued", progress: previous[id]?.progress }; return next; });
-      void client.invalidateQueries({ queryKey: ["jobs"] });
+      for (const id of ids) {
+        const { job_id } = await api.startTranslate(id);
+        trackJob(id, job_id);
+        started++;
+      }
       setToast(`已加入翻译队列：${started} 篇`);
     } catch (e) { setToast(`批量翻译失败（已加入 ${started} 篇）：${(e as Error).message}`); }
   };
@@ -469,10 +602,8 @@ export default function App() {
   /** Batch G5: menu 翻译全文（快速）— thinking stays off for a fast first pass. */
   const translateQuick = async (paper: PaperSummary) => {
     try {
-      await api.startTranslate(paper.id, undefined, undefined, false);
-      progressTouched.current[paper.id] = Date.now();
-      setJobProgress((previous) => ({ ...previous, [paper.id]: { status: "queued" } }));
-      void client.invalidateQueries({ queryKey: ["jobs"] });
+      const { job_id } = await api.startTranslate(paper.id, undefined, undefined, false);
+      trackJob(paper.id, job_id);
       setToast(`已开始快速翻译：${paper.title.slice(0, 40)}`);
     } catch (e) { setToast(`启动翻译失败：${(e as Error).message}`); }
   };
@@ -504,14 +635,25 @@ export default function App() {
     setInspect((current) => current && current.summary.id === paper.id ? { ...current, paper, loading: false, error: undefined } : current);
   };
 
-  const toggleFavorite = async (paper: PaperSummary) => { const updated = await api.updatePaper(paper.id, { favorite: !paper.favorite }); updatePaper(updated); };
+  const toggleFavorite = async (paper: PaperSummary) => {
+    try { updatePaper(await api.updatePaper(paper.id, { favorite: !paper.favorite })); }
+    catch (error) { setToast(`更新星标失败：${(error as Error).message}`); }
+  };
   const cycleStatus = async (paper: PaperSummary) => {
     const next = paper.read_status === "unread" ? "reading" : paper.read_status === "reading" ? "read" : "unread";
     try { await api.updatePaper(paper.id, { read_status: next }); void client.invalidateQueries({ queryKey: ["papers"] }); }
     catch (e) { setToast(`更新阅读状态失败：${(e as Error).message}`); }
   };
-  const trash = async (paper: PaperSummary) => { await api.trash(paper.id); setToast(`已移到回收站：${paper.title.slice(0, 40)}`); await reload(); };
-  const restore = async (paper: PaperSummary) => { await api.restore(paper.id); await reload(); };
+  const trash = async (paper: PaperSummary) => {
+    if (inspect?.summary.id === paper.id && !await closeInspector()) return;
+    try { await api.trash(paper.id); setToast(`已移到回收站：${paper.title.slice(0, 40)}`); await reload(); }
+    catch (e) { setToast(`移入回收站失败：${(e as Error).message}`); }
+  };
+  const restore = async (paper: PaperSummary) => {
+    if (inspect?.summary.id === paper.id && !await closeInspector()) return;
+    try { await api.restore(paper.id); setToast(`已恢复：${paper.title.slice(0, 40)}`); await reload(); }
+    catch (e) { setToast(`恢复失败：${(e as Error).message}`); }
+  };
   const purge = async (paper: PaperSummary) => {
     const ok = await askConfirm({
       title: `永久删除《${paper.title}》？`,
@@ -520,13 +662,23 @@ export default function App() {
       danger: true,
     });
     if (!ok) return;
-    await api.purge(paper.id); await reload();
+    if (inspect?.summary.id === paper.id && !await closeInspector()) return;
+    try {
+      const result = await api.purge(paper.id);
+      removeTabs([paper.id]);
+      await reload();
+      const retained = result.retained_files?.length;
+      setToast(retained ? `题录已删除，仍有 ${retained} 个附件未能清理` : `已永久删除：${paper.title.slice(0, 40)}`);
+    }
+    catch (e) { setToast(`永久删除失败：${(e as Error).message}`); }
   };
 
   const exportPaper = async (paper: PaperSummary, format: "bibtex" | "ris") => {
-    const { text } = await api.exportPapers([paper.id], format);
-    const result = await api.saveText(`${paper.title.replace(/[\\/:*?"<>|]/g, "_").slice(0, 60)}.${format === "bibtex" ? "bib" : "ris"}`, text);
-    if (result.saved) setToast(`已导出 ${format.toUpperCase()}`);
+    try {
+      const { text } = await api.exportPapers([paper.id], format);
+      const result = await api.saveText(`${paper.title.replace(/[\\/:*?"<>|]/g, "_").slice(0, 60)}.${format === "bibtex" ? "bib" : "ris"}`, text);
+      if (result.saved) setToast(`已导出 ${format.toUpperCase()}`);
+    } catch (error) { setToast(`导出失败：${(error as Error).message}`); }
   };
   const exportMany = async (ids: string[], format: "bibtex" | "ris") => {
     try {
@@ -577,7 +729,13 @@ export default function App() {
   return (
     <div className={`app ${reading ? "is-reading" : ""} ${dragActive ? "dragging" : ""}`}
       onDragOver={(event) => { if (!localImport) return; event.preventDefault(); if (event.dataTransfer?.types?.includes("Files")) setDragActive(true); }}
-      onDragLeave={(event) => { if (event.currentTarget === event.target) setDragActive(false); }}
+      onDragLeave={(event) => {
+        const next = event.relatedTarget;
+        if (next instanceof Node && event.currentTarget.contains(next)) return;
+        const { clientX: x, clientY: y } = event;
+        if (next || x <= 0 || y <= 0 || x >= window.innerWidth || y >= window.innerHeight) setDragActive(false);
+      }}
+      onDragEnd={() => setDragActive(false)}
       onDrop={(event) => { event.preventDefault(); setDragActive(false); if (localImport) void importDropped(event.dataTransfer?.files ?? null); }}>
       <aside className={`sidebar ${reading ? "reader-mode" : ""} ${navOpen ? "open" : ""}`} aria-label="论文库导航">
         <div className="brand">
@@ -596,12 +754,12 @@ export default function App() {
           ))}
         </nav>
         <div className="nav-section">
-          <div className="nav-title folder-heading"><span>目录</span><button className="btn tiny ghost" onClick={() => setShowFolders(true)}>新建 / 管理</button></div>
-          <FolderTreeView items={taxonomy.categories} selected={filter.kind === "category" ? filter.id : undefined} onSelect={(id, name) => changeFilter({ kind: "category", id, name })} onDropPapers={assignToCategory} onChanged={reload} onError={setToast} />
+          <div className="nav-title folder-heading"><span>目录</span>{desktopClient && <button className="btn tiny ghost" onClick={() => setShowFolders(true)}>新建 / 管理</button>}</div>
+          <FolderTreeView items={taxonomy.categories} selected={filter.kind === "category" ? filter.id : undefined} onSelect={(id, name) => changeFilter({ kind: "category", id, name })} onDropPapers={assignToCategory} onChanged={reload} onError={setToast} canManage={desktopClient} />
         </div>
         <div className="nav-section">
-          <div className="nav-title folder-heading"><span>标签</span><button className="btn tiny ghost" onClick={() => setShowTags(true)}>管理</button></div>
-          {taxonomy.tags.length > 0 && <TaxonomyList items={taxonomy.tags} label="论文标签" selected={filter.kind === "tag" ? taxonomy.tags.find((tag) => tag.name === filter.name)?.id : undefined} onSelect={(_id, name) => changeFilter({ kind: "tag", name })} onDropPapers={assignToTag} onChanged={reload} onError={setToast} />}
+          <div className="nav-title folder-heading"><span>标签</span>{desktopClient && <button className="btn tiny ghost" onClick={() => setShowTags(true)}>管理</button>}</div>
+          {taxonomy.tags.length > 0 && <TaxonomyList items={taxonomy.tags} label="论文标签" selected={filter.kind === "tag" ? taxonomy.tags.find((tag) => tag.name === filter.name)?.id : undefined} onSelect={(_id, name) => changeFilter({ kind: "tag", name })} onDropPapers={assignToTag} onChanged={reload} onError={setToast} canManage={desktopClient} />}
         </div>
         <div className="sidebar-foot">
           <button className="nav-item small" onClick={() => setShowTasks(true)}>
@@ -618,7 +776,7 @@ export default function App() {
       <main className="main">
         {tabs.length > 0 && (
           <div className="workspace-tabs" role="tablist" aria-label="阅读工作区">
-            <button className={`workspace-tab ${activeTabId === "library" ? "on" : ""}`} role="tab" aria-selected={activeTabId === "library"} onClick={() => setActiveTabId("library")}><LibraryBig size={14} /><span>论文库</span></button>
+            <button className={`workspace-tab ${activeTabId === "library" ? "on" : ""}`} role="tab" aria-selected={activeTabId === "library"} onClick={() => void activateTab("library")}><LibraryBig size={14} /><span>论文库</span></button>
             {tabs.map((tab) => (
               <div key={tab.paper.id} className={`workspace-tab ${activeTabId === tab.paper.id ? "on" : ""}`}
                 onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); closeTab(tab.paper.id); } }}>
@@ -638,80 +796,83 @@ export default function App() {
           </div>
         )}
         <div className="workspace-body">
-          {activeTabId === "library" && (
-            <div className="main-content">
+            <div className="main-content" hidden={activeTabId !== "library"}>
               <Library
+                active={activeTabId === "library"}
                 papers={papers} total={pageQuery.data?.total ?? 0} loading={pageQuery.isFetching} error={pageQuery.error?.message}
                 sort={sort} onSort={(next) => { setSort(next); setOffset(0); }} offset={offset} pageSize={100} onOffset={setOffset}
-                query={query} onQuery={setQuery} title={title}
-                filterKind={activePill} onFilter={(kind) => changeFilter(PILL_FILTERS[kind])}
-                appInfo={info} onConfigureApiKey={() => openSettings("translation")}
+                query={query} resultQuery={search} onQuery={setQuery} title={title}
+                unfiltered={filter.kind === "all"} filterKind={activePill} onFilter={(kind) => changeFilter(PILL_FILTERS[kind])}
+                appInfo={info} onConfigureApiKey={desktopClient ? () => openSettings("translation") : undefined}
                 jobProgress={jobProgress}
                 onTranslateQuick={(paper) => void translateQuick(paper)}
                 onExportTranslated={(paper) => void exportTranslated(paper)}
-                onReveal={(paper) => void revealPaper(paper)}
+                onReveal={desktopClient ? (paper) => void revealPaper(paper) : undefined}
                 onOpen={open} onInspect={inspectPaper} inspectedId={inspect?.summary.id}
-                onCloseInspect={() => { inspectRequest.current++; setInspect(null); }}
+                onCloseInspect={() => { void closeInspector(); }}
                 onImport={doImport} onImportBibliography={importBibliography} onZotero={openZotero}
-                onToggleFavorite={toggleFavorite} onTrash={trash} onRestore={restore} onPurge={purge}
+                onToggleFavorite={toggleFavorite} onTrash={trash} onRestore={restore} onPurge={localImport ? purge : undefined}
                 onExport={exportPaper} onCopyCitation={(paper, format) => void copyCitation(paper, format)} onBulkExport={exportMany}
                 onEdit={(paper) => { void api.getPaper(paper.id).then(setEditPaper).catch((e) => setToast(e.message)); }}
                 onOrganize={(ids) => setOrganizeIds(ids)}
-                onSynthesize={(ids, mode) => setSynthesis({ ids, mode })}
+                onSynthesize={(ids, mode) => { setSynthesisHidden(false); setSynthesis({ ids, mode }); }}
                 onAgent={(ids) => setAgentIds(ids)}
                 onShortNote={async (paper, text) => { await api.setShortNote(paper.id, text, paper.updated_at); await reload(); }}
-                onRefreshCitations={async (id, force) => { const result = await api.refreshCitations(id, force); await client.invalidateQueries({ queryKey: ["papers"] }); return result.cached; }}
+                onRefreshCitations={desktopClient ? async (id, force) => { const result = await api.refreshCitations(id, force); await client.invalidateQueries({ queryKey: ["papers"] }); return result.cached; } : undefined}
                 onTag={(name) => changeFilter({ kind: "tag", name })}
                 onCycleStatus={cycleStatus}
                 onMarkMany={markMany}
                 onTranslateMany={translateMany}
                 onTrashMany={trashMany}
                 onRestoreMany={restoreMany}
-                onPurgeMany={purgeMany}
-                onEmptyTrash={emptyTrash}
+                onPurgeMany={localImport ? purgeMany : undefined}
+                onEmptyTrash={localImport ? emptyTrash : undefined}
                 trashed={filter.kind === "trash"}
                 onImported={(message) => { setToast(message); void reload(); }}
                 importing={importing} importProgress={importProgress}
                 localImport={localImport}
               />
-              {inspect && <Inspector paper={inspect.paper} loading={inspect.loading} error={inspect.error} categories={taxonomy.categories} onClose={() => { inspectRequest.current++; setInspect(null); }} onOpen={(paper) => void open(paper)} onSaved={updatePaper} onToast={setToast} />}
+              {inspect && <Inspector paper={inspect.paper} loading={inspect.loading} error={inspect.error} categories={taxonomy.categories}
+                onClose={() => { void closeInspector(); }} registerFlush={registerInspectorFlush}
+                onKeepDraft={() => { inspectRequest.current++; setInspect(null); }} canRefreshMetadata={localImport}
+                onOpen={(paper, jump) => void open(paper, jump)} onSaved={updatePaper} onToast={setToast} />}
             </div>
-          )}
           {tabs.map((tab) => (
             <div key={tab.paper.id} className="workspace-pane" hidden={activeTabId !== tab.paper.id}>
               <Suspense fallback={<div className="reader loading">正在载入阅读器…</div>}>
-                <Reader key={tab.paper.id} paper={tab.paper} active={activeTabId === tab.paper.id} initialPage={tab.jump?.page} initialSearch={tab.jump?.query} initialVersionId={tab.jump?.versionId}
+                <Reader key={tab.paper.id} paper={tab.paper} active={activeTabId === tab.paper.id} initialPage={tab.jump?.page} initialSearch={tab.jump?.query} initialVersionId={tab.jump?.versionId} jumpId={tab.jump?.id}
                   onBack={() => { setActiveTabId("library"); void reload(); }} onChanged={updatePaper} onToast={setToast} onToggleNav={() => setNavOpen((value) => !value)}
-                  onOpenSettings={openSettings} />
+                  onOpenSettings={desktopClient ? openSettings : undefined} desktopActions={desktopClient} registerNoteFlush={registerReaderFlush} />
               </Suspense>
             </div>
           ))}
         </div>
       </main>
 
+      <ShortcutsModal open={libraryShortcuts && activeTabId === "library"} onClose={() => setLibraryShortcuts(false)} />
       {showTasks && <TaskCenter onClose={() => setShowTasks(false)}
-        onOpen={(id) => { void api.getPaper(id).then((paper) => { openTab(paper); setShowTasks(false); }).catch((e) => setToast(e.message)); }}
-        onOpenSettings={(tab) => { setShowTasks(false); openSettings(tab === "ai" ? "ai" : "translation"); }}
+        onOpen={(id) => { setShowTasks(false); void open({ id }); }}
+        onOpenSettings={(tab) => { setShowTasks(false); openSettings(tab); }}
         onPickBabeldoc={() => { setShowTasks(false); openSettings("translation"); }} />}
       {showFolders && <FolderManager items={taxonomy.categories} onChanged={reload} onClose={() => setShowFolders(false)} />}
       {showTags && <TagManager tags={taxonomy.tags} onChanged={reload} onClose={() => setShowTags(false)} />}
       {organizeIds && <OrganizePapers ids={organizeIds} categories={taxonomy.categories} tags={taxonomy.tags} onSaved={reload} onClose={() => setOrganizeIds(null)} />}
-      {synthesis && <SynthesisModal paperIds={synthesis.ids} mode={synthesis.mode}
+      {synthesis && synthesisHidden && <button className="btn synthesis-reopen" onClick={() => setSynthesisHidden(false)}>查看跨论文分析</button>}
+      {synthesis && <div hidden={synthesisHidden}><SynthesisModal paperIds={synthesis.ids} mode={synthesis.mode}
         onClose={() => setSynthesis(null)}
-        onOpenPaper={(paperId, page) => {
+        onOpenPaper={(paperId, page, versionId) => {
           // A cell citation opens the paper as a reader tab and jumps to the page.
-          void api.getPaper(paperId)
-            .then((paper) => { setSynthesis(null); openTab(paper, { page }); })
-            .catch((e) => setToast(`打开论文失败：${(e as Error).message}`));
-        }} />}
+          setSynthesisHidden(true);
+          void open({ id: paperId }, { page, versionId });
+        }} /></div>}
       {agentIds && <LibraryAgentModal paperIds={agentIds} papers={papers} categories={taxonomy.categories} tags={taxonomy.tags}
         onApplied={reload} onToast={setToast} onClose={() => setAgentIds(null)} />}
-      {editPaper && <PaperEditor paper={editPaper} onClose={() => setEditPaper(null)} onSaved={(paper) => { setEditPaper(null); updatePaper(paper); void reload(); }} />}
+      {editPaper && <PaperEditor paper={editPaper} desktopActions={desktopClient} onClose={() => setEditPaper(null)} onSaved={(paper) => { setEditPaper(null); updatePaper(paper); void reload(); }} />}
       {dragActive && <div className="drop-overlay" aria-hidden="true"><div className="drop-card"><UploadCloud size={34} /><strong>松开即可导入 PDF</strong><span className="muted small">支持一次拖入多篇；重复文件会自动跳过</span></div></div>}
       {toast && <div className="toast">{toast}</div>}
 
       {zotero.open && (
-        <div className="modal-backdrop" onClick={() => setZotero((state) => ({ ...state, open: false }))}>
+        <ModalBackdrop busy={zotero.busy} onClose={() => setZotero((state) => ({ ...state, open: false }))}>
           <div className="modal zotero-modal" onClick={(event) => event.stopPropagation()}>
             <header className="modal-head">
               <div><h2>从 Zotero 导入</h2><p className="muted small">迁入论文、分类、标签、笔记和附件，由本地论文库管理。原 Zotero 数据保留。</p></div>
@@ -762,10 +923,10 @@ export default function App() {
             )}
             {(!zotero.probe?.found || zotero.busy) && <button className="btn" onClick={() => setZotero((state) => ({ ...state, open: false }))}>关闭</button>}
           </div>
-        </div>
+        </ModalBackdrop>
       )}
 
-      {showSettings && <SettingsModal info={info} initialTab={settingsTab} onClose={() => setShowSettings(false)} onChanged={refreshCloud} onOpenPaper={(paper) => { setShowSettings(false); void open(paper); }} />}
+      {showSettings && <SettingsModal info={info} initialTab={settingsTab} desktopActions={desktopClient} onClose={() => setShowSettings(false)} onChanged={refreshSettings} onOpenPaper={(paper) => { setShowSettings(false); void open(paper); }} />}
     </div>
   );
 }
@@ -789,24 +950,6 @@ function doiIsTrusted(paper: Paper): boolean {
   const source = String(record.doi_source ?? record.identifier_source ?? "").toLowerCase();
   if (!source) return false;
   return !/reference|bibliograph|citation/.test(source);
-}
-
-/** Clipboard write with a legacy fallback for LAN/PWA contexts without the async API. */
-async function writeClipboard(text: string) {
-  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(text);
-    return;
-  }
-  const area = document.createElement("textarea");
-  area.value = text;
-  area.setAttribute("readonly", "");
-  area.style.position = "fixed";
-  area.style.opacity = "0";
-  document.body.appendChild(area);
-  area.select();
-  let copied = false;
-  try { copied = document.execCommand?.("copy") === true; } finally { area.remove(); }
-  if (!copied) throw new Error("当前环境不支持剪贴板");
 }
 
 function sameFilter(a: Filter, b: Filter) {

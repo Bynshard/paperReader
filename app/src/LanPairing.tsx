@@ -155,7 +155,7 @@ export default function LanPairing() {
   return (
     <section className="settings-section lan-pairing" aria-label="平板伴读">
       <h3>
-        <Tablet size={17} />平板伴读 · vivo Pad 5 Pro
+        <Tablet size={17} />平板伴读 · 我的平板
       </h3>
       <p className="muted small">
         在桌面端开启后，让平板与电脑连接同一个 Wi-Fi，扫码或用配对链接即可打开全屏伴读工作台；论文库仍留在电脑本地。

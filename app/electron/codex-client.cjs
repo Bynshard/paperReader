@@ -72,8 +72,8 @@ class CodexClient extends EventEmitter {
   notification(method,p){
     if(method.startsWith('account/'))this.emit('account',{method,...p});
     const a=this.active;if(!a||p.threadId!==a.threadId)return;
-    if(method==='turn/started'){a.turnId=p.turn.id;if(a.cancelled)this.interrupt(a).catch(a.reject);}
-    if(method==='item/agentMessage/delta'){
+    if(method==='turn/started' && p.turn?.id){a.turnId=p.turn.id;if(a.cancelled)this.interrupt(a).catch(a.reject);}
+    if(method==='item/agentMessage/delta' && !a.cancelled){
       a.messages.set(p.itemId,(a.messages.get(p.itemId)||'')+p.delta);
       this.emit('delta',{request_id:a.requestId,answer:[...a.messages.values()].join('\n\n')});
     }
@@ -81,7 +81,7 @@ class CodexClient extends EventEmitter {
       a.messages.set(p.item.id,p.item.text);
       if(p.item.phase==='final_answer')a.final=p.item.text;
     }
-    if(method==='turn/completed'){
+    if(method==='turn/completed' && p.turn){
       a.completed=true;
       if(a.cancelled||p.turn.status==='interrupted')a.reject(new Error('已停止生成'));
       else if(p.turn.status!=='completed')a.reject(new Error(p.turn.error?.message||'Codex 回复失败'));

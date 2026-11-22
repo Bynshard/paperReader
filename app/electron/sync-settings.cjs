@@ -36,6 +36,12 @@ function createSyncSettings({file, safeStorage, call}) {
       await fs.rename(temporary,file);
     } catch { /* Best effort: the old in-memory profile is still active. */ }
   }
+  function withSavedCredentials(input) {
+    const next = {...input};
+    const same = profile && ['provider','endpoint','bucket','username'].every((key)=>(next[key]||'')===(profile[key]||''));
+    if (same) for (const key of secrets) if (!next[key]) next[key]=profile[key] || '';
+    return next;
+  }
   return {
     summary,
     async load() {
@@ -51,15 +57,18 @@ function createSyncSettings({file, safeStorage, call}) {
       } catch { /* Missing or unavailable keychain: ask for credentials in settings. */ }
       return summary();
     },
+    async reconnect() {
+      if (profile) await call('sync_configure', profile);
+    },
+    async test(input) {
+      return call('sync_test', {profile: withSavedCredentials(input.profile)});
+    },
     async save(input) {
       // WIDE-04: build the candidate profile and persist (encrypt + atomic
       // write) BEFORE telling main/core. A keychain or disk failure must leave
       // the running endpoint untouched instead of pointing it at a new server
       // that the next launch will not remember.
-      const next = {...input.profile};
-      // Blank inputs retain saved credentials only for the same service/account.
-      const same = profile && ['provider','endpoint','bucket','username'].every((key)=>(next[key]||'')===(profile[key]||''));
-      if (same) for(const key of secrets) if(!next[key]) next[key]=profile[key] || '';
+      const next = withSavedCredentials(input.profile);
       const minutes = Number(input.auto_minutes || 0);
       const nextAutoMinutes=Number.isFinite(minutes) && minutes>=5 ? Math.min(1440,minutes) : 0;
       let encrypted=null;
@@ -71,6 +80,9 @@ function createSyncSettings({file, safeStorage, call}) {
       }
       let previous=null;
       try { previous=await fs.readFile(file); } catch { /* First save. */ }
+      if (!nextSaved && previous && JSON.parse(previous).encrypted) {
+        throw new Error('系统密钥服务暂不可用，原同步凭据已保留');
+      }
       // Never fall back to plaintext or rclone's reversible "obscure" storage.
       await fs.mkdir(path.dirname(file),{recursive:true});
       const temporary=file+'.tmp';

@@ -28,6 +28,7 @@ removed; only files this process created under ``root`` are cleaned up.
 from __future__ import annotations
 
 import base64
+from functools import wraps
 import hashlib
 import json
 import math
@@ -48,7 +49,7 @@ from . import PROTOCOL_VERSION, __version__
 from .engine import BabelDocEngine, EngineConfig
 
 DOI_RE = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+\b")
-YEAR_RE = re.compile(r"\b(19|20)\d{2}\b")
+YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 ARXIV_RE = re.compile(r"arXiv:\s*(\d{4}\.\d{4,5})(v\d+)?", re.I)
 
 
@@ -152,9 +153,19 @@ CREATE TABLE IF NOT EXISTS versions (
     lang TEXT NOT NULL DEFAULT '',
     engine TEXT,
     model TEXT,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    source_version_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_versions_paper ON versions(paper_id);
+CREATE TABLE IF NOT EXISTS reading_positions (
+    version_id TEXT PRIMARY KEY,
+    paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    page INTEGER NOT NULL,
+    fraction REAL NOT NULL,
+    mode TEXT NOT NULL,
+    read_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reading_positions_paper ON reading_positions(paper_id);
 
 CREATE TABLE IF NOT EXISTS blocks (
     id TEXT PRIMARY KEY,
@@ -277,6 +288,15 @@ def han_bigrams(text: Any) -> str | None:
     return " ".join(pairs)
 
 
+def library_locked(method):
+    """Serialize short reads and job bookkeeping on the shared SQLite connection."""
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self.lock:
+            return method(self, *args, **kwargs)
+    return locked
+
+
 class Library:
     def __init__(self, root: str | Path):
         self.root = Path(root).resolve()
@@ -294,6 +314,8 @@ class Library:
             self.db.executescript(Path(__file__).with_name('block_fts.sql').read_text())
         if 'version_id' not in {row[1] for row in self.db.execute('PRAGMA table_info(annotations)')}:
             self.db.execute('ALTER TABLE annotations ADD COLUMN version_id TEXT')
+        if 'source_version_id' not in {row[1] for row in self.db.execute('PRAGMA table_info(versions)')}:
+            self.db.execute('ALTER TABLE versions ADD COLUMN source_version_id TEXT')
         self._ensure_paper_columns()
         self.lock = threading.RLock()
         self.jobs: dict[str, dict[str, Any]] = {}
@@ -340,6 +362,15 @@ class Library:
         p["categories"] = [dict(c) for c in cats]
         p["tags"] = [dict(t) for t in tags]
         p["versions"] = [dict(v) for v in self.db.execute("SELECT * FROM versions WHERE paper_id=? ORDER BY created_at", (p["id"],))]
+        positions = self.db.execute(
+            "SELECT r.version_id,r.page,r.fraction,r.mode,r.read_at FROM reading_positions r "
+            "JOIN versions v ON v.id=r.version_id AND v.paper_id=r.paper_id "
+            "WHERE r.paper_id=? ORDER BY r.read_at DESC,r.version_id", (p["id"],),
+        )
+        p["reading_positions"] = [dict(position) for position in positions]
+        cursor = (p["last_read_at"], p["last_read_page"], p["last_read_fraction"], p["last_read_mode"])
+        p["last_read_version_id"] = next((row["version_id"] for row in p["reading_positions"]
+            if (row["read_at"], row["page"], row["fraction"], row["mode"]) == cursor), None)
         p["deleted"] = bool(p.get("deleted_at"))
         p["favorite"] = bool(p.get("favorite"))
         return p
@@ -573,10 +604,16 @@ class Library:
             args.append(tag)
         if query:
             like = f"%{query}%"
+            main_source = "(SELECT s.id FROM versions s WHERE s.paper_id=v.paper_id AND s.kind='source' ORDER BY (s.rel_path LIKE 'files/legacy-%.pdf'),s.created_at,s.id LIMIT 1)"
             where.append(
-                "(p.title LIKE ? OR p.authors LIKE ? OR p.doi LIKE ? OR p.abstract LIKE ? OR p.id IN (SELECT paper_id FROM blocks_fts WHERE blocks_fts MATCH ?))"
+                "(p.title LIKE ? OR p.authors LIKE ? OR p.doi LIKE ? OR p.abstract LIKE ? OR p.id IN ("
+                "SELECT b.paper_id FROM blocks_fts f JOIN blocks b ON b.id=f.block_id JOIN versions v ON v.id=b.version_id "
+                "WHERE blocks_fts MATCH ? AND (v.kind='source' OR (v.kind='translated' AND v.id=("
+                "SELECT t.id FROM versions t WHERE t.paper_id=v.paper_id AND t.kind='translated' "
+                f"AND coalesce(t.source_version_id,{main_source}) IS coalesce(v.source_version_id,{main_source}) "
+                "ORDER BY t.created_at DESC,t.id DESC LIMIT 1)))))"
             )
-            args += [like, like, like, like, f'"{query}"*']
+            args += [like, like, like, like, '"' + query.replace('"', '""').replace("\0", " ") + '"*']
         where.append("p.deleted_at IS NOT NULL" if trashed else "p.deleted_at IS NULL")
         if status:
             where.append("p.read_status=?")
@@ -588,6 +625,7 @@ class Library:
             rows = self.db.execute(sql, args).fetchall()
             return [self._row_paper(r) for r in rows]
 
+    @library_locked
     def get_paper(self, paper_id: str) -> dict[str, Any]:
         row = self.db.execute("SELECT * FROM papers WHERE id=?", (paper_id,)).fetchone()
         if not row:
@@ -693,7 +731,7 @@ class Library:
                     )
         return self.get_paper(paper_id)
 
-    def set_reading_position(self, paper_id: str, page: int, fraction: float, mode: str = "source") -> dict[str, Any]:
+    def set_reading_position(self, paper_id: str, page: int, fraction: float, mode: str = "source", version_id: str | None = None) -> dict[str, Any]:
         """Persist cross-device reading progress without touching updated_at."""
         if mode not in ("source", "translated", "dual", "paper-code"):
             mode = "source"
@@ -704,16 +742,29 @@ class Library:
         if not math.isfinite(fraction):
             fraction = 0.0
         fraction = min(1.0, max(0.0, fraction))
-        if not self.db.execute("SELECT 1 FROM papers WHERE id=?", (paper_id,)).fetchone():
-            raise KeyError("论文不存在")
-        row = self.db.execute("SELECT MAX(pages) FROM versions WHERE paper_id=? AND pages>0", (paper_id,)).fetchone()
-        page = max(0, int(page or 0))
-        if row and row[0]:
-            page = min(page, int(row[0]) - 1)
         with self.lock, self.db:
+            current = self.db.execute("SELECT last_read_at FROM papers WHERE id=?", (paper_id,)).fetchone()
+            if not current:
+                raise KeyError("论文不存在")
+            if version_id:
+                row = self.db.execute("SELECT pages FROM versions WHERE id=? AND paper_id=? AND kind='source'", (version_id, paper_id)).fetchone()
+                if not row:
+                    raise KeyError("原文附件不存在")
+            else:
+                row = self.db.execute("SELECT MAX(pages) FROM versions WHERE paper_id=? AND pages>0", (paper_id,)).fetchone()
+            page = max(0, int(page or 0))
+            if row and row[0] and row[0] > 0:
+                page = min(page, int(row[0]) - 1)
+            read_at = max(now_ms(), (current[0] or 0) + 1)
+            if version_id:
+                self.db.execute(
+                    "INSERT INTO reading_positions VALUES(?,?,?,?,?,?) ON CONFLICT(version_id) DO UPDATE SET "
+                    "page=excluded.page,fraction=excluded.fraction,mode=excluded.mode,read_at=excluded.read_at",
+                    (version_id, paper_id, page, fraction, mode, read_at),
+                )
             self.db.execute(
                 "UPDATE papers SET last_read_page=?,last_read_fraction=?,last_read_mode=?,last_read_at=? WHERE id=?",
-                (page, fraction, mode, now_ms(), paper_id),
+                (page, fraction, mode, read_at, paper_id),
             )
         return {"ok": True}
 
@@ -728,19 +779,24 @@ class Library:
     def purge_paper(self, paper_id: str) -> dict[str, Any]:
         """Remove DB rows and only the files this app owns."""
         with self.lock:
-            versions = self.db.execute("SELECT rel_path FROM versions WHERE paper_id=?", (paper_id,)).fetchall()
+            with self.db:
+                versions = self.db.execute("SELECT DISTINCT rel_path FROM versions WHERE paper_id=?", (paper_id,)).fetchall()
+                self.db.execute("DELETE FROM papers WHERE id=?", (paper_id,))
             removed = []
-            for v in versions:
-                p = Path(v["rel_path"])
-                full = p if p.is_absolute() else self.root / p
-                if not p.is_absolute() and full.exists():
+            root = self.root.resolve()
+            for version in versions:
+                rel = version["rel_path"]
+                path = Path(rel)
+                if path.is_absolute() or self.db.execute("SELECT 1 FROM versions WHERE rel_path=? LIMIT 1", (rel,)).fetchone():
+                    continue
+                full = root / path
+                if full.is_file() and full.resolve().is_relative_to(root):
                     full.unlink()
                     removed.append(str(full))
-            with self.db:
-                self.db.execute("DELETE FROM papers WHERE id=?", (paper_id,))
             return {"removed_files": removed}
 
     # -- tags / categories ------------------------------------------------
+    @library_locked
     def list_taxonomy(self) -> dict[str, Any]:
         cats = [dict(r) for r in self.db.execute("SELECT * FROM categories ORDER BY sort_order,name")]
         tags = [dict(r) for r in self.db.execute("SELECT * FROM tags ORDER BY name")]
@@ -804,6 +860,7 @@ class Library:
         with self.lock, self.db:
             self.db.execute("DELETE FROM annotations WHERE id=?", (annotation_id,))
 
+    @library_locked
     def list_annotations(self, paper_id: str) -> list[dict[str, Any]]:
         rows = self.db.execute("SELECT * FROM annotations WHERE paper_id=? ORDER BY page,created_at", (paper_id,)).fetchall()
         out = []
@@ -934,12 +991,14 @@ class Library:
             )
         return {"answer": answer, "sources": sources}
 
+    @library_locked
     def _source_version(self, paper_id: str) -> str:
         row = self.db.execute("SELECT id FROM versions WHERE paper_id=? AND kind='source' LIMIT 1", (paper_id,)).fetchone()
         if not row:
             raise KeyError("no source version")
         return row["id"]
 
+    @library_locked
     def _evidence(self, paper_id: str, question: str, block_ids: list[str] | None, page: int | None) -> list[dict[str, Any]]:
         if block_ids:
             marks = ",".join("?" for _ in block_ids)
@@ -951,7 +1010,7 @@ class Library:
         try:
             rows = self.db.execute(
                 "SELECT b.* FROM blocks_fts f JOIN blocks b ON b.id=f.block_id WHERE blocks_fts MATCH ? AND b.paper_id=? LIMIT 8",
-                (f'"{question}"', paper_id),
+                ('"' + question.replace('"', '""').replace("\0", " ") + '"', paper_id),
             ).fetchall()
         except sqlite3.OperationalError:
             rows = []
@@ -960,6 +1019,7 @@ class Library:
         return [dict(r) for r in rows]
 
     # -- translation jobs -------------------------------------------------
+    @library_locked
     def start_translation(self, paper_id: str, pages: str | None = None) -> dict[str, Any]:
         paper = self.get_paper(paper_id)
         source = next((v for v in paper["versions"] if v["kind"] == "source"), None)
@@ -1041,19 +1101,23 @@ class Library:
         except Exception as exc:  # noqa: BLE001 - job failure must be visible
             self._set_job(job_id, "failed", error=f"{type(exc).__name__}: {exc}")
         finally:
-            self.jobs.pop(job_id, None)
+            with self.lock:
+                self.jobs.pop(job_id, None)
 
+    @library_locked
     def cancel_job(self, job_id: str) -> None:
         job = self.jobs.get(job_id)
         if job:
             job["cancel"].set()
             self._job_event(job_id, status="cancelling")
 
+    @library_locked
     def list_jobs(self) -> list[dict[str, Any]]:
         """Recent translation jobs, newest first — mirrors the core's 100-row cap."""
         rows = self.db.execute("SELECT id FROM jobs ORDER BY created_at DESC,id DESC LIMIT 100").fetchall()
         return [job for job in (self.get_job(row["id"]) for row in rows) if job is not None]
 
+    @library_locked
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         row = self.db.execute(
             "SELECT j.id,j.paper_id,j.status,j.pages,j.created_at,j.updated_at,j.error,j.output_version_id,p.title "
@@ -1070,6 +1134,7 @@ class Library:
         return job
 
     # -- files ------------------------------------------------------------
+    @library_locked
     def version_path(self, version_id: str) -> Path:
         row = self.db.execute("SELECT rel_path FROM versions WHERE id=?", (version_id,)).fetchone()
         if not row:
@@ -1077,20 +1142,24 @@ class Library:
         p = Path(row["rel_path"])
         return p if p.is_absolute() else (self.root / p)
 
-    def paper_pdf(self, paper_id: str, kind: str = "source") -> dict[str, Any]:
+    @library_locked
+    def paper_pdf(self, paper_id: str, kind: str = "source", version_id: str | None = None) -> dict[str, Any]:
         row = self.db.execute(
-            "SELECT * FROM versions WHERE paper_id=? AND kind=? ORDER BY created_at DESC LIMIT 1", (paper_id, kind)
+            "SELECT * FROM versions WHERE paper_id=? AND kind=? AND (? IS NULL OR id=?) "
+            "ORDER BY (rel_path LIKE 'files/legacy-%.pdf'), CASE WHEN kind='source' THEN created_at ELSE -created_at END,id LIMIT 1",
+            (paper_id, kind, version_id, version_id),
         ).fetchone()
         if not row:
             raise KeyError(f"no {kind} version")
         path = self.version_path(row["id"])
         return {"version_id": row["id"], "path": str(path), "pages": row["pages"], "bytes": row["bytes"]}
 
+    @library_locked
     def search_blocks(self, paper_id: str, query: str, limit: int = 20) -> list[dict[str, Any]]:
         try:
             rows = self.db.execute(
                 "SELECT b.* FROM blocks_fts f JOIN blocks b ON b.id=f.block_id WHERE blocks_fts MATCH ? AND b.paper_id=? LIMIT ?",
-                (f'"{query}"', paper_id, limit),
+                ('"' + query.replace('"', '""').replace("\0", " ") + '"', paper_id, limit),
             ).fetchall()
         except sqlite3.OperationalError:
             rows = self.db.execute(
@@ -1107,11 +1176,13 @@ class Server:
     def __init__(self, lib: Library, out: TextIO):
         self.lib = lib
         self.out = out
+        self.output_lock = threading.Lock()
         lib.emit = self._emit_event
 
     def _emit(self, obj: dict[str, Any]) -> None:
-        self.out.write(json_dumps(obj) + "\n")
-        self.out.flush()
+        with self.output_lock:
+            self.out.write(json_dumps(obj) + "\n")
+            self.out.flush()
 
     def _emit_event(self, obj: dict[str, Any]) -> None:
         self._emit({"protocol": PROTOCOL_VERSION, **obj})
@@ -1166,6 +1237,7 @@ class Server:
                 int(p.get("page") or 0),
                 p.get("fraction", 0.0),
                 p.get("mode", "source"),
+                p.get("version_id"),
             )
         if method == "trash_paper":
             return lib.trash_paper(p["paper_id"]) or {"ok": True}
@@ -1202,9 +1274,14 @@ class Server:
         if method == "get_job":
             return lib.get_job(p["job_id"])
         if method == "paper_pdf":
-            return lib.paper_pdf(p["paper_id"], p.get("kind", "source"))
+            return lib.paper_pdf(p["paper_id"], p.get("kind", "source"), p.get("version_id"))
         if method == "version_path":
             return {"path": str(lib.version_path(p["version_id"]))}
+        if method == "pdf_stream_path":
+            pdf = lib.version_path(p["version_id"]).resolve(strict=True)
+            if not pdf.is_relative_to(lib.root.resolve()) or pdf.suffix.lower() != ".pdf" or not pdf.is_file():
+                raise ValueError("无效的论文库 PDF 路径")
+            return {"path": str(pdf)}
         if method == "ensure_blocks":
             lib.ensure_page_blocks(p["paper_id"], p["version_id"])
             return {"ok": True}

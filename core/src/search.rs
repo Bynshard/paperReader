@@ -169,11 +169,15 @@ fn ensure_bigram_index(
     row_text: &str,
     watched_columns: &str,
 ) -> Result<()> {
-    let existed: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?)", [index], |r| r.get(0))?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS search_backfills(index_name TEXT PRIMARY KEY)")?;
+    let has_content: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?)", [format!("{index}_src")], |row| row.get(0),
+    )?;
+    let first_backfill = tx.execute("INSERT OR IGNORE INTO search_backfills VALUES(?)", [index])? != 0;
+    let backfill = first_backfill || !has_content;
     let insert_rows = bigrams_insert_statement(index, new_text);
-    conn.execute_batch(&format!(r#"
-        BEGIN;
+    tx.execute_batch(&format!(r#"
         CREATE TABLE IF NOT EXISTS {index}_src(rowid INTEGER PRIMARY KEY, bigrams TEXT NOT NULL);
         CREATE VIRTUAL TABLE IF NOT EXISTS {index} USING fts5(bigrams,content='{index}_src',content_rowid='rowid',tokenize='unicode61',detail=none);
         DROP TRIGGER IF EXISTS {index}_src_insert;
@@ -202,19 +206,18 @@ fn ensure_bigram_index(
             DELETE FROM {index}_src WHERE rowid=old.rowid;
             {insert_rows};
         END;
-        COMMIT;
     "#))?;
-    if !existed {
-        // 迁移：为已存在的行一次性补建二元组（旧库首次启动/升级时执行一次）。
-        conn.execute_batch(&format!("BEGIN; {}; COMMIT;", bigrams_backfill_statement(index, table, row_text)))?;
+    if backfill {
+        tx.execute_batch(&bigrams_backfill_statement(index, table, row_text))?;
     }
     // 内容表与 FTS 索引必须一一对应。手动改动、异常退出或旧版本残留都会
     // 让两者不一致，此时按内容表重建即可（rebuild 只扫二元组内容表，很轻）。
-    let content_rows: i64 = conn.query_row(&format!("SELECT count(*) FROM {index}_src"), [], |r| r.get(0))?;
-    let index_rows: i64 = conn.query_row(&format!("SELECT count(*) FROM {index}"), [], |r| r.get(0))?;
+    let content_rows: i64 = tx.query_row(&format!("SELECT count(*) FROM {index}_src"), [], |r| r.get(0))?;
+    let index_rows: i64 = tx.query_row(&format!("SELECT count(*) FROM {index}_docsize"), [], |r| r.get(0))?;
     if content_rows != index_rows {
-        conn.execute_batch(&format!("INSERT INTO {index}({index}) VALUES('rebuild')"))?;
+        tx.execute_batch(&format!("INSERT INTO {index}({index}) VALUES('rebuild')"))?;
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -235,7 +238,7 @@ fn bigrams_insert_statement(index: &str, new_text: &str) -> String {
 
 fn bigrams_backfill_statement(index: &str, table: &str, row_text: &str) -> String {
     format!(
-        "INSERT INTO {index}_src(rowid,bigrams) SELECT rowid,g FROM (SELECT b.rowid AS rowid, {} AS g FROM {table} b) WHERE g IS NOT NULL AND g<>''",
+        "INSERT OR IGNORE INTO {index}_src(rowid,bigrams) SELECT rowid,g FROM (SELECT b.rowid AS rowid, {} AS g FROM {table} b) WHERE g IS NOT NULL AND g<>''",
         bigrams_expression(row_text))
 }
 
@@ -250,19 +253,55 @@ const PAPER_BIGRAM_ROW: &str =
 /// `papers.rowid`，整数集合的物化、去重与探测都远快于 36 字节的 UUID 文本，
 /// 高命中查询（十万级）能省掉一半以上的时间。参数按出现顺序绑定。
 fn match_sql(query: &str) -> (String, Vec<SqlValue>) {
+    match_sql_with_body_plan(query, BodySearch::Index)
+}
+
+enum BodySearch<'a> {
+    Index,
+    Frequent,
+    DenseText(&'a str, String),
+}
+
+// Every original attachment can match. Only the newest translation of each
+// attachment can be returned by the library search or its page snippets.
+const SEARCHABLE_VERSION: &str = "(v.kind='source' OR (v.kind='translated' AND v.id=(
+    SELECT t.id FROM versions t WHERE t.paper_id=v.paper_id AND t.kind='translated'
+    AND coalesce(t.source_version_id, (SELECT s.id FROM versions s WHERE s.paper_id=v.paper_id AND s.kind='source'
+          ORDER BY (s.rel_path LIKE 'files/legacy-%.pdf'),s.created_at,s.id LIMIT 1))
+     IS coalesce(v.source_version_id, (SELECT s.id FROM versions s WHERE s.paper_id=v.paper_id AND s.kind='source'
+          ORDER BY (s.rel_path LIKE 'files/legacy-%.pdf'),s.created_at,s.id LIMIT 1))
+    ORDER BY t.created_at DESC,t.id DESC LIMIT 1)))";
+
+fn indexed_body_match(index: &str, frequent: bool) -> String {
+    if frequent {
+        // Walk the covering per-paper index and stop at the first hit.
+        format!("SELECT p.rowid FROM papers p WHERE EXISTS (SELECT 1 FROM blocks b WHERE b.paper_id=p.id AND b.rowid IN (SELECT rowid FROM {index} WHERE {index} MATCH ?) AND b.version_id IN (SELECT v.id FROM versions v WHERE {SEARCHABLE_VERSION}))")
+    } else {
+        format!("SELECT p.rowid FROM blocks b JOIN papers p ON p.id=b.paper_id JOIN versions v ON v.id=b.version_id WHERE b.rowid IN (SELECT rowid FROM {index} WHERE {index} MATCH ?) AND {SEARCHABLE_VERSION}")
+    }
+}
+
+fn match_sql_with_body_plan(query: &str, plan: BodySearch<'_>) -> (String, Vec<SqlValue>) {
     let quoted = format!("\"{}\"", query.replace('"', "\"\""));
     let tag_like = format!("%{}%", query.replace('!', "!!").replace('%', "!%").replace('_', "!_"));
     let tag_sql = "SELECT p.rowid FROM paper_tags pt JOIN tags t ON t.id=pt.tag_id JOIN papers p ON p.id=pt.paper_id WHERE t.name LIKE ? ESCAPE '!'";
     if query.chars().count() >= 3 {
         // Trigram 子串检索：标题/作者/摘要、正文、速记、标签。
+        let (body_sql, body_arg) = match plan {
+            BodySearch::DenseText(text, pattern) => (
+                format!("SELECT p.rowid FROM papers p WHERE EXISTS (SELECT 1 FROM blocks b WHERE b.paper_id=p.id AND {text} LIKE ? ESCAPE '\\' AND b.version_id IN (SELECT v.id FROM versions v WHERE {SEARCHABLE_VERSION}))"),
+                pattern,
+            ),
+            _ => (indexed_body_match("blocks_search", matches!(plan, BodySearch::Frequent)), quoted.clone()),
+        };
         let sql = format!(r#"
             SELECT rowid FROM papers_search WHERE papers_search MATCH ?
-            UNION SELECT p.rowid FROM blocks b JOIN papers p ON p.id=b.paper_id WHERE b.rowid IN (SELECT rowid FROM blocks_search WHERE blocks_search MATCH ?)
+            UNION {body_sql}
             UNION SELECT rowid FROM short_notes_search WHERE short_notes_search MATCH ?
             UNION {tag_sql}"#);
         (sql, vec![
             SqlValue::Text(quoted.clone()),
-            SqlValue::Text(quoted.clone()),
+            SqlValue::Text(body_arg),
             SqlValue::Text(quoted),
             SqlValue::Text(tag_like),
         ])
@@ -270,11 +309,13 @@ fn match_sql(query: &str) -> (String, Vec<SqlValue>) {
         // 汉字二字词：标题/作者/DOI/速记与正文都走二元组 FTS，不再整表 LIKE。
         // 词前缀 FTS 仍然保留，顺手兜住混合写法。
         let prefix = format!("{quoted}*");
+        let bigrams = indexed_body_match("blocks_bigram", false);
+        let words = indexed_body_match("blocks_fts", false);
         let sql = format!(r#"
             SELECT rowid FROM papers_bigram WHERE papers_bigram MATCH ?
             UNION {tag_sql}
-            UNION SELECT p.rowid FROM blocks b JOIN papers p ON p.id=b.paper_id WHERE b.rowid IN (SELECT rowid FROM blocks_bigram WHERE blocks_bigram MATCH ?)
-            UNION SELECT p.rowid FROM blocks b JOIN papers p ON p.id=b.paper_id WHERE b.rowid IN (SELECT rowid FROM blocks_fts WHERE blocks_fts MATCH ?)"#);
+            UNION {bigrams}
+            UNION {words}"#);
         let gram = SqlValue::Text(cjk::fts_phrase(pair));
         (sql, vec![gram.clone(), SqlValue::Text(tag_like), gram, SqlValue::Text(prefix)])
     } else {
@@ -283,10 +324,11 @@ fn match_sql(query: &str) -> (String, Vec<SqlValue>) {
         let literal = query.replace('!', "!!").replace('%', "!%").replace('_', "!_");
         let like = format!("%{literal}%");
         let prefix = format!("{quoted}*");
+        let body_sql = indexed_body_match("blocks_fts", matches!(plan, BodySearch::Frequent));
         let sql = format!(r#"
             SELECT rowid FROM papers WHERE title LIKE ? ESCAPE '!' OR authors LIKE ? ESCAPE '!' OR doi LIKE ? ESCAPE '!' OR short_note LIKE ? ESCAPE '!'
             UNION {tag_sql}
-            UNION SELECT p.rowid FROM blocks b JOIN papers p ON p.id=b.paper_id WHERE b.rowid IN (SELECT rowid FROM blocks_fts WHERE blocks_fts MATCH ?)"#);
+            UNION {body_sql}"#);
         (sql, vec![
             SqlValue::Text(like.clone()),
             SqlValue::Text(like.clone()),
@@ -298,7 +340,48 @@ fn match_sql(query: &str) -> (String, Vec<SqlValue>) {
     }
 }
 
+/// Plain ASCII phrases can use SQLite's LIKE to test one paper at a time.
+/// The built-in trigram tokenizer folds case without removing diacritics.
+/// Long s and Kelvin sign are the two extra Unicode folds into ASCII.
+fn dense_ascii_body_match(conn: &Connection, query: &str) -> Result<Option<BodySearch<'static>>> {
+    if !query.bytes().all(|byte| byte.is_ascii_graphic() || byte == b' ') {
+        return Ok(None);
+    }
+    let lower = query.to_ascii_lowercase();
+    let text = match (lower.contains('s'), lower.contains('k')) {
+        (true, true) => "replace(replace(b.text,'ſ','s'),'K','k')",
+        (true, false) => "replace(b.text,'ſ','s')",
+        (false, true) => "replace(b.text,'K','k')",
+        (false, false) => "b.text",
+    };
+    let pattern = format!("%{}%", like_escape(query));
+    // Sample both ends of the library. Choose a text scan only when nearly
+    // every sampled paper matches within its first few blocks.
+    let dense: bool = conn.query_row(&format!(
+        "WITH sample AS (
+             SELECT id FROM (SELECT id FROM papers ORDER BY rowid LIMIT 32)
+             UNION
+             SELECT id FROM (SELECT id FROM papers ORDER BY rowid DESC LIMIT 32)
+         )
+         SELECT sum(EXISTS(SELECT 1 FROM (
+             SELECT text FROM blocks WHERE paper_id=sample.id ORDER BY version_id,page,rowid LIMIT 8
+         ) b WHERE {text} LIKE ? ESCAPE '\\')) >= count(*) * 0.9 FROM sample"),
+        [&pattern], |row| row.get(0),
+    )?;
+    Ok(dense.then_some(BodySearch::DenseText(text, pattern)))
+}
+
 pub fn list_page(conn: &Connection, p: &Value) -> Result<Value> {
+    if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction()?;
+        let page = list_page_in_snapshot(&tx, p)?;
+        tx.commit()?;
+        return Ok(page);
+    }
+    list_page_in_snapshot(conn, p)
+}
+
+fn list_page_in_snapshot(conn: &Connection, p: &Value) -> Result<Value> {
     let offset = p["offset"].as_i64().unwrap_or(0).max(0);
     let limit = p["limit"].as_i64().unwrap_or(100).clamp(1, 200);
     let mut filters = vec![if p["trashed"].as_bool().unwrap_or(false) {
@@ -321,18 +404,47 @@ pub fn list_page(conn: &Connection, p: &Value) -> Result<Value> {
             filters.push(predicate.into()); filter_args.push(SqlValue::Text(value.into()));
         }
     }
-    let query: String = p["query"].as_str().unwrap_or("").trim().chars().take(256).collect();
+    let query = p["query"].as_str().unwrap_or("").replace('\0', " ");
+    let query: String = query.trim().chars().take(256).collect();
     // 匹配集合先落进本连接的临时表：FTS 只物化一次，随后计数与分页都读它。
     // 这样既没有“rowid 拉回 Rust 再 json_each 传回”的往返，也不像单条 CTE
     // 那样在两条语句里各跑一遍全文匹配（高命中查询的主要开销）。
     let from = if query.is_empty() {
         "papers p".to_string()
     } else {
-        let (body, args) = match_sql(&query);
         conn.execute_batch(&format!(
-            "CREATE TEMP TABLE IF NOT EXISTS {MATCH_TABLE}(rowid INTEGER PRIMARY KEY); DELETE FROM {MATCH_TABLE};"))?;
-        conn.prepare(&format!("INSERT INTO {MATCH_TABLE}(rowid) {body}"))?
-            .execute(params_from_iter(args.iter()))?;
+            "CREATE TEMP TABLE IF NOT EXISTS {MATCH_TABLE}(rowid INTEGER PRIMARY KEY);
+             CREATE TEMP TABLE IF NOT EXISTS search_match_state(id INTEGER PRIMARY KEY, query TEXT, main_version INTEGER, changes INTEGER);"))?;
+        // Pin the main database snapshot before recording its change token.
+        let _: i64 = conn.query_row("SELECT EXISTS(SELECT 1 FROM main.papers)", [], |row| row.get(0))?;
+        let version: i64 = conn.query_row("PRAGMA main.data_version", [], |row| row.get(0))?;
+        let reusable: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM temp.search_match_state
+             WHERE id=1 AND query=? AND main_version=? AND changes=total_changes())",
+            rusqlite::params![query,version], |row| row.get(0))?;
+        if !reusable {
+            let (mut body, mut args) = match_sql(&query);
+            let trigram = query.chars().count() >= 3;
+            if trigram || cjk::han_query(&query).is_none() {
+                let (index, term) = if trigram { ("blocks_search", &args[1]) }
+                    else { ("blocks_fts", args.last().unwrap()) };
+                let broad: bool = conn.query_row(
+                    &format!("SELECT count(*)=8192 FROM (SELECT rowid FROM {index} WHERE {index} MATCH ? LIMIT 8192)"),
+                    [term], |row| row.get(0))?;
+                if broad {
+                    let plan = if trigram { dense_ascii_body_match(conn, &query)? } else { None };
+                    (body, args) = match_sql_with_body_plan(&query, plan.unwrap_or(BodySearch::Frequent));
+                }
+            }
+            conn.execute(&format!("DELETE FROM {MATCH_TABLE}"), [])?;
+            conn.prepare(&format!("INSERT INTO {MATCH_TABLE}(rowid) {body}"))?
+                .execute(params_from_iter(args.iter()))?;
+            // data_version detects writes by other connections. total_changes
+            // catches writes on this one, including FTS trigger updates.
+            conn.execute(
+                "INSERT OR REPLACE INTO temp.search_match_state VALUES(1,?,?,total_changes()+1)",
+                rusqlite::params![query,version])?;
+        }
         format!("papers p JOIN {MATCH_TABLE} m ON m.rowid=p.rowid")
     };
     let where_sql = filters.join(" AND ");
@@ -345,7 +457,12 @@ pub fn list_page(conn: &Connection, p: &Value) -> Result<Value> {
         "citations" => "p.citation_count DESC,p.imported_at DESC,p.id DESC",
         _ => "p.imported_at DESC,p.id DESC",
     };
-    let sql = format!("SELECT p.id,p.title,p.authors,p.year,p.venue,p.doi,p.arxiv,p.imported_at,p.updated_at,p.favorite,p.read_status,p.deleted_at IS NOT NULL,EXISTS(SELECT 1 FROM versions v WHERE v.paper_id=p.id AND v.kind='translated'),p.short_note,p.citation_count,p.citation_source,p.citation_updated_at,p.citation_url,p.last_read_page,(SELECT v.pages FROM versions v WHERE v.paper_id=p.id AND v.kind='source' ORDER BY (v.rel_path LIKE 'files/legacy-%.pdf'),v.created_at,v.id LIMIT 1) AS total_pages FROM {from} WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?");
+    let sql = format!("SELECT p.id,p.title,p.authors,p.year,p.venue,p.doi,p.arxiv,p.imported_at,p.updated_at,p.favorite,p.read_status,p.deleted_at IS NOT NULL,EXISTS(SELECT 1 FROM versions v WHERE v.paper_id=p.id AND v.kind='translated'),p.short_note,p.citation_count,p.citation_source,p.citation_updated_at,p.citation_url,p.last_read_page,
+        COALESCE((SELECT v.pages FROM reading_positions r JOIN versions v ON v.id=r.version_id AND v.paper_id=r.paper_id
+                   WHERE r.paper_id=p.id AND r.read_at=p.last_read_at AND r.page=p.last_read_page AND r.fraction=p.last_read_fraction AND r.mode=p.last_read_mode
+                   ORDER BY r.version_id LIMIT 1),
+                 (SELECT v.pages FROM versions v WHERE v.paper_id=p.id AND v.kind='source' ORDER BY (v.rel_path LIKE 'files/legacy-%.pdf'),v.created_at,v.id LIMIT 1)) AS total_pages
+        FROM {from} WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?");
     let mut args = filter_args;
     args.extend([SqlValue::Integer(limit), SqlValue::Integer(offset)]);
     let mut stmt = conn.prepare(&sql)?;
@@ -391,13 +508,15 @@ pub fn list_page(conn: &Connection, p: &Value) -> Result<Value> {
             // LIB-02: every attachment/source version participates, so a hit that
             // exists only in a supplementary PDF still returns a snippet + jump
             // target instead of an empty card.
-            let mut exact_stmt = conn.prepare("SELECT b.page,b.text,b.version_id FROM blocks b JOIN versions v ON v.id=b.version_id WHERE b.paper_id=?1 AND b.version_id IN (SELECT id FROM versions WHERE paper_id=?1 AND kind='source' UNION SELECT v.id FROM versions v WHERE v.paper_id=?1 AND v.kind='translated' AND v.id=(SELECT t.id FROM versions t WHERE t.paper_id=v.paper_id AND t.kind='translated' AND (t.source_version_id IS v.source_version_id) ORDER BY t.created_at DESC,t.id DESC LIMIT 1)) AND b.text LIKE ?2 ESCAPE '\\' ORDER BY CASE v.kind WHEN 'source' THEN 0 ELSE 1 END,b.page,b.block_index LIMIT 1")?;
+            let body = format!("SELECT b.page,b.text,b.version_id FROM blocks b JOIN versions v ON v.id=b.version_id WHERE b.paper_id=?1 AND {SEARCHABLE_VERSION}");
+            let order = " ORDER BY CASE v.kind WHEN 'source' THEN 0 ELSE 1 END,b.page,b.block_index LIMIT 1";
+            let mut exact_stmt = conn.prepare(&format!("{body} AND b.text LIKE ?2 ESCAPE '\\'{order}"))?;
             let mut token_stmt = if tokens.len() > 1 {
-                let mut sql = String::from("SELECT b.page,b.text,b.version_id FROM blocks b JOIN versions v ON v.id=b.version_id WHERE b.paper_id=?1 AND b.version_id IN (SELECT id FROM versions WHERE paper_id=?1 AND kind='source' UNION SELECT v.id FROM versions v WHERE v.paper_id=?1 AND v.kind='translated' AND v.id=(SELECT t.id FROM versions t WHERE t.paper_id=v.paper_id AND t.kind='translated' AND (t.source_version_id IS v.source_version_id) ORDER BY t.created_at DESC,t.id DESC LIMIT 1))");
+                let mut sql = body;
                 for index in 0..tokens.len() {
                     sql.push_str(&format!(" AND b.text LIKE ?{} ESCAPE '\\'", index + 2));
                 }
-                sql.push_str(" ORDER BY CASE v.kind WHEN 'source' THEN 0 ELSE 1 END,b.page,b.block_index LIMIT 1");
+                sql.push_str(order);
                 Some(conn.prepare(&sql)?)
             } else {
                 None
@@ -473,8 +592,7 @@ fn snippet_around(text: &str, query: &str, radius: usize) -> String {
     let needle: Vec<char> = query.to_lowercase().chars().collect();
     if needle.is_empty() || chars.is_empty() { return String::new(); }
     let lowered: Vec<char> = text.to_lowercase().chars().collect();
-    let found = (0..=lowered.len().saturating_sub(needle.len()))
-        .find(|&start| lowered[start..start + needle.len()] == needle[..]);
+    let found = lowered.windows(needle.len()).position(|window| window == needle);
     let start = found.map(|index| index.saturating_sub(radius)).unwrap_or(0).min(chars.len());
     let end = found
         .map(|index| (index + needle.len() + radius).min(chars.len()))
@@ -507,6 +625,7 @@ impl ReadPool {
 
     fn open(&self) -> Result<Connection> {
         let conn = Connection::open_with_flags(&self.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         register(&conn)?;
         Ok(conn)
     }
@@ -538,15 +657,7 @@ impl ReadPool {
 
     /// 与 [`list_page`] 相同的分页查询，但走只读连接池，不触碰 `Library::conn()`。
     pub fn list_page(&self, params: &Value) -> Result<Value> {
-        let mut conn = self.checkout()?;
-        let value = {
-            let tx = conn.transaction()?;
-            let value = list_page(&tx, params)?;
-            tx.commit()?;
-            value
-        };
-        self.release(conn);
-        Ok(value)
+        self.with_connection(|conn| list_page(conn, params))
     }
 }
 
@@ -626,6 +737,59 @@ mod tests {
         drop(write);
     }
     #[test]
+    fn search_match_cache_reuses_pages_and_tracks_writes() {
+        let fixture = Fixture::empty();
+        let writer = fixture.lib().conn();
+        let reader = ReadPool::new(fixture.root.join("library.db"), 1).open().unwrap();
+        for id in ["first", "second"] {
+            insert_paper(&writer, id, "A paper");
+            insert_block(&writer, id, 0, 0, "A searchable result");
+        }
+        let first = list_page(&reader, &json!({"query":"searchable","limit":1})).unwrap();
+        assert_eq!(first["total"], 2);
+        let changes = reader.total_changes();
+        let next = list_page(&reader, &json!({"query":"searchable","limit":1,"offset":1})).unwrap();
+        assert_eq!(next["total"], 2);
+        assert_ne!(first["items"][0]["id"], next["items"][0]["id"]);
+        assert_eq!(reader.total_changes(), changes);
+
+        writer.execute("UPDATE blocks SET text='New contents' WHERE paper_id='first'", []).unwrap();
+        assert_eq!(list_page(&reader, &json!({"query":"searchable"})).unwrap()["total"], 1);
+
+        assert_eq!(list_page(&writer, &json!({"query":"searchable"})).unwrap()["total"], 1);
+        writer.execute("UPDATE blocks SET text='New contents' WHERE paper_id='second'", []).unwrap();
+        assert_eq!(list_page(&writer, &json!({"query":"searchable"})).unwrap()["total"], 0);
+    }
+    #[test]
+    fn dense_ascii_body_plan_preserves_trigram_matches() {
+        let fixture = Fixture::empty();
+        let conn = fixture.lib().conn();
+        let query = r#"SK_% "quoted"\prefix"#;
+        for (id, title, body) in [
+            ("ascii", "A paper", r#"A sk_% "quoted"\prefix match."#),
+            ("folded", "A paper", r#"A ſK_% "quoted"\prefix match."#),
+            ("unmatched", "A paper", r#"A skXletters "quoted"\prefix nonmatch."#),
+            ("metadata", query, "Unrelated body"),
+        ] {
+            insert_paper(&conn, id, title);
+            insert_block(&conn, id, 0, 0, body);
+        }
+        for index in 0..40 {
+            let id = format!("dense-{index}");
+            insert_paper(&conn, &id, "A paper");
+            insert_block(&conn, &id, 0, 0, query);
+        }
+        let matches = |plan| {
+            let (sql, args) = match_sql_with_body_plan(query, plan);
+            let mut stmt = conn.prepare(&format!("SELECT rowid FROM ({sql}) ORDER BY rowid")).unwrap();
+            stmt.query_map(params_from_iter(args.iter()), |row| row.get::<_, i64>(0)).unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        let expected = matches(BodySearch::Index);
+        assert_eq!(expected.len(), 43);
+        assert_eq!(matches(dense_ascii_body_match(&conn, query).unwrap().unwrap()), expected);
+    }
+    #[test]
     fn full_text_query_returns_the_first_matching_page_snippet() {
         let f=Fixture::new(2000);
         let page=f.page(json!({"query":"sparseneedle","limit":5}));
@@ -669,9 +833,9 @@ mod tests {
             // 旧译文仍留在 blocks 表里（页 2），但已经不是有效译文；若不按版本
             // 过滤，它会在 (page, block_index) 顺序下抢到 match_snippet。
             conn.execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,created_at) VALUES('trans-old','retranslated','translated','old','derived/old.pdf',5,1,100)",[]).unwrap();
-            conn.execute("INSERT INTO blocks(id,paper_id,version_id,page,block_index,kind,bbox,text) VALUES('old-hint','retranslated','trans-old',2,0,'text','[]','过时译文里的 attention bottleneck 旧片段')",[]).unwrap();
+            conn.execute("INSERT INTO blocks(id,paper_id,version_id,page,block_index,kind,bbox,text) VALUES('old-hint','retranslated','trans-old',2,0,'text','[]','过时译文里的 attention bottleneck 旧片段 staleversionneedle 废译 LX')",[]).unwrap();
             // 最新的重译版本（页 9）：摘要与页码都必须取自这一版。
-            conn.execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,created_at) VALUES('trans-new','retranslated','translated','new','derived/new.pdf',9,1,200)",[]).unwrap();
+            conn.execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,created_at,source_version_id) VALUES('trans-new','retranslated','translated','new','derived/new.pdf',9,1,200,'retranslated-v')",[]).unwrap();
             conn.execute("INSERT INTO blocks(id,paper_id,version_id,page,block_index,kind,bbox,text) VALUES('new-hint','retranslated','trans-new',9,0,'text','[]','最新译文里的 attention bottleneck 新片段')",[]).unwrap();
         }
         let page=f.page(json!({"query":"attention bottleneck"}));
@@ -683,6 +847,10 @@ mod tests {
         assert_eq!(snippet["page"],9);
         let text=snippet["text"].as_str().unwrap();
         assert!(text.contains("新片段")&&!text.contains("旧片段"),"{text}");
+        for query in ["staleversionneedle", "废译", "LX"] {
+            let page = f.page(json!({"query":query}));
+            assert_eq!(page["total"], 0, "superseded translation matched {query}: {page}");
+        }
     }
     #[test]
     fn has_translation_filter_uses_the_versions_table() {
@@ -845,8 +1013,10 @@ mod tests {
             assert_eq!(rebuilt_papers,1,"迁移应为已存在的论文元数据补建二元组");
             assert_eq!(list_page(&conn,&json!({"query":"微调"})).unwrap()["total"],1);
             assert_eq!(list_page(&conn,&json!({"query":"稀疏"})).unwrap()["total"],1);
-            // 显式重建索引后依然可查。
-            conn.execute_batch("INSERT INTO blocks_bigram(blocks_bigram) VALUES('rebuild'); INSERT INTO papers_bigram(papers_bigram) VALUES('rebuild')").unwrap();
+            conn.execute_batch("INSERT INTO blocks_bigram(blocks_bigram) VALUES('delete-all'); INSERT INTO papers_bigram(papers_bigram) VALUES('delete-all')").unwrap();
+            assert_eq!(list_page(&conn,&json!({"query":"微调"})).unwrap()["total"],0);
+            initialize(&conn).unwrap();
+            assert_eq!(list_page(&conn,&json!({"query":"微调"})).unwrap()["total"],1);
             assert_eq!(list_page(&conn,&json!({"query":"量化"})).unwrap()["total"],1);
             // 索引与内容表行数一致时 initialize 不会反复重建。
             initialize(&conn).unwrap();

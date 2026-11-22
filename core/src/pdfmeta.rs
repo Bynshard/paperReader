@@ -69,44 +69,42 @@ fn clean(text: &str) -> String {
 #[cfg(not(test))]
 pub fn inspect(path: &Path) -> Result<(PdfMeta, String)> {
     use std::io::{BufRead, Write};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{mpsc, Arc, Mutex, OnceLock};
     use std::time::Duration;
     static WORKER: OnceLock<Mutex<Option<Inspector>>> = OnceLock::new();
-    // LOCAL-08: a paused/crashed inspector must never block the single writer
-    // forever.  Each request gets a deadline that kills the child pipe.
-    const INSPECT_TIMEOUT: Duration = Duration::from_secs(20);
+    const TIMEOUT: Duration = Duration::from_secs(20);
     let mut slot = WORKER.get_or_init(|| Mutex::new(None)).lock()
-        .map_err(|_| anyhow::anyhow!("PDF inspector lock poisoned"))?;
+        .map_err(|_| anyhow!("PDF inspector lock poisoned"))?;
     if slot.is_none() { *slot = Some(Inspector::start()?); }
     let worker = slot.as_mut().unwrap();
-    serde_json::to_writer(&mut worker.input, &path.to_string_lossy())?;
-    worker.input.write_all(b"\n")?;
-    worker.input.flush()?;
-    let finished = Arc::new(AtomicBool::new(false));
     let child = Arc::clone(&worker.child);
-    let done = Arc::clone(&finished);
-    std::thread::spawn(move || {
-        std::thread::sleep(INSPECT_TIMEOUT);
-        if !done.load(Ordering::SeqCst) {
-            if let Ok(mut child) = child.lock() {
-                let _ = child.kill();
+    let result = std::thread::scope(|scope| {
+        let (done, finished) = mpsc::sync_channel(1);
+        let watchdog = scope.spawn(move || {
+            if !matches!(finished.recv_timeout(TIMEOUT), Err(mpsc::RecvTimeoutError::Timeout)) {
+                return false;
             }
+            if let Ok(mut child) = child.lock() { let _ = child.kill(); }
+            true
+        });
+        let response = (|| -> Result<(PdfMeta, String)> {
+            serde_json::to_writer(&mut worker.input, &path.to_string_lossy())?;
+            worker.input.write_all(b"\n")?;
+            worker.input.flush()?;
+            let mut line = String::new();
+            ensure!(worker.output.read_line(&mut line)? != 0, "PDF 元数据进程意外退出");
+            let value: Value = serde_json::from_str(&line)?;
+            if let Some(error) = value.get("error").and_then(Value::as_str) {
+                return Err(anyhow!("{error}"));
+            }
+            Ok(serde_json::from_value(value["result"].clone())?)
+        })();
+        let _ = done.send(());
+        if watchdog.join().unwrap_or_default() {
+            return Err(anyhow!("PDF 元数据进程无响应（超过 20 秒），已跳过该文件"));
         }
+        response
     });
-    let mut line = String::new();
-    let read = worker.output.read_line(&mut line);
-    finished.store(true, Ordering::SeqCst);
-    let result = (|| {
-        if read? == 0 {
-            return Err(anyhow::anyhow!("PDF 元数据进程无响应（超过 20 秒），已跳过该文件"));
-        }
-        let value: serde_json::Value = serde_json::from_str(&line)?;
-        if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
-            return Err(anyhow::anyhow!("{error}"));
-        }
-        Ok(serde_json::from_value(value["result"].clone())?)
-    })();
     if result.is_err() { *slot = None; }
     result
 }
@@ -223,7 +221,9 @@ fn inspect_local(path: &Path) -> Result<(PdfMeta, String)> {
         let mut sink = gag::BufferRedirect::stdout().ok();
         // Preserve real page boundaries. A whole-document string cannot be
         // indexed as page zero without giving the assistant false citations.
-        let text = pdf_extract::extract_text_by_pages(path).unwrap_or_default().join("\u{000c}");
+        let pages = std::panic::catch_unwind(|| pdf_extract::extract_text_by_pages(path))
+            .map_err(|_| anyhow!("PDF 文字提取器无法解析此文件"))?;
+        let text = pages.unwrap_or_default().join("\u{000c}");
         drop(sink.take());
         text
     };
@@ -267,7 +267,9 @@ fn inspect_local(path: &Path) -> Result<(PdfMeta, String)> {
         let mut best: Option<(f32, String)> = None;
         for (idx, line) in head.lines().take(60).enumerate() {
             let line = line.trim();
-            if line.len() < 10 || line.len() > 90 {
+            let length = line.chars().count();
+            let has_han = line.chars().any(crate::cjk::is_han);
+            if length < if has_han { 5 } else { 10 } || length > 90 {
                 continue;
             }
             let lower = line.to_lowercase();
@@ -275,12 +277,12 @@ fn inspect_local(path: &Path) -> Result<(PdfMeta, String)> {
                 continue;
             }
             let words: Vec<&str> = line.split_whitespace().collect();
-            if words.len() < 2 || words.len() > 14 || line.ends_with(',') {
+            if (!has_han && words.len() < 2) || words.len() > 14 || line.ends_with(',') {
                 continue;
             }
             let caps = words.iter().filter(|w| w.chars().next().map(|c| c.is_uppercase()).unwrap_or(false)).count() as f32
                 / words.len() as f32;
-            let score = caps * 2.0 + if line.len() <= 60 { 1.0 } else { 0.0 } - idx as f32 * 0.02;
+            let score = caps * 2.0 + if length <= 60 { 1.0 } else { 0.0 } - idx as f32 * 0.02;
             if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
                 best = Some((score, line.to_string()));
             }
@@ -436,7 +438,7 @@ fn arxiv_identity(raw: &str) -> String {
     let text = raw.trim();
     let tail = match text.find("/abs/") {
         Some(index) => &text[index + 5..],
-        None => text.rsplit('/').next().unwrap_or(text),
+        None => text.strip_prefix("http://arxiv.org/").or_else(|| text.strip_prefix("https://arxiv.org/")).unwrap_or(text),
     };
     crate::citations::arxiv(tail)
 }
@@ -451,17 +453,8 @@ fn first_text(value: &Value) -> Option<&str> {
 
 /// Strip JATS/HTML markup (`<jats:p>…</jats:p>`) from Crossref abstracts.
 fn strip_markup(raw: &str) -> String {
-    let mut out = String::new();
-    let mut depth = 0usize;
-    for character in raw.chars() {
-        match character {
-            '<' => depth += 1,
-            '>' => depth = depth.saturating_sub(1),
-            _ if depth == 0 => out.push(character),
-            _ => {}
-        }
-    }
-    one_line(&xml_unescape(&out))
+    let tags = Regex::new(r"(?s)</?[A-Za-z][\w:.-]*(?:\s+[^<>]*?)?\s*/?>").unwrap();
+    one_line(&xml_unescape(&tags.replace_all(raw, " ")))
 }
 
 /// Normalized title used both for duplicate detection and for accepting a
@@ -679,7 +672,7 @@ fn push_fill(sets: &mut Vec<(&'static str, String)>, column: &'static str, curre
 
 /// Fill only empty fields unless `force` is set; a guessed "Untitled" title
 /// counts as empty because the import heuristic had nothing to work with.
-fn apply(lib: &Library, paper_id: &str, meta: &StandardMeta, force: bool) -> Result<Vec<String>> {
+fn apply(lib: &Library, paper_id: &str, meta: &StandardMeta, force: bool, expected: i64) -> Result<Vec<String>> {
     let (title, authors, year, venue, doi, arxiv, abstract_text) = {
         let conn = lib.conn();
         conn.query_row(
@@ -713,14 +706,15 @@ fn apply(lib: &Library, paper_id: &str, meta: &StandardMeta, force: bool) -> Res
     let mut args: Vec<rusqlite::types::Value> = sets.iter().map(|(_, value)| value.clone().into()).collect();
     args.push(now_ms().into());
     args.push(paper_id.to_string().into());
+    args.push(expected.into());
     {
         let conn = lib.conn();
         let tx = conn.unchecked_transaction()?;
         let updated = tx.execute(
-            &format!("UPDATE papers SET {assignments},updated_at=max(updated_at+1,?) WHERE id=? AND deleted_at IS NULL"),
+            &format!("UPDATE papers SET {assignments},updated_at=max(updated_at+1,?) WHERE id=? AND deleted_at IS NULL AND updated_at=?"),
             rusqlite::params_from_iter(args),
         )?;
-        ensure!(updated == 1, "查询期间论文已被移动或删除，未保存标准元数据");
+        ensure!(updated == 1, "查询期间论文已修改或移入回收站，未保存标准元数据");
         tx.commit()?;
     }
     Ok(sets.into_iter().map(|(column, _)| column.to_string()).collect())
@@ -732,25 +726,26 @@ fn apply(lib: &Library, paper_id: &str, meta: &StandardMeta, force: bool) -> Res
 pub fn refresh_metadata_with(lib: &Library, params: &Value, fetch: &impl Fn(&str) -> Result<String>) -> Result<Value> {
     let paper_id = params["paper_id"].as_str().ok_or_else(|| anyhow!("paper_id required"))?;
     let force = params["force"].as_bool().unwrap_or(false);
-    let (doi_raw, arxiv_raw, title, deleted) = {
+    let (doi_raw, arxiv_raw, title, deleted, expected) = {
         let conn = lib.conn();
         conn.query_row(
-            "SELECT doi,arxiv,title,deleted_at IS NOT NULL FROM papers WHERE id=?",
+            "SELECT doi,arxiv,title,deleted_at IS NOT NULL,updated_at FROM papers WHERE id=?",
             [paper_id],
-            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?, r.get::<_, bool>(3)?)),
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?, r.get::<_, bool>(3)?, r.get::<_, i64>(4)?)),
         ).optional()?.ok_or_else(|| anyhow!("论文不存在"))?
     };
     ensure!(!deleted, "回收站论文不刷新资料");
+    let doi_raw = if params["arxiv_only"].as_bool() == Some(true) { None } else { doi_raw };
     let doi_id = doi_raw.as_deref().filter(|value| !value.trim().is_empty()).map(crate::citations::doi);
     let arxiv_id = arxiv_raw.as_deref().filter(|value| !value.trim().is_empty()).map(crate::citations::arxiv);
-    if let Some(identifier) = &doi_id {
-        ensure!(crate::citations::valid_doi(identifier), "DOI 格式无效，请先编辑资料");
+    let doi = doi_id.as_deref().filter(|value| crate::citations::valid_doi(value));
+    let arxiv = arxiv_id.as_deref().filter(|value| crate::citations::valid_arxiv(value));
+    if doi.is_none() && arxiv.is_none() {
+        ensure!(doi_id.is_none(), "DOI 格式无效，请先编辑资料");
+        ensure!(arxiv_id.is_none(), "arXiv ID 无效，请先编辑资料");
     }
-    if let Some(identifier) = &arxiv_id {
-        ensure!(crate::citations::valid_arxiv(identifier), "arXiv ID 无效，请先编辑资料");
-    }
-    let meta = lookup(fetch, doi_id.as_deref(), arxiv_id.as_deref(), title.trim())?;
-    let updated_fields = apply(lib, paper_id, &meta, force)?;
+    let meta = lookup(fetch, doi, arxiv, title.trim())?;
+    let updated_fields = apply(lib, paper_id, &meta, force, expected)?;
     let mut paper = lib.get_paper(paper_id)?;
     paper["metadata_source"] = json!(meta.source);
     paper["updated_fields"] = json!(updated_fields);

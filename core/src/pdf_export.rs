@@ -33,6 +33,19 @@ struct PageBox {
     y0: f64,
     w: f64,
     h: f64,
+    rotation: i64,
+}
+
+impl PageBox {
+    fn to_pdf(self, x: f64, y: f64) -> (f64, f64) {
+        let (u, v) = match self.rotation {
+            90 => (y, x),
+            180 => (1.0 - x, y),
+            270 => (1.0 - y, 1.0 - x),
+            _ => (x, 1.0 - y),
+        };
+        (self.x0 + u * self.w, self.y0 + v * self.h)
+    }
 }
 
 /// Map a user-facing colour name to an RGB triplet (PDF `/C`).
@@ -44,7 +57,7 @@ fn color_rgb(name: &str) -> (f64, f64, f64) {
         "red" => (0.94, 0.27, 0.27),
         "pink" => (0.96, 0.45, 0.71),
         "purple" => (0.65, 0.55, 0.98),
-        hex if hex.starts_with('#') && hex.len() == 7 => {
+        hex if hex.starts_with('#') && hex.len() == 7 && hex.is_ascii() => {
             let parse = |range: std::ops::Range<usize>| u8::from_str_radix(&hex[range], 16).ok();
             match (parse(1..3), parse(3..5), parse(5..7)) {
                 (Some(r), Some(g), Some(b)) => (r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0),
@@ -96,29 +109,35 @@ fn resolve_array(doc: &Document, object: &Object) -> Option<Vec<Object>> {
 /// coordinates are normalised against the crop box — not the (often larger)
 /// `/MediaBox`.  Both boxes may be inherited from a `/Pages` ancestor.
 fn page_box(doc: &Document, page_id: lopdf::ObjectId) -> Option<PageBox> {
+    fn read_box(doc: &Document, raw: &Object) -> Option<(f64, f64, f64, f64)> {
+        let values = resolve_array(doc, raw)?;
+        let [x0, y0, x1, y1] = values.as_slice() else { return None };
+        let (x0, y0, x1, y1) = (number(x0)?, number(y0)?, number(x1)?, number(y1)?);
+        Some((x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)))
+    }
     let mut current = page_id;
-    for _ in 0..8 {
+    let (mut media, mut crop, mut rotation) = (None, None, None);
+    for _ in 0..32 {
         let dictionary = doc.get_dictionary(current).ok()?;
-        // CropBox wins over MediaBox on the same dictionary; if the page has
-        // only MediaBox but an ancestor has CropBox, PDF inheritance rules still
-        // prefer the nearest CropBox, which the loop finds on the parent pass.
-        for key in [b"CropBox".as_slice(), b"MediaBox".as_slice()] {
-            let Ok(raw) = dictionary.get(key) else { continue };
-            let Some(values) = resolve_array(doc, raw) else { continue };
-            if values.len() != 4 { continue; }
-            let nums: Vec<f64> = values.iter().filter_map(number).collect();
-            if nums.len() != 4 { continue; }
-            let (x0, y0, x1, y1) = (nums[0], nums[1], nums[2], nums[3]);
-            let w = (x1 - x0).abs();
-            let h = (y1 - y0).abs();
-            if w > 1.0 && h > 1.0 {
-                return Some(PageBox { x0, y0, w, h });
-            }
-        }
-        let parent = dictionary.get(b"Parent").ok()?.as_reference().ok()?;
+        media = media.or_else(|| dictionary.get(b"MediaBox").ok().and_then(|raw| read_box(doc, raw)));
+        crop = crop.or_else(|| dictionary.get(b"CropBox").ok().and_then(|raw| read_box(doc, raw)));
+        rotation = rotation.or_else(|| dictionary.get(b"Rotate").ok().and_then(|raw| {
+            let value = raw.as_reference().ok().and_then(|id| doc.get_object(id).ok()).unwrap_or(raw);
+            value.as_i64().ok()
+        }));
+        let Some(parent) = dictionary.get(b"Parent").ok().and_then(|raw| raw.as_reference().ok()) else { break };
         current = parent;
     }
-    None
+    let (x0, y0, x1, y1) = match (crop, media) {
+        (Some(c), Some(m)) => {
+            let intersection = (c.0.max(m.0), c.1.max(m.1), c.2.min(m.2), c.3.min(m.3));
+            if intersection.2 > intersection.0 && intersection.3 > intersection.1 { intersection } else { m }
+        }
+        (Some(bounds), None) | (None, Some(bounds)) => bounds,
+        _ => return None,
+    };
+    let (w, h) = (x1 - x0, y1 - y0);
+    (w > 0.0 && h > 0.0).then_some(PageBox { x0, y0, w, h, rotation: rotation.unwrap_or(0).rem_euclid(360) })
 }
 
 /// Annotations are stored against *source* pages (0-based), even when they are
@@ -180,6 +199,7 @@ pub fn export_annotated_pdf(
     anyhow::ensure!(src_pdf.exists(), "原始 PDF 不存在，无法导出批注");
     anyhow::ensure!(comparable(src_pdf) != comparable(out_pdf), "导出路径不能是原 PDF 本身，请选择一个新文件");
     let mut doc = Document::load(src_pdf).map_err(|error| anyhow!("无法读取 PDF 以写入批注：{error}"))?;
+    anyhow::ensure!(!doc.is_encrypted() && doc.trailer.get(b"Encrypt").is_err(), "PDF 已加密，请解密后再导出批注");
     let pages = doc.get_pages();
     let mut written = 0usize;
 
@@ -203,18 +223,14 @@ pub fn export_annotated_pdf(
         let mut quads: Vec<Object> = Vec::with_capacity(rects.len() * 8);
         let mut bounds_rect = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
         for (x, y, w, h) in &rects {
-            let x1 = bounds.x0 + x * bounds.w;
-            let x2 = bounds.x0 + (x + w) * bounds.w;
-            // Top-left normalised -> bottom-left PDF.
-            let y_top = bounds.y0 + bounds.h - y * bounds.h;
-            let y_bottom = bounds.y0 + bounds.h - (y + h) * bounds.h;
-            for value in [x1, y_top, x2, y_top, x1, y_bottom, x2, y_bottom] {
-                quads.push(Object::Real(value as f32));
+            for (x, y) in [(*x, *y), (x + w, *y), (*x, y + h), (x + w, y + h)] {
+                let (px, py) = bounds.to_pdf(x, y);
+                quads.extend([Object::Real(px as f32), Object::Real(py as f32)]);
+                bounds_rect.0 = bounds_rect.0.min(px);
+                bounds_rect.1 = bounds_rect.1.min(py);
+                bounds_rect.2 = bounds_rect.2.max(px);
+                bounds_rect.3 = bounds_rect.3.max(py);
             }
-            bounds_rect.0 = bounds_rect.0.min(x1);
-            bounds_rect.1 = bounds_rect.1.min(y_bottom);
-            bounds_rect.2 = bounds_rect.2.max(x2);
-            bounds_rect.3 = bounds_rect.3.max(y_top);
         }
 
         let comment = if annotation.comment.trim().is_empty() {

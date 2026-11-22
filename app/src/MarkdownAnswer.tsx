@@ -73,9 +73,10 @@ function remarkCitations(this: unknown, options?: CitationOptions) {
  * become in-reader jumps instead of opening a new tab; `[N]` citations become
  * source jumps through `onSourceRef` when `sources` contains N.
  */
-export default memo(function MarkdownAnswer({text,onPageRef,sources,onSourceRef}:{
+export default memo(function MarkdownAnswer({text,onPageRef,sources,onSourceRef,compactPageRefs}:{
   text:string;
   onPageRef?:(page:number)=>void;
+  compactPageRefs?:boolean;
   /** Batch G6: sources of this answer; only numbers present here are clickable. */
   sources?:Source[];
   /** Batch G6: called with the citation number (`[N]` → N). */
@@ -90,8 +91,9 @@ export default memo(function MarkdownAnswer({text,onPageRef,sources,onSourceRef}
       const page=href?.match(/^#p-(\d+)$/);
       if(page){
         const target=Number(page[1]);
+        const label = compactPageRefs && typeof children === "string" ? children.replace(/^\[(p\.\d+)\]$/, "$1") : children;
         return onPageRef
-          ?<button type="button" className="page-ref" title="跳转到原文对应页" onClick={()=>onPageRef(target)}>{children}</button>
+          ?<button type="button" className="page-ref" title="跳转到原文对应页" onClick={()=>onPageRef(target)}>{label}</button>
           :<span className="page-ref">{children}</span>;
       }
       const source=href?.match(/^#src-(\d+)$/);
@@ -103,6 +105,6 @@ export default memo(function MarkdownAnswer({text,onPageRef,sources,onSourceRef}
       }
       return href?<a {...props} href={href} target="_blank" rel="noopener noreferrer">{children}</a>:<span>{children}</span>;
     },
-  }),[onPageRef,onSourceRef]);
+  }),[onPageRef,onSourceRef,compactPageRefs]);
   return <div className="answer-text markdown-answer"><ReactMarkdown remarkPlugins={pluginList} rehypePlugins={rehypePlugins} components={components} urlTransform={safeUrl} skipHtml>{deferred}</ReactMarkdown></div>;
 });

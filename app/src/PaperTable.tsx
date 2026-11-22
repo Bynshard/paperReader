@@ -25,7 +25,7 @@ export type PaperTableActions = {
   onEdit?: (paper: PaperSummary) => void;
   onTrash: (paper: PaperSummary) => void;
   onRestore: (paper: PaperSummary) => void;
-  onPurge: (paper: PaperSummary) => void;
+  onPurge?: (paper: PaperSummary) => void;
   onExport: (paper: PaperSummary, format: "bibtex" | "ris") => void;
   onCopyCitation?: (paper: PaperSummary, format: CitationFormat) => void;
   onCycleStatus: (paper: PaperSummary) => void;
@@ -40,13 +40,15 @@ type Props = PaperTableActions & {
   inspectedId?: string;
   onSelect: (id: string, checked: boolean, shiftKey?: boolean) => void; onSelectAll: (checked: boolean) => void; onSort: (sort: PaperSort) => void;
   onNote: (paper: PaperSummary) => void; renderNote: (paper: PaperSummary) => ReactNode; noteId?: string;
-  onRefresh: (id: string) => void; refreshing: boolean;
+  onRefresh?: (id: string) => void; refreshing: boolean;
   visibility: VisibilityState; onVisibilityChange: (next: VisibilityState) => void;
   sizing: ColumnSizingState; onColumnSizingChange: (next: ColumnSizingState) => void;
   /** Closes the Inspector drawer (keyboard Space/Escape, FEAT-UX-05). */
   onCloseInspect?: () => void;
   /** Bulk trash selected rows (keyboard Delete, FEAT-UX-05). */
   onTrashMany?: (ids: string[]) => void;
+  onPurgeMany?: (ids: string[]) => void;
+  trashed?: boolean;
   /** Batch G6: per-paper translation progress from the App job tracker. */
   jobProgress?: Record<string, JobProgress>;
 };
@@ -114,7 +116,7 @@ export default function PaperTable(props: Props) {
     onCopyCitation: latest.current.onCopyCitation ? (paper, format) => latest.current.onCopyCitation?.(paper, format) : undefined,
     onTrash: (paper) => latest.current.onTrash(paper),
     onRestore: (paper) => latest.current.onRestore(paper),
-    onPurge: (paper) => latest.current.onPurge(paper),
+    onPurge: props.onPurge ? (paper) => latest.current.onPurge?.(paper) : undefined,
     onTranslateQuick: latest.current.onTranslateQuick ? (paper) => latest.current.onTranslateQuick?.(paper) : undefined,
     onExportTranslated: latest.current.onExportTranslated ? (paper) => latest.current.onExportTranslated?.(paper) : undefined,
     onReveal: latest.current.onReveal ? (paper) => latest.current.onReveal?.(paper) : undefined,
@@ -173,7 +175,7 @@ export default function PaperTable(props: Props) {
     { id: "year", accessorKey: "year", header: "年份", size: 58, minSize: 52, maxSize: 120, cell: ({ getValue }) => getValue<string>() || "—" },
     { id: "citations", header: "引用量", size: 84, minSize: 76, maxSize: 200, cell: ({ row }) => { const paper = row.original; return <div className="table-citations single-line" title={paper.citation_count == null ? "尚未获取引用量" : `${paper.citation_source || "未知来源"}${paper.citation_updated_at ? ` · 更新于 ${new Date(paper.citation_updated_at).toLocaleString()}` : ""}`}>
       <span className="citation-value">{paper.citation_count == null ? "—" : paper.citation_count.toLocaleString()}</span>
-      {!paper.deleted && <button className="citation-refresh" aria-label={`刷新引用量 ${paper.title}`} title="刷新引用量" disabled={latest.current.refreshing} onClick={(event) => { event.stopPropagation(); latest.current.onRefresh(paper.id); }}><RefreshCw size={12} /></button>}
+      {!paper.deleted && latest.current.onRefresh && <button className="citation-refresh" aria-label={`刷新引用量 ${paper.title}`} title="刷新引用量" disabled={latest.current.refreshing} onClick={(event) => { event.stopPropagation(); latest.current.onRefresh?.(paper.id); }}><RefreshCw size={12} /></button>}
     </div>; } },
     { id: "tags", header: "标签", size: 170, minSize: 90, maxSize: 450, cell: ({ row }) => <div className="table-tags">{row.original.tags.slice(0, 4).map((tag) => { const color = tagColor(tag); return <button key={tag.id} className="chip" style={{ color, background: color + "18", border: `1px solid ${color}44` }} onClick={(event) => { event.stopPropagation(); latest.current.onTag?.(tag.name); }} title={`筛选标签 ${tag.name}`}>{tag.name}</button>; })}{row.original.tags.length > 4 && <span title={row.original.tags.map((tag) => tag.name).join("、")}>+{row.original.tags.length - 4}</span>}<button className="btn tiny ghost" disabled={row.original.deleted} aria-label={`编辑标签 ${row.original.title}`} onClick={(event) => { event.stopPropagation(); latest.current.onOrganize?.([row.original.id]); }}>+</button></div> },
     { id: "short_note", header: "一句话速记", size: 200, minSize: 130, maxSize: 600, cell: ({ row }) => latest.current.noteId === row.id ? latest.current.renderNote(row.original) : <button disabled={row.original.deleted} className="table-inline-edit table-short-note" title={row.original.short_note || "填写这篇论文的一句话总结"} onClick={(event) => { event.stopPropagation(); latest.current.onNote(row.original); }}>{row.original.short_note || "＋ 添加速记"}</button> },
@@ -186,7 +188,7 @@ export default function PaperTable(props: Props) {
         return <div className="reading-status-cell">
           <button className={`reading-state ${paper.read_status}`} title="点击切换：未读 → 在读 → 已读" aria-label={`切换阅读状态 ${paper.title}（当前${STATUS_LABEL[paper.read_status]}）`} onClick={(event) => { event.stopPropagation(); latest.current.onCycleStatus(paper); }}>{STATUS_LABEL[paper.read_status]}</button>
           {progress && <span className="reading-progress" title={`阅读进度 p.${progress.current}/${progress.total}`}>
-            <span className="reading-progress-text">在读 p.{progress.current}/{progress.total}</span>
+            <span className="reading-progress-text">{paper.read_status === "read" ? "已读" : "在读"} p.{progress.current}/{progress.total}</span>
             <span className="reading-progress-bar" role="progressbar" aria-label={`阅读进度 ${progress.current}/${progress.total}`} aria-valuemin={1} aria-valuemax={progress.total} aria-valuenow={progress.current}>
               <span className="reading-progress-fill" style={{ width: `${progress.percent}%` }} />
             </span>
@@ -254,12 +256,17 @@ export default function PaperTable(props: Props) {
     // LIB-01: when rows are checked they are the only targets — an inspected row
     // that is not part of the selection must never leak into the dialog or trash.
     if (event.key === "Delete" || event.key === "Backspace") {
-      const ids = props.selected.size ? [...props.selected] : inspected ? [inspected.id] : [];
-      if (!ids.length) return;
+      const rows = props.selected.size ? props.papers.filter((paper) => props.selected.has(paper.id)) : inspected ? [inspected] : [];
+      if (!rows.length) return;
+      if (props.trashed && !(rows.length === 1 ? props.onPurge : props.onPurgeMany)) return;
       event.preventDefault();
-      // Resolve every target from the selected ids, not from `inspected`.
-      const rows = ids.map((id) => props.papers.find((paper) => paper.id === id));
       const row = rows[0];
+      const ids = rows.map((paper) => paper.id);
+      if (props.trashed) {
+        if (rows.length === 1) latest.current.onPurge?.(row);
+        else latest.current.onPurgeMany?.(ids);
+        return;
+      }
       const question = ids.length > 1
         ? `将所选的 ${ids.length} 篇论文移入回收站？`
         : `将《${row?.title || ids[0]}》移入回收站？`;
@@ -267,9 +274,7 @@ export default function PaperTable(props: Props) {
       void askConfirm({ title: question, description: "可以在回收站中恢复。", confirmLabel: "移到回收站" }).then((ok) => {
         if (!ok) return;
         if (ids.length > 1) latest.current.onTrashMany?.(ids);
-        else if (row) latest.current.onTrash(row);
-        // A row outside the current page (rare) still has a batch fallback.
-        else latest.current.onTrashMany?.(ids);
+        else latest.current.onTrash(row);
       });
       return;
     }
@@ -287,7 +292,7 @@ export default function PaperTable(props: Props) {
       return;
     }
     if (!["ArrowDown", "ArrowUp", "Enter"].includes(event.key)) return;
-    if (event.key === "Enter") {
+    if (event.key === "Enter" && event.target === event.currentTarget && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
       const paper = inspected ?? props.papers[0];
       if (paper) { event.preventDefault(); latest.current.onOpen(paper); }
       return;

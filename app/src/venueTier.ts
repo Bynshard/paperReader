@@ -88,7 +88,7 @@ const TOP_JOURNAL: Entry[] = [
   { label: "CCF-A", name: "AIJ", patterns: [/\bartificial intelligence\b/i] },
 ];
 
-const TABLES: Entry[][] = [TOP_JOURNAL, CCF_A, CCF_B];
+const TABLES: Entry[][] = [CCF_A, CCF_B, TOP_JOURNAL];
 
 /** Match a free-form venue string (e.g. "Proceedings of CVPR 2024"). */
 export function matchVenueTier(venue?: string | null): VenueTier | null {

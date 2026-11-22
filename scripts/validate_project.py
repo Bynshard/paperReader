@@ -34,11 +34,11 @@ def main():
         ('production_build',[npm,'--prefix','app','run','build']),
         ('real_pdf_smoke',[sys.executable,'scripts/smoke_library.py']),
         ('responsiveness',[sys.executable,'scripts/test_responsiveness.py']),
-        ('zotero_migration',[sys.executable,'scripts/test_zotero_migration.py']),
+        ('zotero_migration',[sys.executable,'scripts/test_zotero_migration.py','--report',str(args.report.parent/'zotero-migration.json')]),
         ('reliability',[sys.executable,'scripts/test_release_reliability.py']),
         ('fault_paths',[sys.executable,'scripts/audit_failure_paths.py','--enforce','--report',str(args.report.parent/'faults.json')]),
         ('ai_evidence',[sys.executable,'scripts/audit_ai_context.py','--enforce','--report',str(args.report.parent/'ai-context.json')]),
-        ('cloud_transports',[sys.executable,'scripts/test_cloud_sync.py']),
+        ('cloud_transports',[sys.executable,'scripts/test_cloud_sync.py','--report',str(args.report.parent/'cloud-sync.json')]),
     ]
     if args.scale_work_dir:
         command=[sys.executable,'scripts/benchmark_library.py','--work-dir',str(args.scale_work_dir),'--enforce']

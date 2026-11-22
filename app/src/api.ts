@@ -14,10 +14,11 @@ type MoonlightBridge = {
   pickDirectory: () => Promise<string|null>;
   revealAttachment: (paperId:string,fileId:string) => Promise<void>;
   syncSettings: () => Promise<SyncSettings>;
+  testSync?: (profile: SyncProfile) => Promise<unknown>;
   configureSync: (input:{profile:SyncProfile;auto_minutes:number}) => Promise<SyncSettings>;
   saveText: (defaultName: string, text: string) => Promise<{ saved: boolean; path?: string; download?: boolean }>;
   /** NOTE-07: the desktop shell asks the renderer to persist live drafts before exit. */
-  onFlushDrafts?: (cb: () => void | Promise<void>) => () => void;
+  onFlushDrafts?: (cb: () => void | boolean | Promise<void | boolean>) => () => void;
   /** Called after the renderer finished flushing drafts so the shell may quit. */
   translationAction?: (action:string,input?:unknown) => Promise<unknown>;
   aiAction?: (action:string,input?:unknown) => Promise<unknown>;
@@ -171,21 +172,48 @@ export function createHttpBridge(): MoonlightBridge {
       url: `/api/pdf/${encodeURIComponent(info.version_id)}?token=${encodeURIComponent(requireToken())}`,
     };
   };
-  const onEvent: MoonlightBridge["onEvent"] = (cb) => {
-    if (typeof EventSource === "undefined") return () => undefined;
+  // Each document uses one SSE connection for the App, readers and settings.
+  // Separate long-lived streams consume the browser's HTTP/1.1 socket pool.
+  type EventCallback = Parameters<MoonlightBridge["onEvent"]>[0];
+  const subscribers = new Set<{ callback: EventCallback }>();
+  let eventSource: EventSource | null = null;
+  let reconnect: ReturnType<typeof setTimeout> | undefined;
+  const scheduleReconnect = () => {
+    if (reconnect || !subscribers.size) return;
+    reconnect = setTimeout(() => { reconnect = undefined; connectEvents(); }, 1500);
+  };
+  const connectEvents = () => {
+    if (!subscribers.size || eventSource) return;
     let source: EventSource;
-    try {
-      source = new EventSource(`/api/events?token=${encodeURIComponent(requireToken())}`);
-    } catch {
-      return () => undefined;
-    }
-    const listener = (event: MessageEvent) => {
-      try { cb(JSON.parse(event.data)); } catch { /* ignore malformed frame */ }
-    };
-    source.addEventListener("message", listener as EventListener);
-    return () => {
-      source.removeEventListener("message", listener as EventListener);
+    try { source = new EventSource(`/api/events?token=${encodeURIComponent(requireToken())}`); }
+    catch { scheduleReconnect(); return; }
+    eventSource = source;
+    source.addEventListener("error", () => {
+      if (eventSource !== source || source.readyState !== 2) return;
       source.close();
+      eventSource = null;
+      scheduleReconnect();
+    });
+    source.addEventListener("message", ((event: MessageEvent) => {
+      let message: Parameters<EventCallback>[0];
+      try { message = JSON.parse(event.data); } catch { return; }
+      for (const entry of [...subscribers]) {
+        try { entry.callback(message); } catch { /* Keep delivering to the other subscribers. */ }
+      }
+    }) as EventListener);
+  };
+  const onEvent: MoonlightBridge["onEvent"] = (callback) => {
+    if (typeof EventSource === "undefined") return () => undefined;
+    const entry = { callback };
+    subscribers.add(entry);
+    connectEvents();
+    return () => {
+      if (subscribers.delete(entry) && !subscribers.size) {
+        clearTimeout(reconnect);
+        reconnect = undefined;
+        eventSource?.close();
+        eventSource = null;
+      }
     };
   };
   const saveText = async (defaultName: string, text: string) => {
@@ -203,14 +231,19 @@ export function createHttpBridge(): MoonlightBridge {
       ? (window as unknown as { showSaveFilePicker?: (options: { suggestedName: string; types: { description: string; accept: Record<string, string[]> }[] }) => Promise<{ name?: string; createWritable: () => Promise<{ write: (data: Blob) => Promise<void>; close: () => Promise<void> }> }> }).showSaveFilePicker
       : undefined;
     if (typeof picker === "function") {
-      const handle = await picker({
-        suggestedName: name,
-        types: [{ description: "文本文件", accept: { "text/plain": [".txt", ".md", ".csv", ".json", ".bib", ".ris"] } }],
-      });
-      const writable = await handle.createWritable();
-      await writable.write(blob);
-      await writable.close();
-      return { saved: true as const, path: handle.name };
+      try {
+        const handle = await picker({
+          suggestedName: name,
+          types: [{ description: "文本文件", accept: { "text/plain": [".txt", ".md", ".csv", ".json", ".bib", ".ris"] } }],
+        });
+        const writable = await handle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        return { saved: true as const, path: handle.name };
+      } catch (error) {
+        if ((error as { name?: string })?.name === "AbortError") return { saved: false as const };
+        throw error;
+      }
     }
     // WIDE-17: always hand out a real `blob:` URL. The Android persistence
     // bridge is built around blob: downloads (it fetches the object URL in the
@@ -254,8 +287,9 @@ export function createHttpBridge(): MoonlightBridge {
     const versionId = await resolveVersionId(input || {});
     const suggested = typeof input?.defaultName === "string" && input.defaultName.trim() ? input.defaultName.trim() : `moonlight-${kind === "source" ? "原文" : "译文"}`;
     const anchor = document.createElement("a");
-    anchor.href = `/api/pdf/${encodeURIComponent(versionId)}?token=${encodeURIComponent(requireToken())}`;
     anchor.download = /\.pdf$/i.test(suggested) ? suggested : `${suggested}.pdf`;
+    const query = new URLSearchParams({ token: requireToken(), download: anchor.download });
+    anchor.href = `/api/pdf/${encodeURIComponent(versionId)}?${query}`;
     anchor.rel = "noreferrer";
     document.body.appendChild(anchor);
     anchor.click();
@@ -321,10 +355,11 @@ const bridge = (): MoonlightBridge => {
 export type ChatMessage={id:string;kind:string;question:string;answer:string;sources:Source[];warnings?:string[];model?:string;/** 深度思考过程（Schema v8 `chats.reasoning`），用于折叠思考块 */reasoning?:string};
 export type AiStatus={provider:'api'|'codex';model:string;chat_model?:string;account:{type:string;email:string;plan:string}|null;models:{id:string;name:string;isDefault?:boolean}[];limits?:{primary?:{usedPercent:number;windowDurationMins:number;resetsAt:number};secondary?:{usedPercent:number;windowDurationMins:number;resetsAt:number}};error?:string;loginPending:boolean};
 /** Batch G8 · C10: one saved model endpoint.  `api_key` never crosses the IPC bridge. */
-export type ModelPresetSetting={id:string;name:string;provider_preset?:ProviderPreset;base_url?:string;model:string;supports_thinking?:boolean;key_configured?:boolean};
+export type ModelPresetSetting={id:string;name:string;provider_preset?:ProviderPreset;base_url?:string;model:string;supports_thinking?:boolean;key_configured?:boolean;auto?:boolean;api_key?:string};
 export type TranslationSettings={base_url:string;model:string;babeldoc:string;qps:number;key_configured:boolean;pending_restart:boolean;error?:string;/** 服务商预设（Batch G2）；旧配置缺省时由主进程按 Base URL 推断 */provider_preset?:ProviderPreset;/** 论文问答默认开启深度思考（默认 true） */chat_thinking?:boolean;/** G8: multi-model presets + role bindings */presets?:ModelPresetSetting[];translation_preset_id?:string;qa_preset_id?:string};
 export type GlossaryTerm={source:string;target:string;domain?:string;enabled?:boolean};
 export const api = {
+  isDesktop: () => typeof window !== "undefined" && !!window.moonlight,
   translationAction: (action:string,input?:unknown) => bridge().translationAction?bridge().translationAction!(action,input):Promise.reject(new Error('请升级桌面客户端以配置翻译 API')),
   listJobs: () => bridge().call('list_jobs') as Promise<import('./types').LibraryJob[]>,
   savePaper: (input:Record<string,unknown>) => bridge().call('save_paper',input) as Promise<Paper>,
@@ -335,8 +370,8 @@ export const api = {
   bulkSetStatus: (paper_ids:string[],status:'unread'|'reading'|'read') => bridge().call('bulk_set_status',{paper_ids,status}) as Promise<{updated:number;status:string}>,
   bulkTrash: (paper_ids:string[]) => bridge().call('bulk_trash',{paper_ids}) as Promise<{updated:number}>,
   bulkRestore: (paper_ids:string[]) => bridge().call('bulk_restore',{paper_ids}) as Promise<{updated:number}>,
-  bulkPurge: (paper_ids:string[]) => bridge().call('bulk_purge',{paper_ids}) as Promise<{purged:number;failed:{paper_id:string;error:string}[]}>,
-  emptyTrash: () => bridge().call('empty_trash',{}) as Promise<{purged:number;failed:{paper_id:string;error:string}[]}>,
+  bulkPurge: (paper_ids:string[]) => bridge().call('bulk_purge',{paper_ids}) as Promise<{purged:number;failed:{paper_id:string;error:string}[];retained_files?:number}>,
+  emptyTrash: () => bridge().call('empty_trash',{}) as Promise<{purged:number;failed:{paper_id:string;error:string}[];retained_files?:number}>,
   folderDelete: (category_id:string) => bridge().call('folder_delete',{category_id}) as Promise<{ok:boolean;deleted:string;parent_id:string|null;reparented:number;papers_unassigned:number}>,
   folderMove: (category_id:string,parent_id:string|null) => bridge().call('folder_move',{category_id,parent_id}) as Promise<import('./types').Category>,
   folderMerge: (source_id:string,target_id:string) => bridge().call('folder_merge',{source_id,target_id}) as Promise<{ok:boolean;papers_moved:number;reparented:number}>,
@@ -344,7 +379,7 @@ export const api = {
   tagSetColor: (tag_id:string,color:string) => bridge().call('tag_set_color',{tag_id,color}) as Promise<import('./types').Tag>,
   tagDelete: (tag_id:string) => bridge().call('tag_delete',{tag_id}) as Promise<{ok:boolean;deleted:string;papers_unassigned:number}>,
   listDuplicates: () => bridge().call('list_duplicates',{}) as Promise<{count:number;groups:{kind:string;key:string;paper_ids:string[];count:number}[]}>,
-  refreshMetadata: (paper_id:string,force=false) => bridge().call('refresh_metadata',{paper_id,force},90000) as Promise<Paper & {metadata_source?:string;updated_fields?:string[]}>,
+  refreshMetadata: (paper_id:string,force=false,arxiv_only=false) => bridge().call('refresh_metadata',{paper_id,force,...(arxiv_only ? { arxiv_only } : {})},90000) as Promise<Paper & {metadata_source?:string;updated_fields?:string[]}>,
   importPaths: (paths:string[]) => { const desktop = bridge(); return desktop.importPaths ? desktop.importPaths(paths) : Promise.reject(new Error('请升级桌面客户端以支持拖拽导入')); },
   importIdentifier: (input:string) => { const desktop = bridge(); return desktop.importIdentifier ? desktop.importIdentifier(input) : Promise.reject(new Error('请升级桌面客户端以支持 DOI / arXiv 导入')); },
   setShortNote: (paper_id:string,text:string,expected_updated_at:number) => bridge().call('set_short_note',{paper_id,text,expected_updated_at}),
@@ -368,7 +403,10 @@ export const api = {
   configureSync: (profile:SyncProfile,auto_minutes:number) => bridge().configureSync({profile,auto_minutes}),
   syncStatus: () => bridge().call('sync_status') as Promise<SyncStatus>,
   syncStart: () => bridge().call('sync_start'),
-  syncTest: () => bridge().call('sync_test'),
+  syncTest: (profile?: SyncProfile) => {
+    const transport = bridge();
+    return profile && transport.testSync ? transport.testSync(profile) : transport.call('sync_test');
+  },
   syncCancel: () => bridge().call('sync_cancel'),
   syncConflicts: () => bridge().call('sync_conflicts') as Promise<SyncConflict[]>,
   syncResolve: (id:string,choice:'local'|'remote') => bridge().call('sync_resolve',{id,choice}),
@@ -380,13 +418,13 @@ export const api = {
   // is [0, 1] and `mode` is one of source|translated|dual (backend also accepts
   // paper-code). Deliberately fire-and-forget: turning a page must never block
   // the reader UI, and the backend never touches `papers.updated_at` for it.
-  setReadingPosition: (paper_id: string, page: number, fraction: number, mode: string) =>
-    bridge().call("set_reading_position", { paper_id, page, fraction, mode }) as Promise<{ ok: boolean }>,
+  setReadingPosition: (paper_id: string, page: number, fraction: number, mode: string, version_id?: string) =>
+    bridge().call("set_reading_position", { paper_id, page, fraction, mode, version_id }) as Promise<{ ok: boolean }>,
   updatePaper: (id: string, fields: Record<string, unknown>, expected_updated_at?: number, expected_notes?: string) =>
     bridge().call("update_paper", { paper_id: id, fields, expected_updated_at, expected_notes }) as Promise<Paper>,
   trash: (id: string) => bridge().call("trash_paper", { paper_id: id }),
   restore: (id: string) => bridge().call("restore_paper", { paper_id: id }),
-  purge: (id: string) => bridge().call("purge_paper", { paper_id: id }),
+  purge: (id: string) => bridge().call("purge_paper", { paper_id: id }) as Promise<{removed_files:string[];retained_files:string[]}>,
   taxonomy: () => bridge().call("list_taxonomy") as Promise<{categories:import('./types').Category[];tags:import('./types').Tag[]}>,
   setCategories: (id: string, ids: string[]) => bridge().call("set_categories", { paper_id: id, category_ids: ids }),
   setTags: (id: string, tags: string[]) => bridge().call("set_tags", { paper_id: id, tags }),
@@ -451,7 +489,7 @@ export const api = {
   pickPdfs: () => bridge().pickPdfs(),
   saveText: (name: string, text: string) => bridge().saveText(name, text),
   /** NOTE-07: register the shell's "flush drafts before quit" hook. */
-  onFlushDrafts: (cb: () => void | Promise<void>): (() => void) => bridge().onFlushDrafts?.(cb) ?? (() => undefined),
+  onFlushDrafts: (cb: () => void | boolean | Promise<void | boolean>): (() => void) => bridge().onFlushDrafts?.(cb) ?? (() => undefined),
   /** Tell the shell the current drafts are persisted (safe to quit). */
   appInfo: () => bridge().appInfo(),
   onEvent: (cb: (msg: JobEvent | { event: 'import_progress'; completed:number; total:number }) => void) => bridge().onEvent(cb as never),

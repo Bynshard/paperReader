@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import GlossaryEditor, { AI_CS_PRESET_TERMS, glossaryToCsv, normalizeGlossaryTerms, parseGlossaryCsv } from '../src/GlossaryEditor';
 
-const api = vi.hoisted(() => ({ glossary: vi.fn(), saveGlossary: vi.fn() }));
+const api = vi.hoisted(() => ({ glossary: vi.fn(), saveGlossary: vi.fn(), saveText: vi.fn() }));
 vi.mock('../src/api', () => ({ api }));
 
 const openEditor = () => fireEvent.click(screen.getByRole('button', { name: /专业术语表/ }));
@@ -10,6 +10,7 @@ const openEditor = () => fireEvent.click(screen.getByRole('button', { name: /专
 beforeEach(() => {
   api.glossary.mockReset();
   api.saveGlossary.mockReset();
+  api.saveText.mockReset().mockResolvedValue({ saved: true });
   api.glossary.mockResolvedValue({
     terms: [
       { source: 'Attention', target: '注意力机制', domain: 'AI/CS', enabled: true },
@@ -101,6 +102,15 @@ describe('GlossaryEditor editing and saving', () => {
     expect(api.saveGlossary).not.toHaveBeenCalled();
   });
 
+  it('saves an empty glossary after deleting all terms', async () => {
+    render(<GlossaryEditor defaultOpen />);
+    await screen.findByDisplayValue('Attention');
+    fireEvent.click(screen.getByRole('button', { name: '删除第 2 条术语' }));
+    fireEvent.click(screen.getByRole('button', { name: '删除第 1 条术语' }));
+    fireEvent.click(screen.getByRole('button', { name: /保存术语表/ }));
+    await waitFor(() => expect(api.saveGlossary).toHaveBeenCalledWith([]));
+  });
+
   it('reports a save failure from the bridge', async () => {
     api.saveGlossary.mockRejectedValue(new Error('write failed'));
     render(<GlossaryEditor defaultOpen />);
@@ -177,19 +187,12 @@ describe('GlossaryEditor CSV import/export', () => {
   });
 
   it('downloads the current rows as CSV', async () => {
-    const createObjectURL = vi.fn(() => 'blob:glossary');
-    const revokeObjectURL = vi.fn();
-    Object.defineProperty(URL, 'createObjectURL', { configurable: true, writable: true, value: createObjectURL });
-    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, writable: true, value: revokeObjectURL });
-    const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
 
     render(<GlossaryEditor defaultOpen />);
     await screen.findByDisplayValue('Attention');
     fireEvent.click(screen.getByRole('button', { name: /导出 CSV/ }));
     expect(await screen.findByText('已导出 2 条术语 CSV')).toBeTruthy();
-    expect(createObjectURL).toHaveBeenCalledTimes(1);
-    expect(anchorClick).toHaveBeenCalledTimes(1);
-    anchorClick.mockRestore();
+    expect(api.saveText).toHaveBeenCalledWith('glossary.csv', expect.stringContaining('Attention,注意力机制,AI/CS'));
   });
 });
 

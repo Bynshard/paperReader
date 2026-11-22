@@ -143,6 +143,25 @@ export type Selection = {
 type Crop = { x: number; y: number; w: number; h: number };
 export type OutlineItem = { title: string; page: number; fraction: number; children: OutlineItem[] };
 export type FindMatch = { page: number; bbox: number[] };
+type FindOptions = { caseSensitive?: boolean; signal?: AbortSignal; pages?: ReadonlySet<number> };
+
+export async function resolvePdfDestination(document: pdfjsLib.PDFDocumentProxy, dest: unknown) {
+  const target: unknown = typeof dest === "string" ? await document.getDestination(dest) : dest;
+  if (!Array.isArray(target)) return null;
+  const [reference, kind] = target;
+  const pageIndex = typeof reference === "number" ? reference
+    : reference && typeof reference === "object" ? await document.getPageIndex(reference) : -1;
+  if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= document.numPages) return null;
+  const page = pageIndex + 1;
+  const top = kind?.name === "XYZ" ? target[3]
+    : kind?.name === "FitH" || kind?.name === "FitBH" ? target[2]
+    : kind?.name === "FitR" ? target[5] : null;
+  if (typeof top !== "number" || !Number.isFinite(top)) return { page, fraction: 0 };
+  const viewport = (await document.getPage(page)).getViewport({ scale: 1 });
+  const x = (kind.name === "XYZ" || kind.name === "FitR") && Number.isFinite(target[2]) ? target[2] : viewport.viewBox[0];
+  const [, y] = viewport.convertToViewportPoint(x, top);
+  return { page, fraction: Math.max(0, Math.min(1, y / viewport.height)) };
+}
 /** Caption/table/algorithm row shown by the reader figures gallery (FEAT-UX-06). */
 export type FigureItem = { label: string; caption: string; page: number; fraction: number };
 /** One text line of a PDF page, in natural page coordinates. */
@@ -153,7 +172,7 @@ export type PaneApi = {
   getPosition: () => { page: number; fraction: number };
   parsePage: (page:number, options?:{forceOcr?:boolean;signal?:AbortSignal;progress?:(message:string)=>void}) => Promise<Block[]>;
   getOutline: () => Promise<OutlineItem[]>;
-  find: (query: string, options?: { caseSensitive?: boolean }) => Promise<FindMatch[]>;
+  find: (query: string, options?: FindOptions) => Promise<FindMatch[]>;
   /**
    * Returns the scale that fits the pane, or `0` when the pane cannot be
    * measured yet (hidden tab / layout not ready) so callers keep their scale.
@@ -522,12 +541,14 @@ function computeLinks(rawLinks: any[], viewport: pdfjsLib.PageViewport): LinkBox
     if (annotation?.subtype !== "Link" || !Array.isArray(annotation.rect)) continue;
     const [x1, y1, x2, y2] = viewport.convertToViewportRectangle(annotation.rect);
     if (![x1, y1, x2, y2].every(Number.isFinite)) continue;
+    const url = typeof annotation.url === "string" && /^(https?:|mailto:)/i.test(annotation.url) ? annotation.url : undefined;
+    if (!url && !annotation.dest) continue;
     boxes.push({
       left: Math.min(x1, x2),
       top: Math.min(y1, y2),
       width: Math.abs(x2 - x1),
       height: Math.abs(y2 - y1),
-      url: annotation.url,
+      url,
       dest: annotation.dest,
     });
   }
@@ -600,7 +621,7 @@ const PageView = memo(function PageView({ doc, index, scale, rotation, annotatio
 }) {
   const mount = useRef<HTMLDivElement>(null);
   const cacheRef = useRef<CachedPage | null>(null);
-  const naturalRef = useRef<{ width: number; height: number } | null>(null);
+  const [natural, setNatural] = useState<{ width: number; height: number } | null>(null);
   const cropSignature = useRef("");
   const [crop, setCrop] = useState<Crop | null>(null);
   const [error, setError] = useState("");
@@ -622,7 +643,6 @@ const PageView = memo(function PageView({ doc, index, scale, rotation, annotatio
   useEffect(() => {
     let cancelled = false;
     let task: pdfjsLib.RenderTask | undefined;
-    let textTask: pdfjsLib.TextLayer | undefined;
     // Double-buffer: keep any previously rendered canvas stretched at the new
     // CSS dimensions until the replacement bitmap & text layer finish drawing,
     // avoiding white flashes during wheel/pinch zoom.
@@ -660,8 +680,6 @@ const PageView = memo(function PageView({ doc, index, scale, rotation, annotatio
         // stay valid whichever way the sheet is displayed.
         const naturalViewport = getEffectiveViewport(page, 1, 0);
         const natural = { width: naturalViewport.width, height: naturalViewport.height };
-        const shown = displaySize(natural, rotation);
-        onSize(index, shown.width, shown.height);
         const rawLinks = cached && reusePage
           ? cached.rawLinks
           : (typeof page.getAnnotations === "function" ? await page.getAnnotations({ intent: "display" }).catch(() => [] as any[]) : []);
@@ -683,7 +701,9 @@ const PageView = memo(function PageView({ doc, index, scale, rotation, annotatio
       // and report it so the holder can clip the whitespace. Page geometry,
       // pdf.js coordinates and normalised 0-1 annotations are untouched.
       // A rotated sheet has no axis-aligned envelope, so cropping pauses.
-      naturalRef.current = cached.natural;
+      setNatural(cached.natural);
+      const shown = displaySize(cached.natural, rotation);
+      onSize(index, shown.width, shown.height);
       const envelope = autoCrop && normalizeRotation(rotation) === 0
         ? contentEnvelope([...cached.native, ...cached.saved], cached.natural)
         : null;
@@ -711,8 +731,17 @@ const PageView = memo(function PageView({ doc, index, scale, rotation, annotatio
       const ctx = canvas.getContext("2d");
       if (!ctx) throw new Error("无法创建 PDF 画布");
       task = cached.page.render({ canvasContext: ctx, viewport, transform: dpr === 1 ? undefined : [dpr, 0, 0, dpr, 0, 0] });
-      if (cached.saved.length && normalized === 0) {
+      if (cached.saved.length) {
         const measure = document.createElement('canvas').getContext('2d');
+        const ocrLayer = document.createElement("div");
+        Object.assign(ocrLayer.style, {
+          position: "absolute", width: `${cached.natural.width * scale}px`, height: `${cached.natural.height * scale}px`,
+          left: "0", top: "0", transformOrigin: "0 0",
+          transform: normalized === 90 ? `translateX(${viewport.width}px) rotate(90deg)`
+            : normalized === 180 ? `translate(${viewport.width}px, ${viewport.height}px) rotate(180deg)`
+            : normalized === 270 ? `translateY(${viewport.height}px) rotate(270deg)` : "",
+        });
+        text.append(ocrLayer);
         for (const block of cached.saved) {
           const [x, y, right, bottom] = block.bbox;
           if (block.bbox.length !== 4 || !block.bbox.every(Number.isFinite) || right <= x || bottom <= y) continue;
@@ -720,12 +749,14 @@ const PageView = memo(function PageView({ doc, index, scale, rotation, annotatio
           span.textContent = block.text; span.dataset.ocr = 'true';
           Object.assign(span.style, { left: `${x * scale}px`, top: `${y * scale}px`, fontSize: `${font}px`, fontFamily: 'sans-serif', height: `${font}px`, lineHeight: '1' });
           if (measure) { measure.font = `${font}px sans-serif`; span.style.transform = `scaleX(${(right - x) * scale / Math.max(1, measure.measureText(block.text).width)})`; }
-          text.append(span);
+          ocrLayer.append(span);
         }
       }
-      if (cached.native.length && !cached.saved.length) {
-        textTask = new pdfjsLib.TextLayer({ textContentSource: cached.content, container: text, viewport });
-      }
+      // Text content is already buffered. Let PDF.js finish on the detached
+      // node, since cancelling its reader can race with a queued read callback.
+      const textTask = cached.native.length && !cached.saved.length
+        ? new pdfjsLib.TextLayer({ textContentSource: cached.content, container: text, viewport })
+        : undefined;
       await Promise.all([task.promise, textTask?.render()]);
       if (!cancelled) {
         canvas.dataset.rendered = "true";
@@ -746,7 +777,6 @@ const PageView = memo(function PageView({ doc, index, scale, rotation, annotatio
     return () => {
       cancelled = true;
       task?.cancel();
-      textTask?.cancel();
       const releaseOffscreen = () => {
         if (!canvas.isConnected) {
           canvas.width = 0;
@@ -757,7 +787,6 @@ const PageView = memo(function PageView({ doc, index, scale, rotation, annotatio
       else releaseOffscreen();
     };
   }, [doc, index, scale, rotation, onSize, onBlocks, loadOcr, textRevision, onNativeText, onLink, autoCrop, onCrop]);
-  const natural = naturalRef.current;
   const normalized = normalizeRotation(rotation);
   return <>
     <div className={`page-inner${crop ? " cropped" : ""}`} style={crop && natural ? {
@@ -836,6 +865,7 @@ export default function PdfPane(props: Props) {
   const programmatic = useRef(true);
   const frame = useRef(0);
   const [error, setError] = useState("");
+  const [loadAttempt, retryLoad] = useState(0);
   const [focus, setFocus] = useState<{ page: number; bbox: number[] } | null>(null);
   const prevScale = useRef(scale);
   const zoomAnchor = useRef<ZoomAnchor | null>(null);
@@ -853,8 +883,8 @@ export default function PdfPane(props: Props) {
     estimateSize: (i) => (crops.current.get(i)?.h ?? sizes.current.get(i)?.h ?? natural.h) * scale,
     overscan: 1, gap: 24, paddingStart: 18, paddingEnd: 40,
   });
-  const state = useRef({ virtual, doc, scale, natural });
-  state.current = { virtual, doc, scale, natural };
+  const state = useRef({ virtual, doc, scale, natural, rotation });
+  state.current = { virtual, doc, scale, natural, rotation };
   useEffect(() => {
     let cancelled = false;
     setDoc(null); setError(""); programmatic.current=true; sizes.current.clear(); indexed.current.clear();
@@ -874,8 +904,8 @@ export default function PdfPane(props: Props) {
       const v = first.getViewport({ scale: 1 });
       if (!cancelled) { setNatural({ w: v.width, h: v.height }); setDoc(document); }
     }).catch((e) => { if (!cancelled) setError(String(e.message || e)); });
-    return () => { cancelled = true; void task.destroy(); };
-  }, [bytes, url]);
+    return () => { cancelled = true; void Promise.resolve(task.destroy()).catch(() => undefined); };
+  }, [bytes, url, loadAttempt]);
   const onSize = useCallback((index: number, w: number, h: number) => {
     const previous = sizes.current.get(index);
     if (previous?.w === w && previous?.h === h) return;
@@ -989,8 +1019,12 @@ export default function PdfPane(props: Props) {
     const { virtual: v, doc: d, natural: n } = state.current;
     if (!d || !scroll.current) return;
     const index = Math.min(d.numPages-1, Math.max(0, page-1));
-    const height = sizes.current.get(index)?.h ?? n.h;
-    const f = bbox?.length === 4 ? Math.max(0, (bbox[1]-24)/height) : fraction;
+    const readingRotation = state.current.rotation;
+    const display = sizes.current.get(index) ?? n;
+    const height = display.h;
+    const intrinsic = intrinsicSize(display, readingRotation);
+    const displayedBox = bbox?.length === 4 ? boxToDisplay(bbox, { width: intrinsic.w, height: intrinsic.h }, readingRotation, 1) : null;
+    const f = displayedBox ? Math.max(0, (displayedBox.top - 24) / height) : fraction;
     const offset = v.getOffsetForIndex(index, "start")?.[0];
     if (offset === undefined) return;
     // Fractions refer to the full page; the holder starts at the crop top.
@@ -1000,9 +1034,14 @@ export default function PdfPane(props: Props) {
     programmatic.current = true;
     v.scrollToOffset(targetTop);
     lastScroll.current = { top: targetTop, left: scroll.current.scrollLeft };
-    if (bbox?.length === 4) setFocus({ page: index, bbox });
+    setFocus(bbox?.length === 4 ? { page: index, bbox } : null);
     // Never invoke onPageChange from here: the other pane may be the caller.
   }, []);
+  useEffect(() => {
+    if (!focus) return;
+    const timeout = setTimeout(() => setFocus(null), 6000);
+    return () => clearTimeout(timeout);
+  }, [focus]);
   const parsePage=useCallback(async(pageNumber:number,options:{forceOcr?:boolean;signal?:AbortSignal;progress?:(message:string)=>void}={})=>{
     const document=state.current.doc;
     if(!document)throw new Error('PDF 尚未加载');
@@ -1039,21 +1078,11 @@ export default function PdfPane(props: Props) {
     const document = state.current.doc;
     if (!document || dest == null) return;
     try {
-      let target: any = dest;
-      if (typeof dest === "string") target = await document.getDestination(dest);
-      if (!Array.isArray(target)) return;
-      const reference = target[0];
-      let pageIndex = 0;
-      if (reference && typeof reference === "object") pageIndex = await document.getPageIndex(reference);
-      else if (typeof reference === "number") pageIndex = Math.max(0, reference - 1);
-      const page = await document.getPage(pageIndex + 1);
-      const height = page.getViewport({ scale: 1 }).height;
-      const top = Number(target[3]);
-      const fraction = Number.isFinite(top) ? Math.max(0, Math.min(1, 1 - top / height)) : 0;
-      latest.current.onInternalLink?.(pageIndex + 1, fraction, anchor);
+      const target = await resolvePdfDestination(document, dest);
+      if (target && state.current.doc === document) latest.current.onInternalLink?.(target.page, target.fraction, anchor);
     } catch { /* malformed destination */ }
   }, []);
-  const find = useCallback(async (query: string, options: { caseSensitive?: boolean } = {}): Promise<FindMatch[]> => {
+  const find = useCallback(async (query: string, options: FindOptions = {}): Promise<FindMatch[]> => {
     const document = state.current.doc;
     const rawNeedle = query.trim();
     if (!document || !rawNeedle) return [];
@@ -1062,47 +1091,57 @@ export default function PdfPane(props: Props) {
     // READ-03: no silent 20/page or 300/document cap — every hit is returned so
     // the bar's "n/total" is truthful and 下一页 can reach the last one.
     for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber++) {
+      if (options.signal?.aborted || state.current.doc !== document) return [];
+      if (options.pages && !options.pages.has(pageNumber)) continue;
       const page = await document.getPage(pageNumber);
-      const natural = page.getViewport({ scale: 1 });
-      const content = await page.getTextContent();
-      let text = "";
-      const spans: { start: number; end: number; bbox: number[] }[] = [];
-      for (const item of content.items as any[]) {
-        if (!item?.str) continue;
-        const bbox = itemBBox(item, natural);
-        const start = text.length;
-        text += item.str + " ";
-        if (bbox) spans.push({ start, end: start + item.str.length, bbox });
-      }
-      const haystack = options.caseSensitive ? text : text.toLowerCase();
-      if (text.trim().length > 0) {
-        let from = 0;
-        while (true) {
-          const hit = haystack.indexOf(needle, from);
-          if (hit < 0) break;
-          const span = spans.find((value) => hit >= value.start && hit < value.end);
-          if (span) matches.push({ page: pageNumber, bbox: span.bbox });
-          from = hit + Math.max(1, needle.length);
+      try {
+        if (options.signal?.aborted) return [];
+        const natural = page.getViewport({ scale: 1 });
+        const content = await page.getTextContent();
+        if (options.signal?.aborted) return [];
+        let text = "";
+        const spans: { start: number; end: number; bbox: number[] }[] = [];
+        for (const item of content.items as any[]) {
+          if (!item?.str) continue;
+          const bbox = itemBBox(item, natural);
+          const normalized = options.caseSensitive ? item.str : item.str.toLowerCase();
+          const adjacentHan = /\p{Script=Han}$/u.test(text) && /^\p{Script=Han}/u.test(normalized);
+          if (text && !adjacentHan && !/\s$/.test(text) && !/^\s/.test(normalized)) text += " ";
+          text += normalized;
+          if (bbox) spans.push({ start: text.length - normalized.length, end: text.length, bbox });
+          if (item.hasEOL) text += " ";
         }
-      }
-      // READ-04: a scanned page has (almost) no native text, but its indexed
-      // OCR blocks are the text layer the user can select.  Search those too.
-      if (text.trim().length < 20) {
+        const haystack = text;
         const saved = await latest.current.loadOcr?.(pageNumber - 1) ?? [];
-        for (const block of saved) {
-          const blockText = String(block?.text ?? "");
-          if (!blockText) continue;
-          const blockHaystack = options.caseSensitive ? blockText : blockText.toLowerCase();
+        if (options.signal?.aborted) return [];
+        if (!saved.length && text.trim().length > 0) {
           let from = 0;
           while (true) {
-            const hit = blockHaystack.indexOf(needle, from);
+            const hit = haystack.indexOf(needle, from);
             if (hit < 0) break;
-            if (Array.isArray(block.bbox) && block.bbox.length === 4) matches.push({ page: pageNumber, bbox: block.bbox });
+            const span = spans.find((value) => hit >= value.start && hit < value.end);
+            if (span) matches.push({ page: pageNumber, bbox: span.bbox });
             from = hit + Math.max(1, needle.length);
           }
         }
+        // Search the saved OCR text layer on scans too.
+        if (saved.length) {
+          for (const block of saved) {
+            const blockText = String(block?.text ?? "");
+            if (!blockText) continue;
+            const blockHaystack = options.caseSensitive ? blockText : blockText.toLowerCase();
+            let from = 0;
+            while (true) {
+              const hit = blockHaystack.indexOf(needle, from);
+              if (hit < 0) break;
+              if (Array.isArray(block.bbox) && block.bbox.length === 4) matches.push({ page: pageNumber, bbox: block.bbox });
+              from = hit + Math.max(1, needle.length);
+            }
+          }
+        }
+      } finally {
+        page.cleanup();
       }
-      page.cleanup();
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
     return matches;
@@ -1218,7 +1257,8 @@ export default function PdfPane(props: Props) {
     run.catch(() => { if (figures.current?.rows === run) figures.current = null; });
     return run;
   }, []);
-  const getOutline = useCallback(async (): Promise<OutlineItem[]> => {    const document = state.current.doc;
+  const getOutline = useCallback(async (): Promise<OutlineItem[]> => {
+    const document = state.current.doc;
     if (!document || typeof document.getOutline !== "function") return [];
     const raw = await document.getOutline().catch(() => null);
     if (!raw) return [];
@@ -1227,18 +1267,8 @@ export default function PdfPane(props: Props) {
       for (const item of items) {
         const row: OutlineItem = { title: String(item.title || "未命名章节").replace(/\s+/g, " ").trim(), page: 1, fraction: 0, children: [] };
         try {
-          const target: any = typeof item.dest === "string" ? await document.getDestination(item.dest) : item.dest;
-          if (Array.isArray(target)) {
-            const reference = target[0];
-            let pageIndex = 0;
-            if (reference && typeof reference === "object") pageIndex = await document.getPageIndex(reference);
-            else if (typeof reference === "number") pageIndex = Math.max(0, reference - 1);
-            const page = await document.getPage(pageIndex + 1);
-            const height = page.getViewport({ scale: 1 }).height;
-            const top = Number(target[3]);
-            row.page = pageIndex + 1;
-            row.fraction = Number.isFinite(top) ? Math.max(0, Math.min(1, 1 - top / height)) : 0;
-          }
+          const target = await resolvePdfDestination(document, item.dest);
+          if (target) { row.page = target.page; row.fraction = target.fraction; }
         } catch { /* keep defaults */ }
         if (Array.isArray(item.items) && item.items.length) row.children = await walk(item.items);
         rows.push(row);
@@ -1251,7 +1281,7 @@ export default function PdfPane(props: Props) {
   const hover = useRef(false);
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
-      if (event.code !== "Space" || event.repeat) return;
+      if (event.code !== "Space" || event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.isComposing || event.keyCode === 229) return;
       const target = event.target as HTMLElement | null;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) return;
       if (!hover.current) return;
@@ -1299,7 +1329,9 @@ export default function PdfPane(props: Props) {
     if (!holder) return null;
     const rect = pageRect(holder);
     if (rect.width <= 0 || rect.height <= 0) return null;
-    return { page: Number(holder.dataset.page), x: (event.clientX - rect.left) / scale, y: (event.clientY - rect.top) / scale };
+    const point = rotatePointFromDisplay((event.clientX - rect.left) / rect.width, (event.clientY - rect.top) / rect.height, rotation);
+    const size = intrinsicSize({ w: rect.width / scale, h: rect.height / scale }, rotation);
+    return { page: Number(holder.dataset.page), x: point.x * size.w, y: point.y * size.h };
   };
   const handleParagraphUp = (event: React.MouseEvent) => {
     if (event.altKey || pan.current) return;
@@ -1597,6 +1629,31 @@ export default function PdfPane(props: Props) {
       if (wasTouch) settleTouchSelection();
     }
   };
+  useEffect(() => {
+    const endOutside = (event: PointerEvent) => {
+      if (scroll.current?.contains(event.target as Node)) return;
+      trackPointerUp(event as unknown as ReactPointerEvent);
+      if (area.current) { area.current = null; setMarquee(null); }
+      onPanPointerUp();
+    };
+    const release = () => {
+      pointers.current.clear();
+      pinch.current = null;
+      touchPress.current = false;
+      resetPinchPreview();
+      area.current = null;
+      setMarquee(null);
+      onPanPointerUp();
+    };
+    window.addEventListener("pointerup", endOutside);
+    window.addEventListener("pointercancel", endOutside);
+    window.addEventListener("blur", release);
+    return () => {
+      window.removeEventListener("pointerup", endOutside);
+      window.removeEventListener("pointercancel", endOutside);
+      window.removeEventListener("blur", release);
+    };
+  });
   /** Debounced document selectionchange: the only signal a tablet long-press drag emits. */
   useEffect(() => {
     if (typeof document === "undefined") return;
@@ -1615,16 +1672,24 @@ export default function PdfPane(props: Props) {
   }, []);
 
   useEffect(() => {
+    if (doc) goTo(latest.current.initialPage ?? 1, latest.current.initialFraction ?? 0);
+  }, [doc, goTo]);
+  useEffect(() => {
     if (!doc) return;
     virtual.measure();
     registerApi?.({ goTo, getPosition: position, parsePage, getOutline, find, fit, thumbnail, renderRegion, extractFigures, prepareZoom, pageSize });
     return () => registerApi?.(null);
-  }, [doc, scale, registerApi, goTo, position, virtual, parsePage, getOutline, find, fit, thumbnail, renderRegion, extractFigures, prepareZoom, pageSize]);
-  useEffect(() => {
-    if (doc) {
-      goTo(latest.current.initialPage ?? 1, latest.current.initialFraction ?? 0);
-    }
-  }, [doc, goTo]);
+  }, [doc, registerApi, goTo, position, virtual, parsePage, getOutline, find, fit, thumbnail, renderRegion, extractFigures, prepareZoom, pageSize]);
+
+  const matchesByPage = useMemo(() => {
+    const grouped = new Map<number, { bbox: number[]; globalIndex: number }[]>();
+    props.findMatches?.forEach(({ page, bbox }, globalIndex) => {
+      const matches = grouped.get(page) ?? [];
+      matches.push({ bbox, globalIndex });
+      grouped.set(page, matches);
+    });
+    return grouped;
+  }, [props.findMatches]);
   const handleSelection = () => {
     const selected = window.getSelection();
     if (!selected || selected.isCollapsed || !selected.rangeCount) return;
@@ -1695,7 +1760,11 @@ export default function PdfPane(props: Props) {
       onPointerUp={(event) => { trackPointerUp(event); onAreaPointerUp(event); onPanPointerUp(); }}
       onPointerCancel={(event) => { trackPointerUp(event); onPanPointerUp(); }}
       tabIndex={0} aria-label={side === "source" ? "原文 PDF" : "译文 PDF"}>
-      {!doc && <div className="pane-loading">{error || "正在载入 PDF…"}</div>}
+      {!doc && (error
+        ? <div className="pane-loading" role="alert"><p>无法载入 PDF：{error}</p>
+          {(bytes || url) && <button className="btn tiny" onClick={() => retryLoad((value) => value + 1)}>重新加载 PDF</button>}
+        </div>
+        : <div className="pane-loading" role="status">正在载入 PDF…</div>)}
       <div ref={stage} style={{ height: virtual.getTotalSize(), width: "100%", minWidth: width, position: "relative" }}>
         {doc && items.map((item) => {
           // Clipped pages are shorter/narrower on screen, but the page layer
@@ -1708,7 +1777,7 @@ export default function PdfPane(props: Props) {
               onSize={onSize} onBlocks={onBlocks} loadOcr={props.loadOcr} textRevision={props.textRevision} focus={focus?.page === item.index ? focus.bbox : undefined}
               onNativeText={onNativeText} onHighlightClick={onHighlightClick} onLink={resolveDest}
               autoCrop={props.autoCrop} onCrop={onCrop}
-              findHits={props.findMatches?.map((match, globalIndex) => ({ ...match, globalIndex })).filter((match) => match.page === item.index + 1)}
+              findHits={matchesByPage.get(item.index + 1)}
               activeMatchIndex={props.activeMatchIndex}
               alignedBox={props.alignedBox?.page === item.index + 1 ? props.alignedBox.bbox : null} />
           </div>;

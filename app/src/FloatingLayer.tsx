@@ -21,6 +21,8 @@ type Props = {
    * position (Batch G3/G4 regression).
    */
   anchorRect?: AnchorRect;
+  panelRef?: React.MutableRefObject<HTMLDivElement | null>;
+  avoid?: React.RefObject<HTMLElement>;
   className?: string;
   label?: string;
   /** Element that toggles the layer; pointerdowns inside it are not treated as "outside". */
@@ -30,8 +32,8 @@ type Props = {
 };
 
 /** Viewport-clamped floating surface (menus, popovers, selection toolbars). */
-export default function FloatingLayer({ x, y, placement = "auto", gap = 8, boundsTop = 10, anchorRect, className = "", label, ignore, onClose, children }: Props) {
-  const ref = useRef<HTMLDivElement>(null);
+export default function FloatingLayer({ x, y, placement = "auto", gap = 8, boundsTop = 10, anchorRect, panelRef, avoid, className = "", label, ignore, onClose, children }: Props) {
+  const ref = useRef<HTMLDivElement | null>(null);
   const [ready, setReady] = useState(false);
   const [position, setPosition] = useState({ left: x, top: y });
   const [side, setSide] = useState<PopoverPlacement>(placement === "above" ? "above" : "below");
@@ -58,8 +60,15 @@ export default function FloatingLayer({ x, y, placement = "auto", gap = 8, bound
       // than letting an empty panel pick the "right" slot by accident.
       const panelWidth = rect.width || 220;
       const panelHeight = rect.height || 120;
+      const obstruction = avoid?.current?.getBoundingClientRect();
+      const target = obstruction?.height && obstruction.width ? {
+        left: anchorRect.left,
+        top: Math.min(anchorRect.top, obstruction.top),
+        width: anchorRect.width,
+        height: Math.max(anchorRect.top + anchorRect.height, obstruction.bottom) - Math.min(anchorRect.top, obstruction.top),
+      } : anchorRect;
       const resolved = resolveAnchorRectPopoverPosition({
-        anchorRect,
+        anchorRect: target,
         panelWidth,
         panelHeight,
         viewportWidth: vw,
@@ -83,7 +92,7 @@ export default function FloatingLayer({ x, y, placement = "auto", gap = 8, bound
     setSide(place);
     setPosition({ left, top });
     setReady(true);
-  }, [x, y, placement, gap, boundsTop, anchorKey, children]);
+  }, [x, y, placement, gap, boundsTop, anchorKey, avoid]);
 
   useEffect(() => {
     if (!onClose) return;
@@ -108,7 +117,10 @@ export default function FloatingLayer({ x, y, placement = "auto", gap = 8, bound
 
   return createPortal(
     <div
-      ref={ref}
+      ref={(element) => {
+        ref.current = element;
+        if (panelRef) panelRef.current = element;
+      }}
       className={`floating-layer ${className}`}
       data-side={side}
       role="dialog"

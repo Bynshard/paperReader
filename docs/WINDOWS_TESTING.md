@@ -2,7 +2,7 @@
 
 CI 构建 Windows x64（ZIP + MSI）和 Android 平板 APK，触发方式为 **main 分支 push、`v*` 标签和手动运行**；文档/产物目录的 push 不会触发。编译和打包在 GitHub 的 Windows Server 2025 / Ubuntu runner 执行，本地无需运行构建。
 
-> 为节省 GitHub Actions 免费额度，安装包工作流**不再自动运行测试**。单元/集成测试改为手动的 **Tests (manual)** 工作流（Actions → Tests (manual) → Run workflow），或按文末命令在本地/发布前执行。
+> GitHub Actions 只构建和上传安装包。单元、集成及安装冒烟测试在本地按下列命令运行。
 
 ## 下载和使用
 
@@ -38,9 +38,9 @@ ZIP 同时提供 SHA-256 文件与构建清单。每次包的文件名包含项�
 4. 生成带 ASAR 的 Windows ZIP；配置证书时先签名 `moonlight.exe`/`moonlight-core.exe`，再压缩并计算校验和。
 5. 使用 WiX Toolset 3 从已打包目录生成 MSI；配置证书时签名 MSI 后再计算 SHA-256。
 6. Android job 安装 JDK 17、Android SDK 35、Gradle 8.9，构建 `android/` WebView 外壳；配置 keystore 时产出 release APK + AAB，否则 debug APK。
-7. 上述构建成功才上传 ZIP/MSI/APK/AAB。测试（Rust/Vitest/Node 协议）改由手动 **Tests (manual)** 工作流运行，避免每次安装包构建都消耗 Windows 分钟。
+7. 上述构建成功后，上传 ZIP、MSI、APK 和可选的 AAB。
 
-手动测试工作流 `.github/workflows/tests.yml` 仅在 `workflow_dispatch` 触发，执行：
+在本地执行回归：
 
 ```powershell
 cargo test --manifest-path core/Cargo.toml --release --locked --target x86_64-pc-windows-msvc
@@ -55,11 +55,11 @@ Windows 测试中已避开 shell glob 和 `.cjs` shebang，原生 helper 与同�
 
 - 构建失败：查看 Actions 中第一个红色步骤的日志；安装包工作流不再产出 `windows-checks` 诊断 artifact。
 - 软件启动或操作失败：记录对应 artifact 的运行编号、Windows 版本、触发步骤和错误提示。资料管理失败与“尚未配置全文翻译引擎”应分别记录。
-- 发布前需要回归时，手动运行 **Tests (manual)** 工作流或在本机执行测试命令。
+- 发布前需要回归时，在本机执行测试命令。
 
 ## 发布新版本
 
-先将 `app/package.json`、锁文件及核心版本更新为一致的版本号，提交后推送对应的 `v版本号` 标签。标签触发 Windows + Android 安装包构建，成功后自动创建预发布 Release，上传 ZIP、MSI、APK/AAB、各自 SHA-256 和构建清单；标签必须与包版本一致。普通 main 分支提交仅上传 Actions artifact。测试不会随标签自动运行，发布前请手动触发 **Tests (manual)** 或本地跑全套回归。
+先将 `app/package.json`、锁文件及核心版本更新为一致的版本号，提交后推送对应的 `v版本号` 标签。标签触发 Windows + Android 安装包构建，成功后自动创建预发布 Release，上传 ZIP、MSI、APK/AAB、各自 SHA-256 和构建清单；标签必须与包版本一致。普通 main 分支提交仅上传 Actions artifact。发布前在本地运行全套回归。
 
 APK 默认是 debug 签名的 WebView 外壳；配置 `ANDROID_KEYSTORE_*` secrets 后为 release 签名 APK + AAB。正式商店分发仍需隐私政策/权限说明，并评估 WebView 外壳的审核风险。签名、分发与独立 Android 客户端路线见 [SIGNING_AND_ANDROID_DISTRIBUTION.md](SIGNING_AND_ANDROID_DISTRIBUTION.md)。
 

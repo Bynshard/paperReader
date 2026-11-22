@@ -11,8 +11,8 @@ test('NOTE-07: main flushes renderer drafts before closing the window or quittin
   // Main -> renderer request and renderer -> main confirmation.
   assert.match(main,/contents\.send\('app:flush-drafts', request\)/);
   assert.match(main,/ipcMain\.on\('app:drafts-flushed'/);
-  assert.match(main,/if \(event.sender === contents && reply === request\) finish\(true\)/);
-  assert.match(main,/setTimeout\(\(\) => finish\(false\), 5000\)/);
+  assert.match(main,/if \(event.sender === contents && reply === request\) finish\(persisted !== false\)/);
+  assert.match(main,/setTimeout\(\(\) => finish\(null\), 5000\)/);
   // Both the window close path and the quit path await the same flush.
   assert.match(main,/win\.on\("close", \(event\) => \{/);
   assert.match(main,/await flushRendererDrafts\(\);/);
@@ -40,15 +40,23 @@ test('NOTE-07: preload acknowledges only after all mounted readers finish',async
   assert.deepEqual(sent,[]);
   finish();
   await pending;
-  assert.deepEqual(sent,[["app:drafts-flushed",24]]);
+  assert.deepEqual(sent,[["app:drafts-flushed",24,true]]);
+  bridge.onFlushDrafts(() => false);
+  bridge.onFlushDrafts(() => Promise.reject(new Error('storage unavailable')));
+  // The first callback remains registered and starts another deferred flush.
+  const blocked = flush(null,25);
+  await Promise.resolve();
+  finish();
+  await blocked;
+  assert.deepEqual(sent.at(-1),["app:drafts-flushed",25,false]);
 });
 
 test('AI-01: the main process replays gatewayParams on cold start instead of swapping endpoints',()=>{
   const main=source('main.cjs');
-  assert.match(main,/callSidecar\('reload_gateway', translationSettings\.gatewayParams\(\), 20000\)/);
+  assert.match(main,/callSidecar\(['"]reload_gateway['"], translationSettings\.gatewayParams\(\), 20_?000\)/);
   const loaded=main.slice(main.indexOf('translationSettingsReady=true'));
   const spawnAt=loaded.indexOf('await startSidecar()');
-  const reloadAt=loaded.indexOf("callSidecar('reload_gateway'");
+  const reloadAt=loaded.indexOf('await configureRunningSidecar()');
   assert.ok(spawnAt>=0&&reloadAt>spawnAt,'the chat override is replayed after the sidecar is ready');
 });
 

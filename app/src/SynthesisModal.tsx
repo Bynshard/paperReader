@@ -1,3 +1,4 @@
+import ModalBackdrop from "./ModalBackdrop";
 import { useMemo, useState } from "react";
 import { Download, Sparkles, X } from "lucide-react";
 import { api } from "./api";
@@ -71,7 +72,7 @@ type Props = {
   paperIds: string[];
   mode?: "matrix" | "ask";
   /** One-based page number; App resolves the paper and opens a reader tab. */
-  onOpenPaper: (paperId: string, page: number) => void;
+  onOpenPaper: (paperId: string, page: number, versionId?: string) => void;
   onClose: () => void;
 };
 
@@ -127,14 +128,14 @@ export default function SynthesisModal({ paperIds, mode = "matrix", onOpenPaper,
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <ModalBackdrop onClose={onClose} busy={loading}>
       <section className="modal synthesis-modal" role="dialog" aria-label={heading} onClick={(event) => event.stopPropagation()}>
         <header className="modal-head">
           <div>
             <h2>{ask ? "💬 跨论文提问" : "📊 生成对比矩阵"}</h2>
             <p className="muted small">{intro}</p>
           </div>
-          <button className="icon-btn" aria-label="关闭跨论文面板" onClick={onClose}><X size={18} /></button>
+          <button className="icon-btn" aria-label="关闭跨论文面板" disabled={loading} onClick={onClose}><X size={18} /></button>
         </header>
 
         {ask ? (
@@ -188,7 +189,7 @@ export default function SynthesisModal({ paperIds, mode = "matrix", onOpenPaper,
                           {cell?.page != null && (
                             <button type="button" className="cell-page" title={`打开原文第 ${cell.page} 页`}
                               aria-label={`打开 ${row.title} 第 ${cell.page} 页`}
-                              onClick={() => onOpenPaper(row.paper_id, cell.page!)}>[p.{cell.page}]</button>
+                              onClick={() => cell.version_id ? onOpenPaper(row.paper_id, cell.page!, cell.version_id) : onOpenPaper(row.paper_id, cell.page!)}>[p.{cell.page}]</button>
                           )}
                         </td>
                       );
@@ -201,9 +202,9 @@ export default function SynthesisModal({ paperIds, mode = "matrix", onOpenPaper,
         )}
 
         <div className="modal-actions">
-          <button className="btn" onClick={onClose}>关闭</button>
+          <button className="btn" disabled={loading} onClick={onClose}>关闭</button>
         </div>
       </section>
-    </div>
+    </ModalBackdrop>
   );
 }

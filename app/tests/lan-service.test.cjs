@@ -45,8 +45,8 @@ test("defaults to a disabled service on port 8765 and persists changes", () =>
     const restored = createLanService({ file, networkInterfaces: () => interfaces });
     assert.deepEqual(await restored.load(), { enabled: true, port: 9000 });
     assert.deepEqual(restored.summary(), { enabled: true, port: 9000 });
-    assert.equal(restored.startArgs()[2], "--serve-token");
-    assert.equal(restored.startArgs()[3], saved.token, "the persisted token must survive a desktop restart");
+    assert.deepEqual(restored.startArgs(), ["--serve", "0.0.0.0:9000"]);
+    assert.equal(restored.serveToken(), saved.token, "the persisted token must survive a desktop restart");
   }));
 
 test("builds --serve/--static arguments with the persisted pairing token", () =>
@@ -60,8 +60,6 @@ test("builds --serve/--static arguments with the persisted pairing token", () =>
     assert.deepEqual(service.startArgs("/srv/app/dist"), [
       "--serve",
       "0.0.0.0:8765",
-      "--serve-token",
-      token,
       "--static",
       "/srv/app/dist",
     ]);
@@ -94,7 +92,7 @@ test("keeps the token stable across saves and rotates it only on demand", () =>
     const rotated = (await stored(file)).token;
     assert.match(rotated, TOKEN);
     assert.notEqual(rotated, first, "rotateToken must mint a fresh secret");
-    assert.equal(service.startArgs()[3], rotated, "the next spawn must use the rotated token");
+    assert.equal(service.serveToken(), rotated, "the next spawn must use the rotated token");
 
     // The token is a credential: the generic summary/IPC surface never exposes it.
     assert.deepEqual(service.summary(), { enabled: true, port: 8765 });
@@ -108,7 +106,8 @@ test("mints and persists a token for an enabled legacy settings file", () =>
     assert.deepEqual(await service.load(), { enabled: true, port: 8765 });
     const token = (await stored(file)).token;
     assert.match(token, TOKEN, "load must backfill a stable token before the sidecar spawns");
-    assert.deepEqual(service.startArgs(), ["--serve", "0.0.0.0:8765", "--serve-token", token]);
+    assert.deepEqual(service.startArgs(), ["--serve", "0.0.0.0:8765"]);
+    assert.equal(service.serveToken(), token);
   }));
 
 test("stores the settings file with owner-only permissions", () =>

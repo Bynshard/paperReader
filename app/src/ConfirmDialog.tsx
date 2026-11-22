@@ -26,6 +26,7 @@ import {
 } from "react";
 import { createRoot } from "react-dom/client";
 import { AlertTriangle, X } from "lucide-react";
+import ModalBackdrop from "./ModalBackdrop";
 
 export type ConfirmOptions = {
   title: string;
@@ -74,33 +75,10 @@ export function ConfirmDialog({
     target?.focus();
   }, [open, danger]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        if (!busy) onCancel();
-        return;
-      }
-      if (event.key === "Enter" && !danger && !busy) {
-        event.preventDefault();
-        onConfirm();
-      }
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [open, danger, busy, onCancel, onConfirm]);
-
   if (!open) return null;
 
   return (
-    <div
-      className="confirm-overlay"
-      role="presentation"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !busy) onCancel();
-      }}
-    >
+    <ModalBackdrop className="confirm-overlay" onClose={onCancel} busy={busy}>
       <div
         className="confirm-card"
         role="alertdialog"
@@ -156,7 +134,7 @@ export function ConfirmDialog({
           </button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 }
 
