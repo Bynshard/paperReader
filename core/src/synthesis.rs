@@ -494,6 +494,27 @@ fn parse_matrix_reply(
     let mut out_rows = Vec::with_capacity(contexts.len());
     let mut filled_rows = 0usize;
     for context in contexts {
+        // WIDE-12: a metadata-only paper has no source attachment/index/digest.
+        // The model cannot have read it, so any number it invents must never be
+        // presented as a finding; mark the whole row explicitly instead.
+        let has_evidence = !context.excerpts.is_empty()
+            || context.digest.as_deref().map_or(false, |digest| !digest.trim().is_empty());
+        if !has_evidence {
+            let mut cells = serde_json::Map::new();
+            for dimension in dimensions {
+                cells.insert(dimension.clone(), json!({
+                    "text": "原文未提供可核对证据（无可用附件/正文索引/导读），不采信模型生成的结论",
+                    "missing_evidence": true,
+                }));
+            }
+            out_rows.push(json!({
+                "paper_id": context.paper_id,
+                "title": context.title,
+                "cells": Value::Object(cells),
+                "missing_evidence": true,
+            }));
+            continue;
+        }
         let raw_cells = model_cells.remove(&context.paper_id).unwrap_or_default();
         let mut cells = serde_json::Map::new();
         for dimension in dimensions {
@@ -801,5 +822,36 @@ mod tests {
             .contains("未明确"));
         drop(lib);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// WIDE-12: a metadata-only paper must never inherit fabricated model claims.
+    #[test]
+    fn metadata_only_row_is_marked_as_missing_evidence() {
+        let dimensions = vec!["method".to_string()];
+        let evidence = PaperContext {
+            paper_id: "p-evidence".into(),
+            title: "With PDF".into(),
+            digest: None,
+            excerpts: vec![Excerpt { page: 0, version_id: Some("v1".into()), text: "real evidence".into() }],
+        };
+        let bare = PaperContext {
+            paper_id: "p-bare".into(),
+            title: "Metadata only".into(),
+            digest: None,
+            excerpts: vec![],
+        };
+        let reply = r#"{"rows":[
+            {"paper_id":"p-evidence","cells":{"method":{"text":"real method","page":1}}},
+            {"paper_id":"p-bare","cells":{"method":{"text":"97% survival rate","page":999}}}
+        ]}"#;
+        let matrix = parse_matrix_reply(reply, &dimensions, &[evidence, bare]).unwrap();
+        let rows = matrix["rows"].as_array().unwrap();
+        assert_eq!(rows[0]["cells"]["method"]["text"], json!("real method"));
+        assert_eq!(rows[1]["missing_evidence"], json!(true), "{}", matrix);
+        assert_eq!(rows[1]["cells"]["method"]["missing_evidence"], json!(true), "{}", matrix);
+        assert!(rows[1]["cells"]["method"]["text"].as_str().unwrap().contains("未提供可核对证据"), "{}", matrix);
+        assert!(!rows[1]["cells"]["method"].to_string().contains("97%"), "fabricated claim leaked: {}", matrix);
+        assert!(rows[1]["cells"]["method"].get("page").is_none());
+        assert_eq!(matrix["dimensions"], json!(["method"]));
     }
 }

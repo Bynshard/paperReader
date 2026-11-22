@@ -606,6 +606,39 @@ describe('reader regression',()=>{
     await new Promise((resolve)=>setTimeout(resolve,30));
     expect(mocks.translateText).toHaveBeenCalledTimes(1);
   });
+  it('WIDE-16: a late error from a closed quick translation never paints the next bubble',async()=>{
+    let rejectFirst!: (reason?: unknown)=>void;
+    let resolveSecond!: (value:{text:string})=>void;
+    mocks.translateText
+      .mockImplementationOnce(()=>new Promise((_resolve,reject)=>{rejectFirst=reject;}))
+      .mockImplementationOnce(()=>new Promise((resolve)=>{resolveSecond=resolve;}));
+    mount();await screen.findByText('select source');
+    fireEvent.click(screen.getByText('select source'));
+    fireEvent.click(screen.getByRole('button',{name:'就地翻译选段'}));
+    await waitFor(()=>expect(mocks.translateText).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText('就地译文')).toBeTruthy();
+    fireEvent.click(screen.getByLabelText('关闭浮窗'));
+    await waitFor(()=>expect(document.querySelector('.quick-answer')).toBeNull());
+
+    // Same quote on purpose: only request ownership, not quote equality, can
+    // distinguish the closed request from the new bubble.
+    fireEvent.click(screen.getByRole('button',{name:'就地翻译选段'}));
+    await waitFor(()=>expect(mocks.translateText).toHaveBeenCalledTimes(2));
+    const bubble=document.querySelector('.quick-answer') as HTMLElement;
+    expect(bubble).not.toBeNull();
+
+    // The first request fails late: it must not paint an error into bubble 2.
+    await act(async()=>{rejectFirst(new Error('第一段请求失败'));await Promise.resolve();});
+    expect(document.querySelector('.quick-answer')?.textContent).not.toContain('第一段请求失败');
+    expect(document.querySelector('.quick-answer [role="alert"]')).toBeNull();
+
+    // The second request succeeds and shows its translation with no stale error.
+    await act(async()=>{resolveSecond({text:'第二段译文'});await Promise.resolve();});
+    await waitFor(()=>expect(screen.getByText(/第二段译文/)).toBeTruthy());
+    const finalBubble=document.querySelector('.quick-answer') as HTMLElement;
+    expect(finalBubble.textContent).not.toContain('第一段请求失败');
+    expect(finalBubble.querySelector('[role="alert"]')).toBeNull();
+  });
   it('places the quick bubble clear of the selection and renders answers as Markdown',async()=>{
     mount();await screen.findByText('select source');
     const anchorRect={left:100,top:60,width:800,height:20};

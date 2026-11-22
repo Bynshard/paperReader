@@ -1162,13 +1162,36 @@ mod version_tests {
         let (upstream, _seen) = capturing_chat_upstream("```json\n{\"verdict\":\"Supported\",\"answer\":\"原文明确支持：显存随批量增长导致吞吐停滞 [1]。\",\"sources\":[1,42]}\n```");
         lib.reload_gateway(&json!({"base_url":upstream,"model":"fixture-model","api_key":"fixture-key"})).unwrap();
         let result = claim_verify(&lib, &json!({"paper_id":"p","claim":"KV cache memory grows with batch size"})).unwrap();
-        assert_eq!(result.as_object().unwrap().len(), 3, "shape must stay exactly verdict/answer/sources: {result}");
+        assert_eq!(result.as_object().unwrap().len(), 4, "shape includes warnings plus verdict/answer/sources: {result}");
+        assert_eq!(result["warnings"].as_array().unwrap().len(), 1, "invalid citation 42 is reported: {result}");
         assert_eq!(result["verdict"], json!("supported"));
         assert!(result["answer"].as_str().unwrap().contains("[1]"), "{result}");
         let sources = result["sources"].as_array().unwrap();
         assert_eq!(sources.len(), 1, "citation 42 does not exist and must be dropped: {result}");
         assert_eq!(sources[0]["page"], json!(4));
         assert_eq!(sources[0]["n"], json!(1));
+        if let Some(gateway) = lib.gateway() { gateway.shutdown(); }
+        drop(lib);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+
+    /// WIDE-11: `supported` with only an invalid citation must be downgraded and
+    /// the fabricated reference removed from the visible answer.
+    #[test]
+    fn claim_verify_downgrades_supported_when_all_citations_are_invalid() {
+        let root = std::env::temp_dir().join(format!("moonlight-claim-invalid-{}", Uuid::new_v4()));
+        let lib = Library::new(&root).unwrap();
+        lib.conn().execute("INSERT INTO papers(id,title,authors,imported_at,updated_at) VALUES('p','Serving','',0,0)", []).unwrap();
+        lib.conn().execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,created_at) VALUES('v','p','source','hash','paper.pdf',8,1,0)", []).unwrap();
+        lib.set_blocks("p", "v", 4, vec![json!({"text":"KV cache memory grows with batch size.","bbox":[1,2,3,4]})]).unwrap();
+        let (upstream, _seen) = capturing_chat_upstream("{\"verdict\":\"supported\",\"answer\":\"原文支持该陈述 [999]\",\"sources\":[999]}");
+        lib.reload_gateway(&json!({"base_url":upstream,"model":"fixture-model","api_key":"fixture-key"})).unwrap();
+        let result = claim_verify(&lib, &json!({"paper_id":"p","claim":"KV cache memory grows with batch size"})).unwrap();
+        assert_ne!(result["verdict"], json!("supported"), "no valid evidence can remain 'supported': {result}");
+        assert!(!result["answer"].as_str().unwrap().contains("[999]"), "invalid citation must be stripped: {result}");
+        assert!(result["sources"].as_array().unwrap().is_empty(), "{result}");
+        assert!(!result["warnings"].as_array().unwrap().is_empty(), "{result}");
         if let Some(gateway) = lib.gateway() { gateway.shutdown(); }
         drop(lib);
         std::fs::remove_dir_all(root).unwrap();
@@ -1612,6 +1635,8 @@ struct ClaimReply {
     answer: String,
     /// 1-based `[n]` 编号，已过滤到 `1..=source_count` 并去重保序。
     cites: Vec<usize>,
+    /// Out-of-range numbers supplied by the model (reported, never trusted).
+    dropped: Vec<usize>,
 }
 
 fn claim_verify_prompt(claim: &str, evidence: &str) -> String {
@@ -1678,6 +1703,7 @@ fn parse_claim_reply(raw: &str, source_count: usize) -> Result<ClaimReply> {
     let mut verdict_raw = parsed.as_ref().and_then(|value| value["verdict"].as_str()).unwrap_or("").trim().to_string();
     let mut answer = parsed.as_ref().and_then(|value| value["answer"].as_str()).unwrap_or("").trim().to_string();
     let mut cites: Vec<usize> = Vec::new();
+    let mut dropped: Vec<usize> = Vec::new();
     if let Some(items) = parsed.as_ref().and_then(|value| value["sources"].as_array()) {
         for item in items {
             let number = item
@@ -1686,7 +1712,11 @@ fn parse_claim_reply(raw: &str, source_count: usize) -> Result<ClaimReply> {
                 .or_else(|| item.as_str().and_then(|s| s.trim().trim_matches(|c| c == '[' || c == ']').parse::<usize>().ok()))
                 .or_else(|| item["n"].as_u64().map(|n| n as usize));
             if let Some(number) = number {
-                push_cite(&mut cites, number, source_count);
+                if number < 1 || number > source_count {
+                    if !dropped.contains(&number) { dropped.push(number); }
+                } else {
+                    push_cite(&mut cites, number, source_count);
+                }
             }
         }
     }
@@ -1705,7 +1735,7 @@ fn parse_claim_reply(raw: &str, source_count: usize) -> Result<ClaimReply> {
     if verdict_raw.is_empty() {
         verdict_raw = answer.clone();
     }
-    Ok(ClaimReply { verdict: normalize_verdict(&verdict_raw, &answer), answer, cites })
+    Ok(ClaimReply { verdict: normalize_verdict(&verdict_raw, &answer), answer, cites, dropped })
 }
 
 /// FEAT-AI-05b：核对一条陈述是否有原文依据。
@@ -1745,9 +1775,46 @@ pub fn claim_verify(lib: &Library, params: &Value) -> Result<Value> {
         json!({"role": "user", "content": prompt}),
     ];
     let answer = chat(&gateway, messages, 0.0, ThinkingMode::from_bool(lib.chat_thinking()))?;
-    let reply = parse_claim_reply(&answer, context["sources"].as_array().map_or(0, Vec::len))?;
+    let source_count = context["sources"].as_array().map_or(0, Vec::len);
+    let reply = parse_claim_reply(&answer, source_count)?;
     let sources: Vec<Value> = reply.cites.iter().filter_map(|n| context["sources"].get(n - 1).cloned()).collect();
-    Ok(json!({"verdict": reply.verdict, "answer": reply.answer, "sources": sources}))
+    // WIDE-11: a verdict is only trustworthy when at least one citation maps to
+    // real evidence.  The model may return `supported` with only [999]; after
+    // filtering there is nothing the reader can open, so downgrade the verdict
+    // and strip the fabricated reference from the visible answer.
+    let citation_re = regex::Regex::new(r"\[(\d{1,3})\]").unwrap();
+    let mut invalid_numbers: Vec<usize> = reply.dropped.clone();
+    for capture in citation_re.captures_iter(&reply.answer) {
+        if let Ok(number) = capture[1].parse::<usize>() {
+            if (number < 1 || number > source_count) && !invalid_numbers.contains(&number) {
+                invalid_numbers.push(number);
+            }
+        }
+    }
+    let mut answer = reply.answer.clone();
+    for number in &invalid_numbers {
+        answer = answer.replace(&format!("[{number}]"), "");
+    }
+    let mut verdict = reply.verdict.clone();
+    let mut warnings: Vec<String> = Vec::new();
+    if !invalid_numbers.is_empty() {
+        warnings.push(format!(
+            "模型引用了原文中不存在的编号 {}，已移除",
+            invalid_numbers.iter().map(usize::to_string).collect::<Vec<_>>().join("、")
+        ));
+    }
+    if sources.is_empty() {
+        if verdict == "supported" {
+            verdict = "conditional".to_string();
+        }
+        if !invalid_numbers.is_empty() {
+            warnings.push("没有任何可打开的原文依据，判定已下调，请人工核对".to_string());
+        }
+    }
+    if !warnings.is_empty() {
+        answer = format!("{}\n\n（{}）", answer.trim(), warnings.join("；"));
+    }
+    Ok(json!({"verdict": verdict, "answer": answer, "sources": sources, "warnings": warnings}))
 }
 
 pub fn translate_text(lib: &Library, gateway: &Gateway, text: &str) -> Result<Value> {

@@ -98,6 +98,65 @@ describe('LibraryAgentModal plan/apply (FEAT-AI-04)', () => {
     ]);
   });
 
+  it('WIDE-13: rejects an item whose paper changed after the preview instead of overwriting unseen notes', async () => {
+    mocks.organizePlan.mockResolvedValueOnce({
+      plan: [{ paper_id: 'p1', title: 'Paper 1', before: { short_note: '预览时的旧速记' }, after: { short_note: '计划写入的新速记' }, reason: '概括贡献' }],
+    });
+    const onApplied = vi.fn();
+    const onClose = vi.fn();
+    const view = render(
+      <LibraryAgentModal paperIds={['p1']} papers={[{ id: 'p1', title: 'Paper 1', updated_at: 9 }] as never}
+        categories={categories} tags={tags} onApplied={onApplied} onClose={onClose} />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: '一句话速记' }));
+    fireEvent.click(screen.getByRole('button', { name: '生成整理计划' }));
+    await screen.findByRole('list', { name: '整理变更预览' });
+    expect(screen.getByLabelText('应用 Paper 1 的变更')).toHaveProperty('checked', true);
+
+    // The library refreshes in the background and paper 1 is now at revision 10
+    // while the plan still shows the notes that were read at revision 9.
+    view.rerender(
+      <LibraryAgentModal paperIds={['p1']} papers={[{ id: 'p1', title: 'Paper 1', updated_at: 10 }] as never}
+        categories={categories} tags={tags} onApplied={onApplied} onClose={onClose} />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: '应用已选变更' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('预览后被更新');
+    expect(alert.textContent).toContain('9');
+    expect(alert.textContent).toContain('10');
+    // The stale plan must never be written with the newer optimistic-lock token.
+    expect(mocks.setShortNote).not.toHaveBeenCalled();
+    expect(mocks.updatePaper).not.toHaveBeenCalled();
+    expect(onApplied).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('WIDE-14: retry-failed-groups never submits rows the user unchecked', async () => {
+    mocks.organizePlan.mockResolvedValue({
+      plan: [
+        { paper_id: 'p1', title: 'Paper 1', before: null, after: { category_id: 'c2' }, reason: '视觉' },
+        { paper_id: 'p2', title: 'Paper 2', before: null, after: { category_id: 'c1' }, reason: '强化学习' },
+      ],
+    });
+    // Group 1 succeeds, group 2 fails.
+    mocks.bulkAssign.mockResolvedValueOnce({ updated: 1 }).mockRejectedValueOnce(new Error('写入冲突'));
+    const { onApplied } = mount();
+    fireEvent.click(screen.getByRole('button', { name: '生成整理计划' }));
+    await screen.findByRole('list', { name: '整理变更预览' });
+    fireEvent.click(screen.getByRole('button', { name: '应用已选变更' }));
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('写入冲突'));
+
+    // The user withdraws the failed row; retry must not resurrect it.
+    fireEvent.click(screen.getByLabelText('应用 Paper 2 的变更'));
+    mocks.bulkAssign.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: /重试失败分组（1 篇）/ }));
+
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('没有可重试的失败分组'));
+    expect(mocks.bulkAssign).not.toHaveBeenCalled();
+    expect(onApplied).toHaveBeenCalledTimes(1);
+  });
+
   it('AGENT-01: keeps applied groups, refreshes the library and retries only failures', async () => {
     mocks.organizePlan.mockResolvedValue({
       plan: [

@@ -28,6 +28,14 @@ function createSyncSettings({file, safeStorage, call}) {
     if (process.platform==='linux' && !['gnome_libsecret','kwallet','kwallet5','kwallet6'].includes(safeStorage.getSelectedStorageBackend?.())) return false;
     return safeStorage.isAsyncEncryptionAvailable ? safeStorage.isAsyncEncryptionAvailable() : safeStorage.isEncryptionAvailable();
   }
+  async function restoreFile(file, previous) {
+    try {
+      if (previous === null) { await fs.rm(file, {force:true}); return; }
+      const temporary = file + '.tmp';
+      await fs.writeFile(temporary, previous, {mode:0o600});
+      await fs.rename(temporary,file);
+    } catch { /* Best effort: the old in-memory profile is still active. */ }
+  }
   return {
     summary,
     async load() {
@@ -44,25 +52,39 @@ function createSyncSettings({file, safeStorage, call}) {
       return summary();
     },
     async save(input) {
+      // WIDE-04: build the candidate profile and persist (encrypt + atomic
+      // write) BEFORE telling main/core. A keychain or disk failure must leave
+      // the running endpoint untouched instead of pointing it at a new server
+      // that the next launch will not remember.
       const next = {...input.profile};
       // Blank inputs retain saved credentials only for the same service/account.
       const same = profile && ['provider','endpoint','bucket','username'].every((key)=>(next[key]||'')===(profile[key]||''));
       if (same) for(const key of secrets) if(!next[key]) next[key]=profile[key] || '';
-      await call('sync_configure',next);
       const minutes = Number(input.auto_minutes || 0);
-      autoMinutes=Number.isFinite(minutes) && minutes>=5 ? Math.min(1440,minutes) : 0;
-      profile=next;saved=false;
+      const nextAutoMinutes=Number.isFinite(minutes) && minutes>=5 ? Math.min(1440,minutes) : 0;
       let encrypted=null;
+      let nextSaved=false;
       if(await available()) {
-        const text=JSON.stringify(profile);
+        const text=JSON.stringify(next);
         const bytes=safeStorage.encryptStringAsync ? await safeStorage.encryptStringAsync(text) : safeStorage.encryptString(text);
-        encrypted=bytes.toString('base64');saved=true;
+        encrypted=bytes.toString('base64');nextSaved=true;
       }
+      let previous=null;
+      try { previous=await fs.readFile(file); } catch { /* First save. */ }
       // Never fall back to plaintext or rclone's reversible "obscure" storage.
       await fs.mkdir(path.dirname(file),{recursive:true});
       const temporary=file+'.tmp';
-      await fs.writeFile(temporary,JSON.stringify({encrypted,auto_minutes:autoMinutes}),{mode:0o600});
+      await fs.writeFile(temporary,JSON.stringify({encrypted,auto_minutes:nextAutoMinutes}),{mode:0o600});
       await fs.rename(temporary,file);
+      try {
+        await call('sync_configure',next);
+      } catch (error) {
+        // The new endpoint was never applied; restore the previous on-disk
+        // state so a restart cannot silently diverge from the running process.
+        await restoreFile(file,previous);
+        throw error;
+      }
+      profile=next;saved=nextSaved;autoMinutes=nextAutoMinutes;
       schedule();return summary();
     },
     stop() {clearInterval(timer);},

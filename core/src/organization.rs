@@ -235,14 +235,30 @@ fn fill_blank(target: &mut Option<String>, candidate: &Option<String>) {
 /// Append note segments without losing formatting; identical segments (the
 /// common "same Zotero note imported twice" case) are kept once.
 fn merge_notes(existing: &str, incoming: &str) -> String {
-    let mut segments: Vec<String> = existing
+    let left = existing.trim();
+    let right = incoming.trim();
+    if right.is_empty() || left == right {
+        return left.to_string();
+    }
+    if left.is_empty() {
+        return right.to_string();
+    }
+    // WIDE-06: section-structured notes (Markdown headings) are documents, not
+    // sets of paragraphs — two independent sections may legitimately share a
+    // sentence, so paragraph-level dedupe would delete user content.
+    let sectioned = |note: &str| note.lines().any(|line| line.trim_start().starts_with('#'));
+    if sectioned(left) || sectioned(right) {
+        return format!("{left}\n\n{right}");
+    }
+    // Plain paragraph notes keep the historical boundary dedupe.
+    let mut segments: Vec<String> = left
         .split("\n\n")
         .map(str::trim)
         .filter(|segment| !segment.is_empty())
         .map(str::to_string)
         .collect();
     let mut seen: HashSet<String> = segments.iter().cloned().collect();
-    for segment in incoming.split("\n\n").map(str::trim).filter(|segment| !segment.is_empty()) {
+    for segment in right.split("\n\n").map(str::trim).filter(|segment| !segment.is_empty()) {
         if seen.insert(segment.to_string()) {
             segments.push(segment.to_string());
         }
@@ -671,6 +687,24 @@ mod tests {
         let roots:i64=lib.conn().query_row("SELECT COUNT(*) FROM categories WHERE parent_id IS NULL AND name='Same'",[],|r|r.get(0)).unwrap();
         assert_eq!(roots,1,"no duplicate root may appear");
         assert!(lib.conn().query_row("SELECT EXISTS(SELECT 1 FROM categories WHERE id=?)",[&same_a],|r|r.get::<_,bool>(0)).unwrap());
+        drop(lib);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// WIDE-06: equal sentences in independent sections must both survive.
+    #[test]
+    fn merge_notes_keeps_shared_sentences_in_independent_sections() {
+        let root=std::env::temp_dir().join(format!("moonlight-merge-notes-{}",uuid::Uuid::new_v4()));
+        let lib=Library::new(&root).unwrap();
+        let conn=lib.conn();
+        conn.execute("INSERT INTO papers(id,title,authors,imported_at,updated_at,notes) VALUES('p','P','',0,0,'## Section A\n\nNo complications.\n\nOnly in A')",[]).unwrap();
+        conn.execute("INSERT INTO papers(id,title,authors,imported_at,updated_at,notes) VALUES('s','S','',0,0,'## Section B\n\nNo complications.\n\nOnly in B')",[]).unwrap();
+        drop(conn);
+        merge_papers(&lib,&json!({"primary_id":"p","secondary_ids":["s"]})).unwrap();
+        let notes:String=lib.conn().query_row("SELECT notes FROM papers WHERE id='p'",[],|r|r.get(0)).unwrap();
+        assert!(notes.contains("## Section A") && notes.contains("## Section B"),"{notes}");
+        assert_eq!(notes.matches("No complications.").count(),2,"independent sections keep their own sentence: {notes}");
+        assert!(notes.contains("Only in A") && notes.contains("Only in B"),"{notes}");
         drop(lib);
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -105,18 +105,40 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
   /** AGENT-01: ids already written by a previous (possibly partial) apply. */
   const [appliedIds, setAppliedIds] = useState<Set<string>>(new Set());
   const [failures, setFailures] = useState<ApplyFailure[]>([]);
+  /**
+   * WIDE-13: revisions captured when the plan was generated. Applying must use
+   * these, never `papers[].updated_at` read after an external refresh — that is
+   * a newer optimistic-lock token and would overwrite notes the user never saw.
+   */
+  const [previewRevisions, setPreviewRevisions] = useState<Record<string, number>>({});
 
   const selectedRows = useMemo(() => (plan || []).filter((row) => selected.has(row.paper_id)), [plan, selected]);
   const pendingRows = useMemo(() => selectedRows.filter((row) => !appliedIds.has(row.paper_id)), [selectedRows, appliedIds]);
   const failedIds = useMemo(() => new Set(failures.flatMap((failure) => failure.ids)), [failures]);
   const busy = loading || applying;
 
+  /** Latest revision the caller knows about (may be newer than the preview). */
+  const currentRevision = (paperId: string): number | undefined => {
+    const paper = papers?.find((item) => item.id === paperId);
+    const value = paper ? Number(paper.updated_at) : NaN;
+    return Number.isFinite(value) ? value : undefined;
+  };
+
   const requestPlan = async (nextGoal: OrganizeGoal = goal) => {
-    setLoading(true); setError(""); setPlan(null); setSelected(new Set()); setAppliedIds(new Set()); setFailures([]);
+    // Snapshot the visible revisions *before* awaiting: the plan's `before`
+    // values are generated from this same state, and later refreshes must not
+    // upgrade the token Apply sends.
+    const revisions: Record<string, number> = {};
+    for (const paper of papers ?? []) {
+      const value = Number(paper.updated_at);
+      if (Number.isFinite(value)) revisions[paper.id] = value;
+    }
+    setLoading(true); setError(""); setPlan(null); setSelected(new Set()); setAppliedIds(new Set()); setFailures([]); setPreviewRevisions({});
     try {
       const result = await api.organizePlan(paperIds, nextGoal);
       const rows = result?.plan || [];
       setPlan(rows);
+      setPreviewRevisions(revisions);
       setSelected(new Set(rows.map((row) => row.paper_id)));
       if (!rows.length) setError("模型没有给出任何整理建议，可换一个目标再试。");
     } catch (e) {
@@ -128,7 +150,7 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
 
   const chooseGoal = (next: OrganizeGoal) => {
     if (busy || next === goal) return;
-    setGoal(next); setPlan(null); setSelected(new Set()); setError(""); setAppliedIds(new Set()); setFailures([]);
+    setGoal(next); setPlan(null); setSelected(new Set()); setError(""); setAppliedIds(new Set()); setFailures([]); setPreviewRevisions({});
   };
 
   const toggle = (paperId: string, checked: boolean) => {
@@ -152,21 +174,45 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
     const pending = (rowsToApply ?? pendingRows).filter((row) => !appliedIds.has(row.paper_id));
     if (!pending.length) return;
     setApplying(true); setError(""); setFailures([]);
+    /**
+     * WIDE-13: a row is only safe to write while the paper still sits at the
+     * revision shown in the preview. If an external refresh bumped it, reject
+     * that item as a conflict instead of sending the newer token (which would
+     * overwrite unseen content).
+     */
+    const conflicts: ApplyFailure[] = [];
+    const applicable = pending.filter((row) => {
+      const previewed = previewRevisions[row.paper_id];
+      const current = currentRevision(row.paper_id);
+      if (previewed !== undefined && current !== undefined && previewed !== current) {
+        conflicts.push({
+          ids: [row.paper_id],
+          titles: [row.title],
+          message: `论文在预览后被更新（修订号 ${previewed} → ${current}），存在冲突，为避免覆盖未见内容已跳过`,
+        });
+        return false;
+      }
+      return true;
+    });
     let applied = 0;
     const nextApplied = new Set<string>();
-    const nextFailures: ApplyFailure[] = [];
+    const nextFailures: ApplyFailure[] = [...conflicts];
     try {
-      const batches = applyBatches(pending, goal);
+      const batches = applyBatches(applicable, goal);
       for (const batch of batches) {
-        const rowsInBatch = pending.filter((row) => batch.ids.includes(row.paper_id));
+        const rowsInBatch = applicable.filter((row) => batch.ids.includes(row.paper_id));
         try {
           if (goal === "short_note") {
-            // short notes need the row's updated_at for the optimistic lock; the
-            // plan only carries text, so merge the summaries App already has.
+            // short notes need the revision the user previewed (WIDE-13), not
+            // the current list value which may already include external edits.
             const row = rowsInBatch[0]!;
             const paper = papers?.find((item) => item.id === row.paper_id);
-            if (paper) await api.setShortNote(row.paper_id, String(batch.value), paper.updated_at);
-            else await api.updatePaper(row.paper_id, { short_note: String(batch.value) });
+            if (paper) {
+              const expected = previewRevisions[row.paper_id] ?? (Number(paper.updated_at) || 0);
+              await api.setShortNote(row.paper_id, String(batch.value), expected);
+            } else {
+              await api.updatePaper(row.paper_id, { short_note: String(batch.value) });
+            }
           } else if (goal === "categorize") {
             await api.bulkAssign({ paper_ids: batch.ids, category_id: String(batch.value), tags: [] });
           } else {
@@ -181,7 +227,7 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
     } catch (e) {
       // Grouping itself failed (e.g. a plan row lacks the goal field): nothing
       // from this pending set was written.
-      nextFailures.push({ ids: pending.map((row) => row.paper_id), titles: pending.map((row) => row.title), message: (e as Error).message || String(e) });
+      nextFailures.push({ ids: applicable.map((row) => row.paper_id), titles: applicable.map((row) => row.title), message: (e as Error).message || String(e) });
     }
 
     if (applied) {
@@ -198,7 +244,8 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
     setFailures(nextFailures);
     const failed = nextFailures.reduce((total, failure) => total + failure.ids.length, 0);
     if (failed) {
-      setError(`部分应用失败：已成功 ${applied} 篇，失败 ${failed} 篇。可只重试失败的分组。`);
+      if (applied) setError(`部分应用失败：已成功 ${applied} 篇，失败 ${failed} 篇。可只重试失败的分组。`);
+      else setError(`应用失败：${failed} 篇未应用。${nextFailures.map((failure) => failure.message).join("；")}`);
       onToast?.(`已应用 ${applied} 篇，${failed} 篇失败，可重试失败分组`);
     } else {
       onToast?.(`已应用 ${applied} 篇论文的整理变更`);
@@ -207,11 +254,19 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
     if (!failed) onClose();
   };
 
-  /** AGENT-01: retry only the groups that failed last time. */
+  /** AGENT-01/WIDE-14: retry failed groups only while they are still checked. */
   const retryFailed = () => {
     if (!plan || !failures.length) return;
     const ids = new Set(failures.flatMap((failure) => failure.ids));
-    void apply(plan.filter((row) => ids.has(row.paper_id)));
+    // WIDE-14: the failed set is a *candidate* set, never an override of the
+    // user's current checklist. Retrying with an unchecked row would re-submit
+    // a change the user just withdrew.
+    const rows = plan.filter((row) => ids.has(row.paper_id) && selected.has(row.paper_id));
+    if (!rows.length) {
+      setError("没有可重试的失败分组：请先勾选要重新应用的论文。");
+      return;
+    }
+    void apply(rows);
   };
 
   const allSelected = !!plan?.length && selected.size === plan.length;

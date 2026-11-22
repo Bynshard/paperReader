@@ -1,0 +1,38 @@
+{
+  "transport": "real rclone loopback WebDAV (no external account)",
+  "results": {
+    "WIDE-01": {
+      "b_files": [],
+      "c_files": [],
+      "remote_objects_retained": 1
+    },
+    "WIDE-02": {
+      "rel_path": "files/c6ef872e10e7316cfb5433896199496df4366731ecb082442c58df05ea8e43eb/snapshot.html",
+      "resource": "files/c6ef872e10e7316cfb5433896199496df4366731ecb082442c58df05ea8e43eb/assets/figure.png",
+      "receiver_bytes": 19
+    },
+    "WIDE-03": {
+      "old_version": "e8750820-5bbc-4416-9f79-5ff82713ebfd",
+      "sha256": "d10f52e39edfe6606c5a602ac1ea372380fb5ab6b1ec4765cd815588123e5b86",
+      "bytes": 676,
+      "pages": 2,
+      "rel_path": "files/d10f52e39edfe6606c5a602ac1ea372380fb5ab6b1ec4765cd815588123e5b86.pdf",
+      "receiver_sha256": "d10f52e39edfe6606c5a602ac1ea372380fb5ab6b1ec4765cd815588123e5b86"
+    },
+    "WIDE-05": {
+      "b_metrics": [
+        123,
+        "crossref",
+        999,
+        "https://citations/123"
+      ],
+      "b_pushed": 0,
+      "a_roundtrip": [
+        123,
+        "crossref",
+        999,
+        "https://citations/123"
+      ]
+    }
+  }
+}

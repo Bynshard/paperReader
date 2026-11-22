@@ -217,6 +217,35 @@ describe('repository review contracts (PAD-01 / PAD-03 / NOTE-01)', () => {
     }
   });
 
+  it('WIDE-17: Android WebView saveText hands the download a blob: URL, never a data: URL', async () => {
+    const bridge = createHttpBridge();
+    const hrefs: string[] = [];
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) { hrefs.push(this.href); });
+    const create = vi.fn(() => 'blob:android-review');
+    const revoke = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', { value: create, configurable: true, writable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: revoke, configurable: true, writable: true });
+    Object.defineProperty(navigator, 'userAgent', {
+      value: 'Mozilla/5.0 (Linux; Android 13; Pixel 7 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/120.0.0.0 Mobile Safari/537.36; wv',
+      configurable: true,
+    });
+    const readDataUrl = vi.spyOn(FileReader.prototype, 'readAsDataURL');
+    try {
+      await expect(bridge.saveText('notes.md', '导出内容')).resolves.toEqual({ saved: true, download: true });
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(hrefs).toEqual(['blob:android-review']);
+      // The old Android branch embedded the payload in a data: URL, which the
+      // native persistence listener cannot save.
+      expect(readDataUrl).not.toHaveBeenCalled();
+    } finally {
+      delete (navigator as { userAgent?: string }).userAgent;
+      delete (URL as any).createObjectURL;
+      delete (URL as any).revokeObjectURL;
+      readDataUrl.mockRestore();
+      click.mockRestore();
+    }
+  });
+
   it('PAD-03: browser saveText rejects instead of reporting success when the Blob content is missing', async () => {
     const bridge = createHttpBridge();
     const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);

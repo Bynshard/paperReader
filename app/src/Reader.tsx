@@ -467,6 +467,8 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     anchorRect?: AnchorRect;
     /** FEAT-AI-05: three-state verdict of 「核查原文依据」. */
     verdict?: ClaimVerdict;
+    /** WIDE-16: the request that owns this bubble so late replies are ignored. */
+    requestId?: string;
   } | null>(null);
   const quickRequest = useRef<string | null>(null);
   // Sioyek-style internal-link preview + a pinned corner portal.
@@ -1469,26 +1471,36 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     if (!quote) { onToast("选区内没有可识别的文字"); return; }
     const sourcePageZero = selection.side === "translated" ? sourcePageForTranslated(pageMapRef.current, selection.page - 1) : selection.page - 1;
     const anchor = selection.anchor ?? { x: window.innerWidth / 2, y: window.innerHeight * 0.35 };
-    setQuickResult({ kind, quote, answer: "", loading: true, x: anchor.x, y: anchor.y, imageDataUrl, anchorRect: selection.anchorRect });
+    // WIDE-16: every reply is bound to the request that opened the bubble.
+    // Closing the bubble (or starting another ask) invalidates the old id, so a
+    // late failure can never paint into the new bubble; success explicitly
+    // clears any error so a stale message can never mask the translation.
+    const requestId = newRequestId();
+    quickRequest.current = requestId;
+    setQuickResult({ kind, quote, answer: "", loading: true, x: anchor.x, y: anchor.y, imageDataUrl, anchorRect: selection.anchorRect, requestId });
     if (kind === "translate") {
       try {
         const result = await api.translateText(quote);
-        setQuickResult((current) => current && current.quote === quote ? { ...current, answer: result.text, loading: false } : current);
+        setQuickResult((current) => current && current.requestId === requestId
+          ? { ...current, answer: result.text, loading: false, error: undefined } : current);
       } catch (e) {
-        setQuickResult((current) => current ? { ...current, loading: false, error: String((e as Error).message || e) } : current);
+        setQuickResult((current) => current && current.requestId === requestId
+          ? { ...current, loading: false, error: String((e as Error).message || e) } : current);
+      } finally {
+        if (quickRequest.current === requestId) quickRequest.current = null;
       }
       return;
     }
-    const requestId = newRequestId();
-    quickRequest.current = requestId;
     try {
       const result = await api.quickExplain({
         request_id: requestId, paper_id: paper.id, question: questionOverride ?? `解释这段原文：${quote}`,
         page: sourcePageZero, kind: "explain", version_id: source?.versionId, include_history: false, image_data_url: imageDataUrl,
       });
-      setQuickResult((current) => current && current.quote === quote ? { ...current, answer: result.answer || current.answer, loading: false } : current);
+      setQuickResult((current) => current && current.requestId === requestId
+        ? { ...current, answer: result.answer || current.answer, loading: false, error: undefined } : current);
     } catch (e) {
-      setQuickResult((current) => current ? { ...current, loading: false, error: String((e as Error).message || e) } : current);
+      setQuickResult((current) => current && current.requestId === requestId
+        ? { ...current, loading: false, error: String((e as Error).message || e) } : current);
     } finally {
       if (quickRequest.current === requestId) quickRequest.current = null;
     }
@@ -1515,16 +1527,17 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     const anchor = selection.anchor ?? { x: window.innerWidth / 2, y: window.innerHeight * 0.35 };
     const requestId = newRequestId();
     quickRequest.current = requestId;
-    setQuickResult({ kind: "claim", quote: claim, answer: "", loading: true, x: anchor.x, y: anchor.y, anchorRect: selection.anchorRect });
+    setQuickResult({ kind: "claim", quote: claim, answer: "", loading: true, x: anchor.x, y: anchor.y, anchorRect: selection.anchorRect, requestId });
     try {
       const result = await api.claimVerify(paper.id, claim, source?.versionId);
       const raw = String(result?.verdict ?? "").trim().toLowerCase() as ClaimVerdict;
       const verdict = raw in CLAIM_VERDICT_LABELS ? raw : undefined;
-      setQuickResult((current) => current && current.quote === claim ? {
-        ...current, loading: false, verdict, answer: String(result?.answer ?? "").trim(),
+      setQuickResult((current) => current && current.requestId === requestId ? {
+        ...current, loading: false, verdict, answer: String(result?.answer ?? "").trim(), error: undefined,
       } : current);
     } catch (e) {
-      setQuickResult((current) => current && current.quote === claim ? { ...current, loading: false, error: String((e as Error).message || e) } : current);
+      setQuickResult((current) => current && current.requestId === requestId
+        ? { ...current, loading: false, error: String((e as Error).message || e) } : current);
     } finally {
       if (quickRequest.current === requestId) quickRequest.current = null;
     }

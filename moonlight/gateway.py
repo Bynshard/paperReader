@@ -336,7 +336,7 @@ def serve(gateway: Gateway, host: str = "127.0.0.1", port: int = 0) -> tuple[Thr
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Moonlight local OpenAI-compatible gateway")
+    parser = argparse.ArgumentParser(prog="moonlight gateway", description="Moonlight local OpenAI-compatible gateway")
     parser.add_argument("--upstream", default=os.environ.get("MOONLIGHT_UPSTREAM", "https://api.deepseek.com/v1"))
     parser.add_argument("--preset", default=os.environ.get("MOONLIGHT_PRESET"))
     parser.add_argument("--model", default=os.environ.get("MOONLIGHT_MODEL"))

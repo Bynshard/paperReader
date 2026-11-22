@@ -221,7 +221,7 @@ pub struct Library {
     root: PathBuf,
     _lock: Option<fs::File>,
     pub(crate) maintenance: Mutex<()>,
-    translation_tx: std::sync::mpsc::SyncSender<(String,String,PathBuf,Option<String>,Option<String>,bool)>,
+    translation_tx: std::sync::mpsc::Sender<(String,String,PathBuf,Option<String>,Option<String>,bool)>,
     conn: Mutex<Connection>,
     emitter: Mutex<Option<Emitter>>,
     gateway: Mutex<Option<Gateway>>,
@@ -624,7 +624,7 @@ impl Library {
         // orphan one.  With the single-instance lock held it is safe to sweep.
         sweep_orphan_translation_dirs(root);
         conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_active_paper ON jobs(paper_id) WHERE status NOT IN ('completed','failed','cancelled'); CREATE INDEX IF NOT EXISTS idx_jobs_recent ON jobs(created_at DESC,id);")?;
-        let (translation_tx,translation_rx)=std::sync::mpsc::sync_channel::<(String,String,PathBuf,Option<String>,Option<String>,bool)>(32);
+        let (translation_tx,translation_rx)=std::sync::mpsc::channel::<(String,String,PathBuf,Option<String>,Option<String>,bool)>();
         let lib = Arc::new(Self {
             sync: crate::sync::Manager::default(),
             root: root.to_path_buf(),
@@ -641,6 +641,11 @@ impl Library {
         std::thread::Builder::new().name("translation-queue".into()).spawn(move||{
             while let Ok((job,paper,source,pages,source_version_id,thinking))=translation_rx.recv(){
                 let Some(lib)=weak.upgrade() else {break};
+                // WIDE-15: a cancelled/abandoned queued job is skipped instantly
+                // instead of occupying the worker (and old channel slots).
+                let runnable = lib.get_job(&job).ok().and_then(|value| value["status"].as_str().map(str::to_string))
+                    .map(|status| status == "queued").unwrap_or(false);
+                if !runnable { continue; }
                 engine::run_translation(lib,job,paper,source,pages,source_version_id,thinking);
             }
         })?;
@@ -661,7 +666,7 @@ impl Library {
         let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         crate::search::register(&conn)?;
-        let (translation_tx, _) = std::sync::mpsc::sync_channel(1);
+        let (translation_tx, _) = std::sync::mpsc::channel();
         Ok(Arc::new(Self {
             sync: crate::sync::Manager::default(),
             root: root.to_path_buf(),
@@ -981,6 +986,18 @@ impl Library {
                 )
                 .optional()?;
             if let Some((version_id, old_rel)) = same_version {
+                // Review DS-09: re-importing a file that already sits in the
+                // trash used to answer "duplicate" and leave it invisible.
+                // Restoring the existing record matches the old behaviour and
+                // the user's intent (the bytes are provably identical).
+                let trashed: bool = self.conn().query_row(
+                    "SELECT deleted_at IS NOT NULL FROM papers WHERE id=?",
+                    params![paper_id],
+                    |row| row.get(0),
+                )?;
+                if trashed {
+                    self.restore(&paper_id)?;
+                }
                 let old_path = if Path::new(&old_rel).is_absolute() { PathBuf::from(&old_rel) } else { self.root.join(&old_rel) };
                 if !old_path.exists() {
                     // LOCAL-07: the managed copy vanished; restore it from this
@@ -997,11 +1014,12 @@ impl Library {
                         params![bytes_len, version_id],
                     )?;
                     self.backfill_paper_meta(&paper_id, &meta)?;
-                    return Ok(json!({"status": "imported", "paper_id": paper_id, "version_id": version_id, "sha256": sha, "repaired": true, "title": meta.title, "pages": meta.pages}));
+                    return Ok(json!({"status": "imported", "paper_id": paper_id, "version_id": version_id, "sha256": sha, "repaired": true, "restored": trashed, "title": meta.title, "pages": meta.pages}));
                 }
                 let _ = fs::remove_file(&tmp);
                 self.backfill_paper_meta(&paper_id, &meta)?;
-                return Ok(json!({"status": "duplicate", "paper_id": paper_id, "title": meta.title, "sha256": sha}));
+                let status = if trashed { "imported" } else { "duplicate" };
+                return Ok(json!({"status": status, "paper_id": paper_id, "title": meta.title, "sha256": sha, "restored": trashed}));
             }
 
             // Attach the new bytes as another source version of the same paper.
@@ -1977,10 +1995,14 @@ impl Library {
             anyhow::ensure!(available,"回收站中的论文不能启动翻译");
             let active:i64=conn.query_row("SELECT count(*) FROM jobs WHERE paper_id=? AND status NOT IN ('completed','failed','cancelled')",[paper_id],|r|r.get(0))?;
             anyhow::ensure!(active==0,"该论文已有任务，请等待完成或先停止");
+            // WIDE-15: the queue bound is the real pending DB work, never stale
+            // cancelled channel entries.
+            let queued:i64=conn.query_row("SELECT count(*) FROM jobs WHERE status='queued'",[],|r|r.get(0))?;
+            anyhow::ensure!(queued<32,"翻译队列已满（32 个任务排队），请稍后重试");
             conn.execute("INSERT INTO jobs(id,paper_id,status,pages,created_at,updated_at,source_version_id,thinking) VALUES(?,?,?,?,?,?,?,?)",params![job_id,paper_id,"queued",pages,now_ms(),now_ms(),source_id,if thinking {1} else {0}])?;
         }
         self.cancels.lock().unwrap().insert(job_id.clone(),Arc::new(AtomicBool::new(false)));
-        if self.translation_tx.try_send((job_id.clone(),paper_id.into(),src,pages,Some(source_id),thinking)).is_err(){
+        if self.translation_tx.send((job_id.clone(),paper_id.into(),src,pages,Some(source_id),thinking)).is_err(){
             self.set_job_status(&job_id,"failed",Some("翻译队列已满，请稍后重试"),None);
             self.clear_cancel(&job_id);
             return Err(anyhow!("翻译队列已满，请稍后重试"));
@@ -2542,18 +2564,35 @@ fn bibtex_key(p: &Value, used: &HashSet<String>) -> String {
     key
 }
 
+/// Escape a literal BibTeX field value so re-import preserves braces,
+/// backslashes, percent signs and ampersands (WIDE-09).
+fn bibtex_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\\' => out.push_str("\\\\"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '%' => out.push_str("\\%"),
+            '&' => out.push_str("\\&"),
+            _ => out.push(character),
+        }
+    }
+    out
+}
+
 fn bibtex(p: &Value, key: &str) -> String {
-    let title = p["title"].as_str().unwrap_or("Untitled");
+    let title = bibtex_escape(p["title"].as_str().unwrap_or("Untitled"));
     let authors = p["authors"].as_str().unwrap_or("");
     let mut fields = vec![format!("  title = {{{title}}}")];
-    let joined = authors.split([',', ';']).map(|a| a.trim()).filter(|a| !a.is_empty()).collect::<Vec<_>>().join(" and ");
+    let joined = authors.split([',', ';']).map(|a| a.trim()).filter(|a| !a.is_empty()).map(bibtex_escape).collect::<Vec<_>>().join(" and ");
     if !joined.is_empty() {
         fields.push(format!("  author = {{{joined}}}"));
     }
     for (k, name) in [("year", "year"), ("venue", "journal"), ("doi", "doi"), ("arxiv", "eprint")] {
         if let Some(v) = p[k].as_str() {
             if !v.is_empty() {
-                fields.push(format!("  {name} = {{{v}}}"));
+                fields.push(format!("  {name} = {{{}}}", bibtex_escape(v)));
             }
         }
     }
@@ -2572,6 +2611,15 @@ fn ris(p: &Value) -> String {
             if !v.is_empty() {
                 lines.push(format!("{tag}  - {v}"));
             }
+        }
+    }
+    // WIDE-10: carry the abstract in the standard RIS AB field; continuation
+    // lines are indented so our importer can join them again.
+    if let Some(abstract_text) = p["abstract"].as_str().map(str::trim).filter(|value| !value.is_empty()) {
+        let mut lines_in = abstract_text.lines();
+        if let Some(first) = lines_in.next() {
+            lines.push(format!("AB  - {first}"));
+            for line in lines_in { lines.push(format!("      {line}")); }
         }
     }
     lines.push("ER  - ".into());
@@ -3163,6 +3211,62 @@ mod gateway_tests {
         assert!(page_map.is_none(), "existing versions stay full translations");
         drop(lib);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Build a one-page PDF with `lopdf` so tests never depend on a fixture file.
+    fn one_page_pdf(path: &std::path::Path) {
+        use lopdf::{dictionary, Object};
+        let mut doc = lopdf::Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => Object::Array(vec![
+                Object::Integer(0), Object::Integer(0),
+                Object::Integer(612), Object::Integer(792),
+            ]),
+        });
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => Object::Array(vec![Object::Reference(page_id)]),
+            "Count" => Object::Integer(1),
+        };
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        doc.save(path).unwrap();
+    }
+
+    #[test]
+    fn reimporting_a_trashed_pdf_restores_the_same_paper() {
+        // Review DS-09: import → trash → re-import the identical file used to
+        // answer "duplicate" while the paper stayed invisible in the trash.
+        let (lib, root) = temp_library();
+        let source_dir = std::env::temp_dir().join(format!("moonlight-reimport-{}", Uuid::new_v4()));
+        fs::create_dir_all(&source_dir).unwrap();
+        let source = source_dir.join("paper.pdf");
+        one_page_pdf(&source);
+        let path = source.to_string_lossy().to_string();
+
+        let first = lib.import_paths(vec![path.clone()]);
+        assert_eq!(first[0]["status"], json!("imported"), "{first:?}");
+        let paper_id = first[0]["paper_id"].as_str().unwrap().to_string();
+        lib.trash(&paper_id).unwrap();
+        assert_eq!(lib.list_papers("", None, None, false, None).unwrap().len(), 0);
+
+        let again = lib.import_paths(vec![path]);
+        assert_eq!(again[0]["status"], json!("imported"), "{again:?}");
+        assert_eq!(again[0]["restored"], json!(true), "{again:?}");
+        assert_eq!(again[0]["paper_id"].as_str(), Some(paper_id.as_str()), "the same record comes back");
+        let visible = lib.list_papers("", None, None, false, None).unwrap();
+        assert_eq!(visible.len(), 1, "the restored paper is visible in the library again");
+
+        drop(lib);
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(source_dir).unwrap();
     }
 
     #[test]
@@ -4009,5 +4113,61 @@ mod gateway_tests {
         let root = std::env::temp_dir().join(format!("moonlight-mcp-missing-{}", Uuid::new_v4()));
         assert!(Library::open_for_mcp(&root).is_err());
         assert!(!root.exists(), "read-only MCP must not create dirs/db/lock");
+    }
+
+    #[test]
+    fn bibtex_and_ris_exports_preserve_braces_and_abstract() {
+        let (lib, root) = temp_library();
+        lib.conn().execute(
+            "INSERT INTO papers(id,title,authors,year,venue,doi,abstract,imported_at,updated_at) VALUES('p','Result {A} & 100%','Ada Lovelace','2024','Venue','10.1000/x','First line.\nSecond line.',1,1)",
+            [],
+        ).unwrap();
+        let bib = lib.export(vec!["p".into()], "bibtex").unwrap();
+        assert!(bib.contains("\\{A\\}") && bib.contains("\\&") && bib.contains("\\%"), "escaping missing: {bib}");
+        let reparsed = crate::bibliography::parse_bibtex(&bib);
+        assert_eq!(reparsed.len(), 1, "{reparsed:?}");
+        let entry = reparsed[0].as_ref().unwrap();
+        assert_eq!(entry.title, "Result {A} & 100%", "round-trip must restore literal braces");
+        let ris = lib.export(vec!["p".into()], "ris").unwrap();
+        assert!(ris.contains("AB  - First line."), "{ris}");
+        assert!(ris.contains("      Second line."), "continuation must be indented: {ris}");
+        let ris_entries = crate::bibliography::parse_ris(&ris);
+        assert_eq!(ris_entries.len(), 1, "{ris_entries:?}");
+        assert!(ris_entries[0].as_ref().unwrap().abstract_text.contains("First line. Second line."), "{ris_entries:?}");
+        drop(lib);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancelled_queue_entries_do_not_block_new_translations() {
+        let (lib, root) = temp_library();
+        let fake_dir = std::env::temp_dir().join(format!("moonlight-babeldoc-{}", Uuid::new_v4()));
+        fs::create_dir_all(&fake_dir).unwrap();
+        let fake = fake_dir.join("babeldoc");
+        fs::write(&fake, "#!/bin/sh\necho 'babeldoc 0.6.2'\n").unwrap();
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let mut p=fs::metadata(&fake).unwrap().permissions(); p.set_mode(0o755); fs::set_permissions(&fake,p).unwrap(); }
+        lib.reload_gateway(&json!({"base_url":"http://127.0.0.1:1/v1","model":"m","api_key":"k","babeldoc":fake.to_string_lossy()})).unwrap();
+        lib.conn().execute("INSERT INTO papers(id,title,authors,imported_at,updated_at) VALUES('p','P','',0,0)",[]).unwrap();
+        lib.conn().execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,created_at) VALUES('v','p','source','h','files/x.pdf',1,1,0)",[]).unwrap();
+        // 32 jobs were queued and then cancelled (one paper each, because the
+        // schema allows only one active job per paper).
+        for index in 0..32 {
+            let paper = format!("q{index}");
+            lib.conn().execute("INSERT INTO papers(id,title,authors,imported_at,updated_at) VALUES(?, 'Q', '', 0, 0)", params![paper]).unwrap();
+            lib.conn().execute("INSERT INTO jobs(id,paper_id,status,created_at,updated_at) VALUES(?, ?, 'cancelled', 0, 0)", params![format!("cancelled-{index}"), paper]).unwrap();
+        }
+        let started = lib.start_translation("p", None, None, false).unwrap();
+        let job_id = started["job_id"].as_str().unwrap().to_string();
+        assert!(lib.get_job(&job_id).is_ok());
+        lib.cancel_job(&job_id).unwrap();
+        // A genuinely queued backlog still rejects new work.
+        lib.conn().execute("UPDATE jobs SET status='queued' WHERE id LIKE 'cancelled-%'",[]).unwrap();
+        assert_eq!(lib.conn().query_row("SELECT COUNT(*) FROM jobs WHERE status='queued'",[],|r|r.get::<_,i64>(0)).unwrap(), 32);
+        let error = lib.start_translation("p", None, None, false).unwrap_err().to_string();
+        assert!(error.contains("队列已满"), "{error}");
+        if let Some(gateway) = lib.gateway() { gateway.shutdown(); }
+        drop(lib);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(fake_dir).unwrap();
     }
 }

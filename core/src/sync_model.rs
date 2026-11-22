@@ -161,13 +161,16 @@ pub fn merge(base:&Value,local:&Value,remote:&Value,prefer_remote:bool)->(Value,
     unify_digest(&mut local_owned, &mut remote_owned);
     let mut conflicts=vec![];let value=walk(base,&local_owned,&remote_owned,"",prefer_remote,&mut conflicts);(value,conflicts)
 }
+fn scalar(value:&Value)->Result<SqlValue> {
+    match value {Value::Null=>Ok(SqlValue::Null),Value::String(s)=>Ok(SqlValue::Text(s.clone())),Value::Number(n)=>n.as_i64().map(SqlValue::Integer).or_else(||n.as_f64().map(SqlValue::Real)).ok_or_else(||anyhow!("invalid number")),_=>Err(anyhow!("invalid SQLite scalar"))}
+}
 fn upsert(conn:&Connection,table:&str,row:&Value)->Result<()> {
     let object=row.as_object().ok_or_else(||anyhow!("invalid {table} row"))?;
     let mut schema=conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let allowed=schema.query_map([],|r|r.get::<_,String>(1))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
     if object.is_empty() || object.keys().any(|key|!allowed.contains(key)) {return Err(anyhow!("unsupported {table} fields"));}
     let keys=object.keys().map(String::as_str).collect::<Vec<_>>();
-    let values=object.values().map(|v|match v {Value::Null=>Ok(SqlValue::Null),Value::String(s)=>Ok(SqlValue::Text(s.clone())),Value::Number(n)=>n.as_i64().map(SqlValue::Integer).or_else(||n.as_f64().map(SqlValue::Real)).ok_or_else(||anyhow!("invalid number")),_=>Err(anyhow!("invalid SQLite scalar"))}).collect::<Result<Vec<_>>>()?;
+    let values=object.values().map(scalar).collect::<Result<Vec<_>>>()?;
     let sql=format!("INSERT INTO {table}({}) VALUES({}) ON CONFLICT DO UPDATE SET {}",keys.join(","),vec!["?";keys.len()].join(","),keys.iter().map(|k|format!("{k}=excluded.{k}")).collect::<Vec<_>>().join(","));
     conn.execute(&sql,params_from_iter(values))?;Ok(())
 }
@@ -226,6 +229,20 @@ pub fn apply(conn:&Connection,key:&str,doc:&Value)->Result<()> {
         conn.execute("DELETE FROM papers WHERE id=?",[id])?;return Ok(());
     }
     upsert(conn,"papers",&doc["paper"])?;
+    // WIDE-05: `citation_identity_changed` resets the cached metrics after any
+    // doi/arxiv change. A sync document is a complete snapshot from a peer, so
+    // that local maintenance trigger must not erase the incoming citation data
+    // (which would then be exported back as a null overwrite). Restore the
+    // fields the peer sent; absent legacy fields are left to the trigger.
+    let paper=doc["paper"].as_object().ok_or_else(||anyhow!("invalid sync paper"))?;
+    let mut assignments=Vec::new();let mut values=Vec::new();
+    for column in ["citation_count","citation_source","citation_updated_at","citation_url"] {
+        if let Some(value)=paper.get(column) {assignments.push(format!("{column}=?"));values.push(scalar(value)?);}
+    }
+    if !assignments.is_empty() {
+        values.push(SqlValue::Text(id.to_string()));
+        conn.execute(&format!("UPDATE papers SET {} WHERE id=?",assignments.join(",")),params_from_iter(values))?;
+    }
     for table in ["paper_categories","paper_tags","zotero_items","zotero_files","annotations","chats","versions"] {conn.execute(&format!("DELETE FROM {table} WHERE paper_id=?"),[id])?;}
     for table in CHILDREN {for row in doc[*table].as_object().unwrap().values(){upsert(conn,table,row)?;}}
     for category in doc["categories"].as_object().unwrap().keys(){conn.execute("INSERT INTO paper_categories(paper_id,category_id) VALUES(?,?)",params![id,category])?;}
@@ -313,6 +330,34 @@ mod tests {
     }
 
     #[test] fn rejects_unsafe_paths() {for path in ["../library.db","files/../../outside",".sync/config","/tmp/x","files/C:\\x","files\\x"] {assert!(!safe_path(path));}assert!(safe_path("imports/zotero/a/file.pdf"));}
+    #[test] fn incoming_citation_metrics_survive_the_local_identity_trigger() {
+        // WIDE-05: applying a peer paper whose doi really changed runs the local
+        // `citation_identity_changed` trigger. The peer's citation columns must
+        // survive so the next export does not send a null overwrite back.
+        let root=std::env::temp_dir().join(format!("moonlight-sync-citations-{}",uuid::Uuid::new_v4()));
+        let lib=crate::library::Library::new(&root).unwrap();
+        lib.conn().execute("INSERT INTO papers(id,title,authors,imported_at,updated_at,doi,citation_count,citation_source,citation_updated_at,citation_url) VALUES('p','Paper','',0,0,'10.1000/old',5,'old-source',1,'https://old.example')",[]).unwrap();
+        let mut doc=load(&lib.conn(),"paper:p").unwrap();
+        doc["paper"]["doi"]=json!("10.1000/new");
+        doc["paper"]["citation_count"]=json!(123);
+        doc["paper"]["citation_source"]=json!("crossref");
+        doc["paper"]["citation_updated_at"]=json!(999);
+        doc["paper"]["citation_url"]=json!("https://example.test/citations");
+        {let conn=lib.conn();let tx=conn.unchecked_transaction().unwrap();apply(&tx,"paper:p",&doc).unwrap();tx.commit().unwrap();}
+        let reloaded=load(&lib.conn(),"paper:p").unwrap();
+        assert_eq!(reloaded["paper"]["doi"],json!("10.1000/new"));
+        assert_eq!(reloaded["paper"]["citation_count"],json!(123),"remote metric must not be reset");
+        assert_eq!(reloaded["paper"]["citation_source"],json!("crossref"));
+        assert_eq!(reloaded["paper"]["citation_updated_at"],json!(999));
+        assert_eq!(reloaded["paper"]["citation_url"],json!("https://example.test/citations"));
+        // A->B->A: the next merge/export sees no local difference and keeps the
+        // peer's value instead of publishing a null.
+        let(merged,conflicts)=merge(&doc,&reloaded,&doc,false);
+        assert!(conflicts.is_empty(),"{conflicts:?}");
+        assert_eq!(merged,doc);
+        assert_eq!(merge(&doc,&reloaded,&reloaded,false).1,Vec::<String>::new());
+        drop(lib);std::fs::remove_dir_all(root).unwrap();
+    }
     #[test] fn incoming_upserts_update_the_journal_without_unique_conflicts() {
         let root=std::env::temp_dir().join(format!("moonlight-sync-journal-{}",uuid::Uuid::new_v4()));
         let lib=crate::library::Library::new(&root).unwrap();

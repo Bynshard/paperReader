@@ -110,10 +110,27 @@ def cmd_translate(args: argparse.Namespace) -> int:
     return 0 if result["status"] == "completed" else 1
 
 
+def _strip_separator(argv: list[str]) -> list[str]:
+    """Drop one optional ``--`` separator before forwarding to a subcommand."""
+    return argv[1:] if argv[:1] == ["--"] else list(argv)
+
+
+def _forwarded_argv(argv: list[str], command: str) -> list[str] | None:
+    """Return the args meant for a pass-through subcommand, else ``None``.
+
+    Forwarding happens before the top-level parser sees the args: the top-level
+    parser only knows the subcommand names, so gateway flags such as
+    ``--provider`` must not be validated against it.
+    """
+    if not argv or argv[0] != command:
+        return None
+    return _strip_separator(argv[1:])
+
+
 def cmd_gateway(args: argparse.Namespace) -> int:
     from .gateway import main as gateway_main
 
-    return gateway_main(args.rest)
+    return gateway_main(_strip_separator(list(args.rest)))
 
 
 def cmd_sidecar(args: argparse.Namespace) -> int:
@@ -168,7 +185,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--extra-args", nargs=argparse.REMAINDER)
     p.set_defaults(func=cmd_translate)
 
-    p = sub.add_parser("gateway", help="run the local model gateway")
+    p = sub.add_parser("gateway", help="run the local model gateway (args are forwarded; use --help after 'gateway')")
     p.add_argument("rest", nargs=argparse.REMAINDER)
     p.set_defaults(func=cmd_gateway)
 
@@ -178,6 +195,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    forwarded = _forwarded_argv(argv, "gateway")
+    if forwarded is not None:
+        from .gateway import main as gateway_main
+
+        return int(gateway_main(forwarded) or 0)
     args = build_parser().parse_args(argv)
     return int(args.func(args) or 0)
 

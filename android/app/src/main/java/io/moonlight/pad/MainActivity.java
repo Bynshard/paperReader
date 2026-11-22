@@ -30,10 +30,12 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -55,6 +57,13 @@ import java.util.regex.Pattern;
  *    external app URL handler, so the download listener fetches the Blob,
  *    base64-encodes it through a small JS bridge and writes it to Downloads,
  *    reporting success only after the bytes are on disk.
+ *
+ * Exports used to be emitted as `data:` URLs (WIDE-17).  The anchor wrapper
+ * below rewrites those to `blob:` before the click so the write path is the
+ * same one as above, and the download listener still decodes a `data:` URL
+ * itself when one slips through (no `download` attribute, direct navigation).
+ * A `data:` URL is never handed to ACTION_VIEW: no external app owns the
+ * bytes, so that path reported success while nothing landed on disk.
  */
 public class MainActivity extends Activity {
     private static final String PREFS = "moonlight";
@@ -86,16 +95,44 @@ public class MainActivity extends Activity {
             "try{Object.defineProperty(c,'randomUUID',{value:makeId,configurable:true,writable:true});}catch(e){try{c.randomUUID=makeId;}catch(ignored){}}" +
             "}" +
             // The download listener cannot see the anchor's `download` attribute,
-            // so remember blob URL -> filename while the page still has it.
+            // so remember the filename while the page still has it.  A `data:`
+            // export is rewritten to an in-page Blob first: the native side can
+            // fetch a blob URL, and a multi-megabyte data URL never has to travel
+            // through the download listener (WIDE-17).  If the rewrite fails the
+            // native `data:` decoder still gets the click and the filename hint.
             "try{" +
             "var proto=window.HTMLAnchorElement&&HTMLAnchorElement.prototype;" +
             "if(proto&&!proto.__moonlightBlobClick){" +
             "var original=proto.click;" +
+            "var names=window.__moonlightBlobNames||(window.__moonlightBlobNames={});" +
+            "var remember=function(url,name){try{if(url&&name){names[url]=name;}}catch(e){}};" +
+            "var convert=function(anchor,name){" +
+            "try{" +
+            "fetch(anchor.href).then(function(response){return response.blob();}).then(function(blob){" +
+            "var url=URL.createObjectURL(blob);" +
+            "remember(url,name);" +
+            "var copy=document.createElement('a');" +
+            "copy.href=url;copy.download=name;copy.rel='noreferrer';copy.__moonlightConverted=true;" +
+            "(document.body||document.documentElement).appendChild(copy);" +
+            "copy.click();copy.remove();" +
+            "setTimeout(function(){try{URL.revokeObjectURL(url);}catch(e){}},30000);" +
+            "}).catch(function(){" +
+            "try{window." + DOWNLOAD_BRIDGE + ".dataName(name);}catch(e){}" +
+            "try{original.apply(anchor,[]);}catch(e){}" +
+            "});" +
+            "}catch(e){}" +
+            "};" +
             "proto.click=function(){" +
-            "try{if(this.href&&this.href.indexOf('blob:')===0&&this.download){window.__moonlightBlobNames=window.__moonlightBlobNames||{};window.__moonlightBlobNames[this.href]=this.download;}}" +
-            "catch(e){}" +
+            "try{" +
+            "var href=this.href||'';var name=this.download||'';" +
+            "if(name&&href.indexOf('blob:')===0){remember(href,name);}" +
+            "else if(name&&href.indexOf('data:')===0&&!this.__moonlightConverted){" +
+            "this.__moonlightConverted=true;convert(this,name);return;" +
+            "}" +
+            "}catch(e){}" +
             "return original.apply(this,arguments);" +
-            "};proto.__moonlightBlobClick=true;}" +
+            "};proto.__moonlightBlobClick=true;" +
+            "}" +
             "}catch(e){}" +
             "})();";
 
@@ -105,6 +142,11 @@ public class MainActivity extends Activity {
     private volatile String blobToken;
     private String pendingBlobName = "";
     private String pendingBlobMime = "application/octet-stream";
+    /** Filename hinted by the anchor wrapper when a `data:` click is not rewritten. */
+    private volatile String pendingDataName = "";
+    /** Dedupe key for one `data:` export seen by both hooks within a moment. */
+    private String lastDataSignature;
+    private long lastDataAt;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -170,6 +212,14 @@ public class MainActivity extends Activity {
                     }
                     return true;
                 }
+                if ("data".equals(scheme) || "blob".equals(scheme)) {
+                    // Self-contained export URLs have no external owner; keep
+                    // them in the app instead of firing ACTION_VIEW.
+                    String href = uri.toString();
+                    if ("data".equals(scheme)) downloadDataUrl(href, null, null);
+                    else downloadBlob(href, null, null);
+                    return true;
+                }
                 try {
                     startActivity(new Intent(Intent.ACTION_VIEW, uri));
                 } catch (Exception ignored) {
@@ -217,8 +267,16 @@ public class MainActivity extends Activity {
         });
 
         web.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
-            if (url != null && url.startsWith("blob:")) {
+            if (url == null) {
+                toast("当前系统无法下载该文件，请使用桌面端导出");
+                return;
+            }
+            if (url.startsWith("blob:")) {
                 downloadBlob(url, contentDisposition, mimeType);
+                return;
+            }
+            if (isDataUrl(url)) {
+                downloadDataUrl(url, contentDisposition, mimeType);
                 return;
             }
             try {
@@ -238,9 +296,20 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Restore crypto.randomUUID and blob-filename capture on a page. */
+    /** Restore crypto.randomUUID and export-filename capture on a page. */
     private void injectPolyfills(WebView view) {
         if (view != null) view.evaluateJavascript(POLYFILL_JS, null);
+    }
+
+    /** True when the export can be written; asks for permission otherwise. */
+    private boolean ensureStoragePermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return true;
+        if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED) {
+            return true;
+        }
+        toast("导出文件需要存储权限，请允许后重试");
+        requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQUEST_STORAGE);
+        return false;
     }
 
     /**
@@ -251,12 +320,7 @@ public class MainActivity extends Activity {
      * landed on disk.
      */
     private void downloadBlob(String url, String contentDisposition, String mimeType) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
-                && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
-            toast("导出文件需要存储权限，请允许后重试");
-            requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQUEST_STORAGE);
-            return;
-        }
+        if (!ensureStoragePermission()) return;
         pendingBlobMime = normalizeMime(mimeType);
         pendingBlobName = filenameFromDisposition(contentDisposition);
         String token = UUID.randomUUID().toString();
@@ -298,6 +362,149 @@ public class MainActivity extends Activity {
             String detail = message == null || message.isEmpty() ? "未知错误" : message;
             runOnUiThread(() -> toast("读取导出内容失败：" + detail));
         }
+
+        /**
+         * Remember the anchor filename seen for a `data:` click the page could
+         * not rewrite to a Blob; the download listener cannot read the
+         * `download` attribute itself.
+         */
+        @JavascriptInterface
+        public void dataName(String name) {
+            pendingDataName = name == null ? "" : name;
+        }
+    }
+
+    private static boolean isDataUrl(String url) {
+        return url != null && url.length() >= 5 && url.regionMatches(true, 0, "data:", 0, 5);
+    }
+
+    /**
+     * Write a `data:` export.  The page normally rewrites these to `blob:` at
+     * click time, but one can still arrive here (no `download` attribute,
+     * direct navigation, or a failed rewrite).  The payload is decoded in
+     * Java and written with the same on-disk path as a Blob export, so the
+     * success toast only appears after the bytes are stored.
+     */
+    private void downloadDataUrl(String url, String contentDisposition, String mimeType) {
+        if (url == null || !isDataUrl(url)) {
+            toast("当前系统无法下载该文件，请使用桌面端导出");
+            return;
+        }
+        if (!claimDataUrl(url)) return;
+        if (!ensureStoragePermission()) return;
+        final String hinted = pendingDataName;
+        pendingDataName = "";
+        final String dispositionName = filenameFromDisposition(contentDisposition);
+        final String fallbackMime = normalizeMime(mimeType);
+        toast("正在准备导出文件…");
+        new Thread(() -> {
+            try {
+                DataPayload payload = decodeDataUrl(url);
+                String mime = payload.mime.isEmpty() ? fallbackMime : payload.mime;
+                String suggested = dispositionName.isEmpty() ? hinted : dispositionName;
+                String name = sanitizeName(suggested, mime);
+                writeBlob(name, mime, payload.bytes);
+                runOnUiThread(() -> toast("导出完成：已保存到下载目录（" + name + "）"));
+            } catch (Exception error) {
+                String message = error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage();
+                runOnUiThread(() -> toast("保存导出文件失败：" + message));
+            }
+        }, "moonlight-data-export").start();
+    }
+
+    /**
+     * True for the first sighting of this `data:` URL in a short window.  The
+     * download listener and the navigation hook can both report one click;
+     * without this guard a single export could be written twice.
+     */
+    private synchronized boolean claimDataUrl(String url) {
+        long now = System.currentTimeMillis();
+        String signature = url.length() + ":" + url.hashCode();
+        if (signature.equals(lastDataSignature) && now - lastDataAt < 2000L) return false;
+        lastDataSignature = signature;
+        lastDataAt = now;
+        return true;
+    }
+
+    /** Decoded body of a `data:` URL. */
+    private static final class DataPayload {
+        final byte[] bytes;
+        final String mime;
+
+        DataPayload(byte[] bytes, String mime) {
+            this.bytes = bytes;
+            this.mime = mime;
+        }
+    }
+
+    /**
+     * Decode a `data:` URL (RFC 2397), both base64 and percent-encoded forms.
+     * The charset parameter is ignored because the payload bytes are written
+     * verbatim, which is exactly what the browser would have stored.
+     */
+    private static DataPayload decodeDataUrl(String url) throws IOException {
+        int comma = url.indexOf(',');
+        if (comma < 0) throw new IOException("data: 链接缺少内容");
+        String meta = url.substring(5, comma);
+        String payload = url.substring(comma + 1);
+        boolean base64 = false;
+        String mime = "";
+        for (String token : meta.split(";")) {
+            String value = token.trim();
+            if (value.isEmpty()) continue;
+            if ("base64".equalsIgnoreCase(value)) {
+                base64 = true;
+                continue;
+            }
+            if (value.indexOf('=') >= 0) continue; // charset=utf-8 and friends
+            if (mime.isEmpty() && value.indexOf('/') >= 0) mime = value.toLowerCase();
+        }
+        byte[] bytes = base64 ? decodeBase64Payload(payload) : percentDecode(payload);
+        return new DataPayload(bytes, mime);
+    }
+
+    private static byte[] decodeBase64Payload(String payload) throws IOException {
+        String encoded = payload.indexOf('%') >= 0
+                ? new String(percentDecode(payload), StandardCharsets.ISO_8859_1)
+                : payload;
+        StringBuilder clean = new StringBuilder(encoded.length());
+        for (int i = 0; i < encoded.length(); i++) {
+            char c = encoded.charAt(i);
+            if (!Character.isWhitespace(c)) clean.append(c);
+        }
+        String base64 = clean.toString();
+        try {
+            return Base64.decode(base64, Base64.DEFAULT);
+        } catch (IllegalArgumentException standard) {
+            try {
+                return Base64.decode(base64, Base64.URL_SAFE);
+            } catch (IllegalArgumentException fallback) {
+                throw new IOException("data: 链接的 base64 内容无法解码");
+            }
+        }
+    }
+
+    /** URL-decode to raw bytes; unescaped characters are encoded as UTF-8. */
+    private static byte[] percentDecode(String value) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(value.length());
+        int i = 0;
+        while (i < value.length()) {
+            char c = value.charAt(i);
+            if (c == '%' && i + 2 < value.length()) {
+                int high = Character.digit(value.charAt(i + 1), 16);
+                int low = Character.digit(value.charAt(i + 2), 16);
+                if (high >= 0 && low >= 0) {
+                    out.write((high << 4) | low);
+                    i += 3;
+                    continue;
+                }
+            }
+            int codePoint = value.codePointAt(i);
+            byte[] encoded = new String(Character.toChars(codePoint)).getBytes(StandardCharsets.UTF_8);
+            out.write(encoded, 0, encoded.length);
+            i += Character.charCount(codePoint);
+        }
+        return out.toByteArray();
     }
 
     /** Persist the bytes and only return after they are written. */

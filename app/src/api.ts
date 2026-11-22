@@ -213,23 +213,12 @@ export function createHttpBridge(): MoonlightBridge {
       await writable.close();
       return { saved: true as const, path: handle.name };
     }
-    // Android WebView cannot resolve a `blob:` URL outside this document, so
-    // embed the bytes in a data: URL there.  Desktop browsers keep the cheap
-    // blob: download path.
-    const userAgent = typeof navigator !== "undefined" ? navigator.userAgent : "";
-    const androidWebView = /Android/i.test(userAgent) && /;\s*wv[);]/i.test(userAgent);
-    let href: string;
-    if (androidWebView && typeof FileReader !== "undefined") {
-      href = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result ?? ""));
-        reader.onerror = () => reject(reader.error ?? new Error("无法读取导出内容"));
-        reader.readAsDataURL(blob);
-      });
-      if (!href.startsWith("data:")) throw new Error("导出内容生成失败，请重试");
-    } else {
-      href = URL.createObjectURL(blob);
-    }
+    // WIDE-17: always hand out a real `blob:` URL. The Android persistence
+    // bridge is built around blob: downloads (it fetches the object URL in the
+    // page and writes the bytes), while a `data:` URL fell through to an
+    // external ACTION_VIEW the app cannot save from. Blob URLs are also the
+    // only path desktop browsers use, so there is one protocol for every host.
+    const href = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = href;
     anchor.download = name;
@@ -238,8 +227,8 @@ export function createHttpBridge(): MoonlightBridge {
     anchor.click();
     anchor.remove();
     // Keep the URL alive long enough for the download manager (and the Android
-    // shell) to consume it; the old 1s revoke could race a real save dialog.
-    if (!androidWebView) setTimeout(() => URL.revokeObjectURL(href), 30_000);
+    // bridge) to consume it; the old 1s revoke could race a real save dialog.
+    setTimeout(() => URL.revokeObjectURL(href), 30_000);
     // One macrotask: the click has been dispatched before we report success.
     await sleep(0);
     return { saved: true as const, download: true as const };

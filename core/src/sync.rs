@@ -132,23 +132,64 @@ fn paths(root:&Path,folder:&Path,out:&mut Vec<String>)->Result<()> {
         if kind.is_dir(){paths(root,&entry.path(),out)?;}else if kind.is_file(){let name=entry.file_name().to_string_lossy().to_string();if name.starts_with(".sync-") && name.ends_with(".tmp"){continue;}out.push(entry.path().strip_prefix(root)?.to_string_lossy().replace('\\',"/"));}
     }Ok(())
 }
+fn copy_tree(source:&Path,dest:&Path)->Result<()> {
+    fs::create_dir_all(dest)?;
+    for entry in fs::read_dir(source)? {
+        let entry=entry?;let kind=entry.file_type()?;
+        if kind.is_symlink(){return Err(anyhow!("附件资源目录不能包含符号链接"));}
+        let target=dest.join(entry.file_name());
+        if kind.is_dir(){copy_tree(&entry.path(),&target)?;}
+        else if kind.is_file(){fs::copy(entry.path(),&target)?;}
+    }Ok(())
+}
 fn normalize_external(lib:&Library)->Result<()> {
     // A portable replica cannot point at another computer's absolute paths.
     // Copy linked attachments into the managed library before publishing.
-    let items={let conn=lib.conn();let mut stmt=conn.prepare("SELECT id,rel_path FROM versions WHERE rel_path LIKE '/%' OR substr(rel_path,2,1)=':' OR substr(rel_path,1,1)=char(92)")?;let items=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;items};
-    for (id,path) in items {
+    let items={let conn=lib.conn();let mut stmt=conn.prepare("SELECT id,rel_path,sha256,paper_id FROM versions WHERE rel_path LIKE '/%' OR substr(rel_path,2,1)=':' OR substr(rel_path,1,1)=char(92)")?;let items=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;items};
+    for (id,path,old_sha,paper_id) in items {
         check_cancel(lib)?;
         if Path::new(&path).is_absolute(){
             let source=Path::new(&path);let sha=sha256_file(source).with_context(||format!("外链 PDF 不可用：{path}"))?;let rel=format!("files/{sha}.pdf");
-            let dest=lib.root().join(&rel);if !dest.exists(){fs::copy(source,&dest)?;}
+            let dest=lib.root().join(&rel);
+            // Content addressing means the old managed file under a *different*
+            // hash can be stale; never trust its presence, verify its bytes.
+            if !dest.is_file() || sha256_file(&dest).ok().as_deref()!=Some(sha.as_str()) {
+                fs::create_dir_all(lib.root().join("files"))?;
+                let temporary=dest.with_file_name(format!(".sync-{}.tmp",Uuid::new_v4()));
+                fs::copy(source,&temporary)?;
+                if sha256_file(&temporary)?!=sha {let _=fs::remove_file(temporary);return Err(anyhow!("外链 PDF 在同步过程中发生变化，请重试"));}
+                #[cfg(windows)] if dest.exists(){fs::remove_file(&dest)?;}
+                fs::rename(temporary,&dest)?;
+            }
+            // WIDE-03: the version row and its page geometry describe the bytes
+            // that were imported. A linked file may have been edited since (new
+            // sha, byte length and page count), so rebind the row to the copy
+            // instead of only swapping its path.
+            let bytes=fs::metadata(&dest)?.len() as i64;
+            let pages=crate::pdfmeta::page_count(&dest).with_context(||format!("无法读取外链 PDF 页数：{path}"))?;
             let conn=lib.conn();let tx=conn.unchecked_transaction()?;
-            tx.execute("UPDATE versions SET rel_path=? WHERE id=? AND rel_path=?",params![rel,id,path])?;
+            tx.execute("UPDATE versions SET rel_path=?,sha256=?,bytes=?,pages=? WHERE id=? AND rel_path=?",params![rel,sha,bytes,pages,id,path])?;
+            if old_sha!=sha {
+                // Old text blocks and page maps cannot be trusted for new bytes.
+                tx.execute("DELETE FROM blocks WHERE paper_id=? AND version_id=?",params![paper_id,id])?;
+                tx.execute("UPDATE versions SET page_map=NULL WHERE id=?",params![id])?;
+                tx.execute("UPDATE papers SET digest_json=NULL,digest_version_id=NULL WHERE id=? AND digest_version_id=?",params![paper_id,id])?;
+            }
             tx.execute("UPDATE zotero_files SET rel_path=?,status='copied' WHERE version_id=? AND rel_path=?",params![rel,id,path])?;tx.commit()?;
         }else if !model::safe_path(&path){return Err(anyhow!("库中有无效 PDF 路径"));}
     }
     let items={let conn=lib.conn();let mut stmt=conn.prepare("SELECT id,rel_path FROM zotero_files WHERE rel_path LIKE '/%' OR substr(rel_path,2,1)=':' OR substr(rel_path,1,1)=char(92)")?;let items=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;items};
     for (id,path) in items {if Path::new(&path).is_absolute(){check_cancel(lib)?;let source=Path::new(&path);let sha=sha256_file(source).with_context(||format!("外链附件不可用：{path}"))?;let name=source.file_name().ok_or_else(||anyhow!("invalid linked attachment"))?;
-        let rel=PathBuf::from("files").join(&sha).join(name);let dest=lib.root().join(&rel);fs::create_dir_all(dest.parent().unwrap())?;if !dest.exists(){fs::copy(source,&dest)?;}
+        let rel=PathBuf::from("files").join(&sha).join(name);let dest=lib.root().join(&rel);fs::create_dir_all(dest.parent().unwrap())?;
+        if !dest.exists(){fs::copy(source,&dest)?;}
+        // WIDE-02: a Zotero HTML snapshot references its resources through a
+        // sibling `assets/` folder. Copying only the main file leaves the
+        // receiver with a broken document, so publish the whole storage folder.
+        if let Some(parent)=source.parent() {
+            if parent.join("assets").is_dir() {
+                copy_tree(parent,dest.parent().unwrap()).with_context(||format!("无法复制网页快照资源：{}",parent.display()))?;
+            }
+        }
         lib.conn().execute("UPDATE zotero_files SET rel_path=?,status='copied' WHERE id=? AND rel_path=?",params![rel.to_string_lossy().replace('\\',"/"),id,path])?;
     }}Ok(())
 }
@@ -173,6 +214,52 @@ fn materialize(root:&Path,path:&str,blob:&Path)->Result<()> {
     fs::copy(blob,&temporary)?;
     #[cfg(windows)] if dest.exists(){fs::remove_file(&dest)?;}
     fs::rename(temporary,dest)?;Ok(())
+}
+/// Paths still owned by a row. Managed files are content-addressed, so a file
+/// without a referencing row is an orphan: the paper it belonged to was merged
+/// as deleted on this device.
+fn referenced_files(conn:&Connection)->Result<BTreeSet<String>> {
+    let mut referenced=BTreeSet::new();
+    let mut stmt=conn.prepare("SELECT rel_path FROM versions UNION SELECT rel_path FROM zotero_files WHERE rel_path IS NOT NULL")?;
+    for rel in stmt.query_map([],|r|r.get::<_,String>(0))? {let rel=rel?;if model::safe_path(&rel){referenced.insert(rel);}}
+    Ok(referenced)
+}
+fn is_referenced(path:&str,referenced:&BTreeSet<String>)->bool {
+    referenced.iter().any(|reference| {
+        if reference==path {return true;}
+        // Resources of a managed snapshot live beside its main file, e.g.
+        // files/<sha>/snapshot.html + files/<sha>/assets/figure.png. Only a
+        // nested parent directory (not the bare `files` root) owns a subtree.
+        reference.rfind('/').is_some_and(|index| {
+            let directory=&reference[..index];
+            directory.contains('/') && path.len()>directory.len()+1 && path.starts_with(directory) && path.as_bytes().get(directory.len())==Some(&b'/')
+        })
+    })
+}
+/// WIDE-01: after the receiver applies deletion commits, remove managed blobs
+/// that no row references any more. Without this a deleted paper's PDF stays on
+/// disk on peers (and a fresh replica re-downloads it from historical commits
+/// only to delete the paper row). Only content this target knows from sync is
+/// reclaimed immediately; unrecorded files get a short grace period so a
+/// concurrently importing library never loses a PDF written but not yet linked.
+fn cleanup_orphans(lib:&Library,target:&str)->Result<Vec<String>> {
+    let (referenced,recorded)={let conn=lib.conn();
+        let referenced=referenced_files(&conn)?;
+        let mut stmt=conn.prepare("SELECT path FROM sync_blob_base WHERE target=?")?;
+        let recorded=stmt.query_map([target],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
+        (referenced,recorded)};
+    let mut removed=Vec::new();
+    for directory in ["files","derived"] {
+        let mut local=Vec::new();paths(lib.root(),&lib.root().join(directory),&mut local)?;
+        for path in local {
+            if is_referenced(&path,&referenced)||!model::safe_path(&path){continue;}
+            let full=checked_path(lib.root(),&path)?;
+            let young=fs::metadata(&full).ok().and_then(|meta|meta.modified().ok()).and_then(|time|time.elapsed().ok()).is_some_and(|age|age<Duration::from_secs(60));
+            if young && !recorded.contains(&path){continue;}
+            if fs::remove_file(&full).is_ok(){removed.push(path);}
+        }
+    }
+    Ok(removed)
 }
 fn pull_file(lib:&Library,p:&Profile,remote:&Remote,folder:&Path,id:&str,file:&File)->Result<()> {
     let blob=ensure_blob(lib,remote,folder,file)?;let target=p.target_id();let dest=checked_path(lib.root(),&file.path)?;
@@ -256,6 +343,9 @@ fn run(lib:&Library,p:&Profile)->Result<Value> {
         let Some(id)=ready else{return Err(anyhow!("远端提交依赖暂未完整，请稍后重试"))};
         let commit=commits.remove(&id).unwrap();pull_commit(lib,p,&remote,&folder,&id,&commit)?;pulled+=1;
     }
+    // WIDE-01: deletion commits remove the paper row but never the content the
+    // peer had already published. Reclaim managed blobs that lost their row.
+    phase(lib,"清理无引用的托管文件");let cleaned=cleanup_orphans(lib,&target)?;
     phase(lib,"准备本地变更");normalize_external(lib)?;check_cancel(lib)?;
     // A separate read transaction gives a coherent WAL view without copying
     // the DB or holding the UI connection's mutex throughout export.
@@ -311,7 +401,7 @@ fn run(lib:&Library,p:&Profile)->Result<Value> {
         publish(lib,p,&remote,&folder,&path)?;pushed=1;
     }
     lib.conn().execute("INSERT INTO sync_export_revision VALUES(?,?) ON CONFLICT(target) DO UPDATE SET value=excluded.value",params![target,revision])?;
-    Ok(json!({"pulled":pulled,"pushed":pushed,"changed_documents":count_changes,"uploaded_files":count_files,"metadata_scanned":metadata_scanned,"metadata_candidates":metadata_candidates}))
+    Ok(json!({"pulled":pulled,"pushed":pushed,"changed_documents":count_changes,"uploaded_files":count_files,"cleaned_files":cleaned.len(),"metadata_scanned":metadata_scanned,"metadata_candidates":metadata_candidates}))
 }
 
 pub fn conflicts(lib:&Library)->Result<Value> {
@@ -345,4 +435,156 @@ pub fn resolve(lib:&Library,id:&str,choice:&str)->Result<Value> {
     tx.execute("UPDATE sync_revision SET value=value+1 WHERE id=1",[])?;
     if !key.starts_with("file:"){tx.execute("INSERT OR REPLACE INTO sync_dirty SELECT ?,value FROM sync_revision WHERE id=1",[key])?;}
     tx.commit()?;Ok(json!({"ok":true}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(name:&str)->PathBuf {
+        let root=std::env::temp_dir().join(format!("moonlight-sync-{name}-{}",Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();root
+    }
+    /// A tiny valid PDF with `pages` blank pages, built with the same lopdf
+    /// version the library uses, so the test never needs a fixture file.
+    fn write_pdf(path:&Path,pages:usize) {
+        use lopdf::Object;
+        let mut doc=lopdf::Document::with_version("1.5");
+        let pages_id=doc.new_object_id();
+        let mut kids=vec![];
+        for _ in 0..pages {
+            let page_id=doc.add_object(lopdf::dictionary!{
+                "Type"=>"Page","Parent"=>pages_id,
+                "MediaBox"=>Object::Array(vec![Object::Integer(0),Object::Integer(0),Object::Integer(612),Object::Integer(792)])});
+            kids.push(Object::Reference(page_id));
+        }
+        doc.objects.insert(pages_id,Object::Dictionary(lopdf::dictionary!{
+            "Type"=>"Pages","Kids"=>Object::Array(kids),"Count"=>Object::Integer(pages as i64)}));
+        let catalog=doc.add_object(lopdf::dictionary!{"Type"=>"Catalog","Pages"=>Object::Reference(pages_id)});
+        doc.trailer.set("Root",Object::Reference(catalog));
+        doc.save(path).unwrap();
+    }
+
+    #[test] fn linked_pdf_conversion_rebinds_changed_hash_bytes_pages_and_geometry() {
+        // WIDE-03: converting a linked PDF must adopt the bytes that are on disk
+        // now (sha/bytes/pages), and its old text geometry must not survive.
+        let root=temp_root("linked-pdf");
+        let lib=Library::new(&root.join("sender")).unwrap();
+        let linked=root.join("zotero").join("linked.pdf");fs::create_dir_all(linked.parent().unwrap()).unwrap();
+        write_pdf(&linked,1);
+        let original_sha=sha256_file(&linked).unwrap();
+        {
+            let conn=lib.conn();
+            conn.execute("INSERT INTO papers(id,title,authors,imported_at,updated_at) VALUES('p','Linked','',0,0)",[]).unwrap();
+            conn.execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,lang,created_at,page_map) VALUES('v','p','source',?1,?2,1,1,'en',0,'[]')",params![original_sha,linked.to_string_lossy().to_string()]).unwrap();
+            conn.execute("INSERT INTO blocks(id,paper_id,version_id,page,block_index,kind,bbox,text) VALUES('b','p','v',0,0,'text','[]','old text')",[]).unwrap();
+        }
+        // The linked file is replaced in Zotero with a two-page revision.
+        write_pdf(&linked,2);
+        let changed_sha=sha256_file(&linked).unwrap();
+        assert_ne!(changed_sha,original_sha);
+        let bytes=fs::metadata(&linked).unwrap().len() as i64;
+        normalize_external(&lib).unwrap();
+        let (sha,rel,pages,stored,page_map):(String,String,i64,i64,Option<String>)=lib.conn().query_row("SELECT sha256,rel_path,pages,bytes,page_map FROM versions WHERE id='v'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap();
+        assert_eq!(sha,changed_sha);
+        assert_eq!(rel,format!("files/{changed_sha}.pdf"));
+        assert_eq!(pages,2,"page count must follow the edited source");
+        assert_eq!(stored,bytes);
+        assert_eq!(page_map,None,"stale page geometry must be dropped");
+        assert!(lib.root().join(&rel).is_file());
+        assert_eq!(lib.conn().query_row("SELECT COUNT(*) FROM blocks WHERE version_id='v'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        // The receiver applies the same document: hash, byte count and pages
+        // all match the managed blob (which sync pulls under `rel`).
+        let doc=model::load(&lib.conn(),"paper:p").unwrap();
+        let received=Library::new(&root.join("receiver")).unwrap();
+        {let conn=received.conn();let tx=conn.unchecked_transaction().unwrap();model::apply(&tx,"paper:p",&doc).unwrap();tx.commit().unwrap();}
+        let (rsha,rrel,rpages,rbytes):(String,String,i64,i64)=received.conn().query_row("SELECT sha256,rel_path,pages,bytes FROM versions WHERE id='v'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        assert_eq!((rsha,rrel,rpages,rbytes),(changed_sha.clone(),format!("files/{changed_sha}.pdf"),2,bytes));
+        drop(received);drop(lib);fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test] fn linked_html_snapshot_publishes_assets_and_the_receiver_gets_them() {
+        // WIDE-02: a Zotero HTML snapshot references `assets/*`; conversion must
+        // publish the whole storage folder, not just the entry HTML.
+        let root=temp_root("linked-html");
+        let lib=Library::new(&root.join("sender")).unwrap();
+        let storage=root.join("zotero").join("storage").join("SNAP0001");
+        fs::create_dir_all(storage.join("assets")).unwrap();
+        fs::write(storage.join("snapshot.html"),"<p>snapshot</p><img src=\"assets/figure.png\">").unwrap();
+        let figure=b"png-bytes".to_vec();
+        fs::write(storage.join("assets").join("figure.png"),&figure).unwrap();
+        let html=storage.join("snapshot.html");
+        let sha=sha256_file(&html).unwrap();
+        {
+            let conn=lib.conn();
+            conn.execute("INSERT INTO papers(id,title,authors,imported_at,updated_at) VALUES('p','Snapshot','',0,0)",[]).unwrap();
+            conn.execute("INSERT INTO zotero_files(id,paper_id,attachment_key,title,content_type,original_path,rel_path,version_id,status) VALUES('f','p','SNAP0001','snapshot','text/html',?1,?2,NULL,'linked')",params![html.to_string_lossy().to_string(),html.to_string_lossy().to_string()]).unwrap();
+        }
+        normalize_external(&lib).unwrap();
+        let (rel,status):(String,String)=lib.conn().query_row("SELECT rel_path,status FROM zotero_files WHERE id='f'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(status,"copied");
+        let expected=format!("files/{sha}/snapshot.html");
+        assert_eq!(rel,expected);
+        let asset=format!("files/{sha}/assets/figure.png");
+        assert!(lib.root().join(&rel).is_file());
+        assert_eq!(fs::read(lib.root().join(&asset)).unwrap(),figure);
+        // The commit's file list comes from this walk, so the receiver is asked
+        // for the resource as well as the HTML.
+        let mut listed=Vec::new();paths(lib.root(),&lib.root().join("files"),&mut listed).unwrap();
+        listed.sort();
+        assert!(listed.contains(&expected),"{listed:?}");
+        assert!(listed.contains(&asset),"{listed:?}");
+        // Receiver side: materialize what the sender listed and apply the doc.
+        let doc=model::load(&lib.conn(),"paper:p").unwrap();
+        let received=Library::new(&root.join("receiver")).unwrap();
+        for path in &listed {
+            let dest=received.root().join(path);fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            fs::copy(lib.root().join(path),dest).unwrap();
+        }
+        {let conn=received.conn();let tx=conn.unchecked_transaction().unwrap();model::apply(&tx,"paper:p",&doc).unwrap();tx.commit().unwrap();}
+        let received_rel:String=received.conn().query_row("SELECT rel_path FROM zotero_files WHERE id='f'",[],|r|r.get(0)).unwrap();
+        assert_eq!(received_rel,expected);
+        assert_eq!(fs::read(received.root().join(&asset)).unwrap(),figure,"receiver must have the snapshot resource");
+        drop(received);drop(lib);fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test] fn receiver_cleanup_removes_blobs_of_deleted_papers_but_keeps_referenced_files() {
+        // WIDE-01: a deletion commit removes the paper row; the managed blob is
+        // reclaimed on the receiving device, while files still owned by another
+        // paper (or by a snapshot's assets folder) stay.
+        let root=temp_root("orphans");
+        let lib=Library::new(&root.join("receiver")).unwrap();
+        let target="webdav|https://dav.example.test|";
+        fs::create_dir_all(lib.root().join("files").join("snap").join("assets")).unwrap();
+        fs::write(lib.root().join("files/orphan.pdf"),b"%PDF-orphan").unwrap();
+        fs::write(lib.root().join("files/shared.pdf"),b"%PDF-shared").unwrap();
+        fs::write(lib.root().join("files/snap/snapshot.html"),b"<p>x</p>").unwrap();
+        fs::write(lib.root().join("files/snap/assets/figure.png"),b"png").unwrap();
+        {
+            let conn=lib.conn();
+            for (paper,version,path) in [("p","vp","files/orphan.pdf"),("p","vp2","files/shared.pdf"),("q","vq","files/shared.pdf")] {
+                conn.execute("INSERT OR IGNORE INTO papers(id,title,authors,imported_at,updated_at) VALUES(?,'Paper','',0,0)",[paper]).unwrap();
+                conn.execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,created_at) VALUES(?1,?2,'source','sha',?3,1,1,0)",params![version,paper,path]).unwrap();
+            }
+            conn.execute("INSERT INTO zotero_files(id,paper_id,attachment_key,title,content_type,rel_path,status) VALUES('f','q','SNAP','snapshot','text/html','files/snap/snapshot.html','copied')",[]).unwrap();
+            for path in ["files/orphan.pdf","files/shared.pdf","files/snap/snapshot.html","files/snap/assets/figure.png"] {
+                conn.execute("INSERT INTO sync_blob_base(target,path,hash,bytes) VALUES(?1,?2,'hash',1)",params![target,path]).unwrap();
+            }
+        }
+        {let conn=lib.conn();let tx=conn.unchecked_transaction().unwrap();model::apply(&tx,"paper:p",&Value::Null).unwrap();tx.commit().unwrap();}
+        // Applying the metadata commit alone cannot know the library root; the
+        // receiver cleanup runs after the commit batch.
+        assert!(lib.root().join("files/orphan.pdf").is_file());
+        let removed=cleanup_orphans(&lib,target).unwrap();
+        assert_eq!(removed,vec!["files/orphan.pdf".to_string()]);
+        assert!(!lib.root().join("files/orphan.pdf").exists());
+        assert!(lib.root().join("files/shared.pdf").is_file(),"shared by paper q");
+        assert!(lib.root().join("files/snap/assets/figure.png").is_file(),"snapshot resource");
+        // An unrecorded file inside the grace window may be an in-flight import
+        // whose version row is not written yet; never delete it blind.
+        fs::write(lib.root().join("files/inflight.pdf"),b"%PDF-inflight").unwrap();
+        cleanup_orphans(&lib,target).unwrap();
+        assert!(lib.root().join("files/inflight.pdf").is_file());
+        drop(lib);fs::remove_dir_all(root).unwrap();
+    }
 }

@@ -208,14 +208,19 @@ fn has_encrypt_key(bytes: &[u8]) -> bool {
     })
 }
 
-fn inspect_local(path: &Path) -> Result<(PdfMeta, String)> {
+/// LOCAL-06: encrypted files and zero-page files are not importable.  They
+/// used to count as successful imports and then failed in the reader.
+///
+/// Review DS-10: scanning the raw bytes for the literal `/Encrypt` rejected
+/// perfectly readable PDFs that merely carried a custom key such as
+/// `/EncryptExample`.  Ask the parsed trailer first, then fall back to a
+/// *key-aware* byte scan for damaged files whose trailer never parsed.
+///
+/// WIDE-07: this is the single import gate shared by the local importer and the
+/// Zotero attachment migration, so an encrypted or empty attachment is refused
+/// before it can be copied or registered as a version.
+fn validated_document(path: &Path) -> Result<Document> {
     let doc = Document::load(path).map_err(|error| anyhow!("无法读取 PDF：{error}"))?;
-    // LOCAL-06: encrypted files and zero-page files are not importable.  They
-    // used to count as successful imports and then failed in the reader.
-    // Review DS-10: scanning the raw bytes for the literal `/Encrypt` rejected
-    // perfectly readable PDFs that merely carried a custom key such as
-    // `/EncryptExample`.  Ask the parsed trailer first, then fall back to a
-    // *key-aware* byte scan for damaged files whose trailer never parsed.
     let trailer_encrypted = doc.trailer.get(b"Encrypt").is_ok();
     let raw_encrypted = trailer_encrypted
         || std::fs::read(path)
@@ -227,10 +232,23 @@ fn inspect_local(path: &Path) -> Result<(PdfMeta, String)> {
     if doc.is_encrypted() || raw_encrypted {
         return Err(anyhow!("PDF 已加密或需要密码，请先解密并另存为普通 PDF 再导入"));
     }
-    let pages = doc.get_pages().len() as i64;
-    if pages <= 0 {
+    if doc.get_pages().is_empty() {
         return Err(anyhow!("PDF 没有任何可读取的页面"));
     }
+    Ok(doc)
+}
+
+/// Reusable import validation for callers that only need the page count.
+/// Returns the page count of a loadable, unencrypted, non-empty PDF; any error
+/// is user-readable and means "do not import or copy this file".
+pub fn validate_for_import(path: &Path) -> Result<i64> {
+    let doc = validated_document(path)?;
+    Ok(doc.get_pages().len() as i64)
+}
+
+fn inspect_local(path: &Path) -> Result<(PdfMeta, String)> {
+    let doc = validated_document(path)?;
+    let pages = doc.get_pages().len() as i64;
     let title_meta = info_string(&doc, b"Title");
     let author_meta = info_string(&doc, b"Author");
     let created = info_string(&doc, b"CreationDate").unwrap_or_default();

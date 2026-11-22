@@ -254,8 +254,11 @@ impl ContextData<'_> {
                 if is_pdf {pdf_count+=1;if first_pdf {first_pdf_sha=Some(sha.clone());first_pdf=false;}}
                 // ZOT-02: validate/decode the PDF BEFORE copying it into the
                 // managed directory, otherwise a corrupt file leaves an orphan.
+                // WIDE-07: use the same import gate as the local importer, so an
+                // encrypted/password-protected or zero-page attachment fails this
+                // item with a readable error instead of becoming a version.
                 if is_pdf {
-                    file.pages=Some(crate::pdfmeta::page_count(path).with_context(||format!("invalid PDF {}",path.display()))?);
+                    file.pages=Some(crate::pdfmeta::validate_for_import(path).with_context(||format!("无法导入 Zotero 附件 {}",path.display()))?);
                     file.bytes=Some(fs::metadata(path)?.len() as i64);
                     if self.annotations {file.annotations=self.prepare_annotations(a,path,&mut warnings)?;}
                 }
@@ -384,8 +387,37 @@ impl ContextData<'_> {
             tx.execute("INSERT OR IGNORE INTO paper_tags(paper_id,tag_id) SELECT ?,id FROM tags WHERE name=?",params![paper,name])?;
         }
         let mut ann_count=0usize;
+        // WIDE-08: attachments whose original Zotero storage file has since been
+        // removed are only "missing" if this library never managed a copy.
+        let mut missing=item.missing.clone();
         for f in &item.files {
             let file_id=self.file_id(item.library,&f.key);
+            if f.sha.is_none() {
+                // The prepare phase must stay lock-free, so the decision is made
+                // here, inside the write transaction: an earlier migration may
+                // already have copied this attachment.  Keep that row (status,
+                // rel_path and version) untouched rather than downgrading it to
+                // `missing`, and drop the matching missing-attachment report.
+                let previous:Option<(String,String,Option<String>,Option<String>)>=tx.query_row(
+                    "SELECT paper_id,status,rel_path,version_id FROM zotero_files WHERE id=?",
+                    [&file_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+                ).optional()?;
+                if let Some((previous_paper,status,rel_path,version_id))=previous {
+                    let managed=rel_path.as_deref().filter(|p|!p.is_empty()).map(|p|{
+                        let path=PathBuf::from(p);
+                        if path.is_absolute(){path}else{self.lib.root().join(path)}
+                    });
+                    let version_ok=match version_id.as_deref() {
+                        Some(id)=>tx.query_row("SELECT EXISTS(SELECT 1 FROM versions WHERE id=?)",[id],|r|r.get::<_,bool>(0))?,
+                        None=>true,
+                    };
+                    if previous_paper==paper && matches!(status.as_str(),"copied"|"linked")
+                        && managed.as_ref().is_some_and(|p|p.is_file()) && version_ok {
+                        missing.retain(|m|m["attachment"].as_str()!=Some(f.key.as_str()));
+                        continue;
+                    }
+                }
+            }
             let mut version=None;
             if let Some(sha)=&f.sha {
                 if f.is_pdf {
@@ -399,8 +431,11 @@ impl ContextData<'_> {
             }
             tx.execute("INSERT INTO zotero_files(id,paper_id,attachment_key,title,content_type,original_path,rel_path,version_id,status) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,rel_path=excluded.rel_path,version_id=excluded.version_id,status=excluded.status",params![file_id,paper,f.key,f.title,f.mime,f.raw,f.stored,version,f.status])?;
         }
+        // A managed copy kept from an earlier migration still makes this paper a
+        // PDF paper, even when this run could not see the original attachment.
+        let source_versions:i64=tx.query_row("SELECT COUNT(*) FROM versions WHERE paper_id=? AND kind='source'",[&paper],|r|r.get(0))?;
         tx.commit()?;
-        Ok(json!({"paper_id":paper,"status":if is_new {"imported"} else if mapped.is_some(){"updated"}else{"duplicate"},"without_pdf":item.without_pdf,"attachments":item.files.iter().filter(|f|f.sha.is_some()).count(),"annotations":ann_count,"missing_attachments":&item.missing,"warnings":&item.warnings}))
+        Ok(json!({"paper_id":paper,"status":if is_new {"imported"} else if mapped.is_some(){"updated"}else{"duplicate"},"without_pdf":item.without_pdf && source_versions==0,"attachments":item.files.iter().filter(|f|f.sha.is_some()).count(),"annotations":ann_count,"missing_attachments":missing,"warnings":&item.warnings}))
     }
 
     fn commit_annotations(&self,tx:&Connection,paper:&str,version:&str,annotations:&[PreparedAnnotation])->Result<usize> {
@@ -837,5 +872,100 @@ INSERT INTO itemAnnotations VALUES(3,2,1,'quoted text','a comment','#5fb236','{"
         drop(lib);
         drop(dir);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A zero-page PDF, written with the same library that validates it.
+    fn write_empty_pdf(path:&Path) {
+        use lopdf::Object;
+        let mut doc=lopdf::Document::with_version("1.5");
+        let pages_id=doc.new_object_id();
+        doc.objects.insert(pages_id,Object::Dictionary(lopdf::dictionary!{
+            "Type"=>"Pages","Kids"=>Object::Array(vec![]),"Count"=>Object::Integer(0)}));
+        let catalog_id=doc.add_object(lopdf::dictionary!{"Type"=>"Catalog","Pages"=>Object::Reference(pages_id)});
+        doc.trailer.set("Root",Object::Reference(catalog_id));
+        doc.save(path).unwrap();
+    }
+
+    /// WIDE-07: an encrypted/password-protected attachment and a zero-page
+    /// attachment must fail the migration instead of becoming a version, and
+    /// nothing may be copied into the managed library.
+    #[test]
+    fn encrypted_and_zero_page_zotero_attachments_are_rejected_before_copying() {
+        let _serial=serial();
+        let encrypted=Path::new(env!("CARGO_MANIFEST_DIR")).join("../samples/generated/encrypted.pdf");
+        assert!(encrypted.is_file(),"missing fixture {}",encrypted.display());
+        let cases=["encrypted","empty"];
+        for label in cases {
+            let root=temp("lib");let dir=temp("data");
+            zotero_fixture(&dir);
+            let stored=dir.join("storage/ATT1/paper.pdf");
+            if label=="encrypted" {fs::copy(&encrypted,&stored).unwrap();} else {write_empty_pdf(&stored);}
+            let lib=Library::new(&root).unwrap();
+            let report=import(&lib,&options(&dir)).unwrap();
+            assert_eq!(report["imported"],json!(0),"{label}: {report}");
+            assert_eq!(report["items"],json!(0),"a rejected attachment must fail its item: {label}: {report}");
+            let errors=report["errors"].as_array().unwrap();
+            assert_eq!(errors.len(),1,"{label}: {report}");
+            let message=errors[0]["error"].as_str().unwrap();
+            let expected=if label=="encrypted" {["加密","密码"]} else {["页面","Page"]};
+            assert!(expected.iter().any(|needle|message.contains(needle)),"{label}: {message}");
+            assert_eq!(report["attachments"],json!(0),"{label}: {report}");
+            {
+                let conn=lib.conn();
+                for table in ["papers","versions","zotero_files"] {
+                    let count:i64=conn.query_row(&format!("SELECT COUNT(*) FROM {table}"),[],|r|r.get(0)).unwrap();
+                    assert_eq!(count,0,"{label}: rejected attachment must not create a {table} row");
+                }
+            }
+            let copied=fs::read_dir(root.join("files")).map(|entries|entries.flatten().count()).unwrap_or(0);
+            assert_eq!(copied,0,"{label}: the bad PDF must never be copied into the library");
+            std::fs::remove_dir_all(&root).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// WIDE-08: once a migration has copied an attachment, deleting the original
+    /// Zotero storage file must not downgrade the managed copy to `missing` on
+    /// the next migration of the same record.
+    #[test]
+    fn reimport_after_zotero_source_deletion_keeps_the_copied_attachment() {
+        let _serial=serial();
+        let root=temp("lib");let dir=temp("data");
+        zotero_fixture(&dir);
+        let lib=Library::new(&root).unwrap();
+        let first=import(&lib,&options(&dir)).unwrap();
+        assert_eq!(first["attachments"],json!(1),"{first}");
+        assert_eq!(first["missing_attachments"].as_array().unwrap().len(),0,"{first}");
+        let paper=lib.conn().query_row("SELECT id FROM papers",[],|r|r.get::<_,String>(0)).unwrap();
+        let (file_id,rel,version):(String,String,String)=lib.conn().query_row(
+            "SELECT id,rel_path,version_id FROM zotero_files WHERE paper_id=?",[&paper],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        let managed=root.join(&rel);
+        assert!(managed.is_file(),"the managed copy must exist at {rel}");
+        // The user removed the original attachment from the Zotero storage.
+        fs::remove_file(dir.join("storage/ATT1/paper.pdf")).unwrap();
+        let second=import(&lib,&options(&dir)).unwrap();
+        assert_eq!(second["updated"],json!(1),"{second}");
+        assert_eq!(second["items"],json!(1),"{second}");
+        assert_eq!(second["errors"].as_array().unwrap().len(),0,"{second}");
+        assert_eq!(second["missing_attachments"].as_array().unwrap().len(),0,"a managed copy must not be reported missing: {second}");
+        assert_eq!(second["warnings"].as_array().unwrap().len(),0,"{second}");
+        assert_eq!(second["without_pdf"],json!(0),"the paper still has its managed PDF: {second}");
+        {
+            let conn=lib.conn();
+            let (status,stored_rel,stored_version,original):(String,String,String,String)=conn.query_row(
+                "SELECT status,rel_path,version_id,original_path FROM zotero_files WHERE id=?",[&file_id],
+                |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+            assert_eq!(status,"copied","the existing copied status must survive re-migration");
+            assert_eq!(stored_rel,rel);
+            assert_eq!(stored_version,version);
+            assert_eq!(original,"storage:paper.pdf","the archived original path is preserved");
+            let versions:i64=conn.query_row("SELECT COUNT(*) FROM versions WHERE id=? AND paper_id=?",params![version,&paper],|r|r.get(0)).unwrap();
+            assert_eq!(versions,1);
+        }
+        assert!(managed.is_file(),"the managed copy must still be on disk");
+        drop(lib);
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
