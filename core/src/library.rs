@@ -98,7 +98,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, appli
 "#;
 
 /// Bump whenever a migration in [`apply_migrations`] is added.
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 /// Upper bound for expanding a `--pages` selector into a page map.  A selector
 /// is user input (or an engine argument), so an absurd range like `1-99999999`
@@ -263,6 +263,21 @@ fn arxiv_base_id(value: &str) -> String {
         .map(|(base, _)| base)
         .unwrap_or(trimmed);
     base.trim().to_string()
+}
+
+/// Resolve an existing paper by arXiv base id (review DS-05).
+///
+/// The stored value may carry a version suffix, so an exact match or the same
+/// base followed by `v<digits>` is accepted.  A shorter numeric neighbour such
+/// as `2501.12345` must never match the base `2501.1234`.
+fn find_paper_by_arxiv(conn: &Connection, base: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM papers WHERE deleted_at IS NULL AND (lower(trim(arxiv))=lower(?) OR lower(trim(arxiv)) LIKE lower(?) || 'v%') ORDER BY imported_at LIMIT 1",
+            params![base, base],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 mod hex {
@@ -543,6 +558,20 @@ fn apply_migrations(conn: &Connection, from: i64) -> Result<()> {
         // strikeout).  Existing rows predate the selector, so they remain
         // classic highlights thanks to the NOT NULL default.
         ensure_column(conn, "annotations", "style", "TEXT NOT NULL DEFAULT 'highlight'")?;
+    }
+    if from < 10 {
+        // AI-03 follow-up (review DS-01): `digest_version_id` was added inside
+        // the `from < 4` block instead of a migration of its own.  A v1–v3
+        // library therefore gained the column while a v4–v9 one never did, so
+        // opening an upgraded library failed with `no such column:
+        // digest_version_id` and cross-device sync rejected the sender's paper
+        // rows as `unsupported papers fields` (the sender was created fresh and
+        // did have the column).
+        //
+        // Giving the column its own version step restores one identical schema
+        // for every library; `ensure_column` keeps the v1–v3 path idempotent
+        // because it already ran inside the `from < 4` block above.
+        ensure_column(conn, "papers", "digest_version_id", "TEXT")?;
     }
     Ok(())
 }
@@ -925,14 +954,10 @@ impl Library {
         }
         if existing.is_none() {
             if let Some(base) = meta.arxiv.as_deref().map(arxiv_base_id).filter(|value| !value.is_empty()) {
-                existing = self
-                    .conn()
-                    .query_row(
-                        "SELECT id FROM papers WHERE lower(trim(arxiv)) LIKE lower(?) || '%' AND deleted_at IS NULL ORDER BY imported_at LIMIT 1",
-                        params![base],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
+                // Review DS-05: a bare `LIKE base || '%'` made `2501.1234` match
+                // the unrelated `2501.12345`.  Only an exact id or the same id
+                // with a version suffix (`2501.1234v2`) may hit.
+                existing = find_paper_by_arxiv(&self.conn(), &base)?;
             }
         }
         if existing.is_none() {
@@ -3136,6 +3161,69 @@ mod gateway_tests {
         assert_eq!(version, SCHEMA_VERSION);
         let page_map: Option<String> = lib.conn().query_row("SELECT page_map FROM versions WHERE id='v5-version'", [], |r| r.get(0)).unwrap();
         assert!(page_map.is_none(), "existing versions stay full translations");
+        drop(lib);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn arxiv_lookup_does_not_match_a_shorter_numeric_neighbour() {
+        // Review DS-05: `2501.1234` must not resolve the unrelated `2501.12345`.
+        let (lib, root) = temp_library();
+        {
+            let conn = lib.conn();
+            conn.execute(
+                "INSERT INTO papers(id,title,authors,imported_at,updated_at,arxiv) VALUES('neighbour','Neighbour','A',1,1,'2501.12345')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO papers(id,title,authors,imported_at,updated_at,arxiv) VALUES('versioned','Versioned','A',2,2,'2501.1234v2')",
+                [],
+            )
+            .unwrap();
+        }
+        let lookup = |base: &str| find_paper_by_arxiv(&lib.conn(), base).unwrap();
+        assert_eq!(lookup("2501.1234").as_deref(), Some("versioned"), "base id resolves its own version");
+        assert_eq!(lookup("2501.12345").as_deref(), Some("neighbour"), "the longer id stays its own paper");
+        assert_eq!(lookup("2501.123"), None, "a shorter prefix resolves nothing");
+        assert_eq!(lookup("2501.1234v2").as_deref(), Some("versioned"), "an explicit version still resolves");
+        drop(lib);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn schema_upgrade_from_v9_restores_the_digest_version_column() {
+        // Review DS-01: `digest_version_id` used to be added inside the v4
+        // migration, so a genuine v4–v9 file never got it.  Rebuilding such a
+        // file must end with the column present and readable.
+        let root = std::env::temp_dir().join(format!("moonlight-schema-v9-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        {
+            let conn = Connection::open(root.join("library.db")).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.execute("INSERT INTO papers(id,title,authors,imported_at,updated_at,digest_json) VALUES('v9-paper','V9 Paper','A',3,3,'{}')", []).unwrap();
+            // Rewind the fixture into a real v9 library: the column did not
+            // exist yet and the highest recorded migration is 9.
+            conn.execute_batch(
+                "ALTER TABLE papers DROP COLUMN digest_version_id; DELETE FROM schema_migrations WHERE version>=10;",
+            )
+            .unwrap();
+            // A genuine v9 file records migration 9 (otherwise the opener treats
+            // it as v0 and replays every historical branch).
+            conn.execute("INSERT OR REPLACE INTO schema_migrations(version,applied_at) VALUES(9,1)", []).unwrap();
+            assert!(!column_exists(&conn, "papers", "digest_version_id").unwrap(), "fixture must start at v9");
+        }
+        let lib = Library::new(&root).unwrap();
+        assert!(column_exists(&lib.conn(), "papers", "digest_version_id").unwrap(), "v10 must add digest_version_id");
+        let version: i64 = lib.conn().query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        // The exact query the digest cache runs used to fail on such a library.
+        let (digest, digest_version): (Option<String>, Option<String>) = lib
+            .conn()
+            .query_row("SELECT digest_json,digest_version_id FROM papers WHERE id='v9-paper'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(digest.as_deref(), Some("{}"), "existing digest cache stays readable");
+        assert!(digest_version.is_none());
         drop(lib);
         fs::remove_dir_all(root).unwrap();
     }

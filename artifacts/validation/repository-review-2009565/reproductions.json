@@ -1,0 +1,817 @@
+{
+  "commit": "20095659687eb78da1ecb84e6d6023469284a183",
+  "baseline": "1ea5c0e34cd10ca067348f5ec2b59b7ede5546c1",
+  "priority_count": {
+    "P0": 6,
+    "P1": 11,
+    "P2": 1
+  },
+  "findings": {
+    "DS-01": {
+      "priority": "P0",
+      "status": "新回归，已复现"
+    },
+    "DS-02": {
+      "priority": "P0",
+      "status": "新回归，已复现"
+    },
+    "DS-03": {
+      "priority": "P0",
+      "status": "NOTE-07 残留，故障注入"
+    },
+    "DS-04": {
+      "priority": "P0",
+      "status": "ID-01 残留，已复现"
+    },
+    "DS-05": {
+      "priority": "P0",
+      "status": "新回归，已复现"
+    },
+    "DS-06": {
+      "priority": "P0",
+      "status": "BACKUP-01 修复引入，已复现"
+    },
+    "DS-07": {
+      "priority": "P1",
+      "status": "ID-02 残留，已复现"
+    },
+    "DS-08": {
+      "priority": "P1",
+      "status": "ID-03 残留，已复现"
+    },
+    "DS-09": {
+      "priority": "P1",
+      "status": "新回归，已复现"
+    },
+    "DS-10": {
+      "priority": "P1",
+      "status": "新回归，已复现"
+    },
+    "DS-11": {
+      "priority": "P1",
+      "status": "LIB-02 部分修复，已复现"
+    },
+    "DS-12": {
+      "priority": "P1",
+      "status": "READ-02 部分修复，已复现"
+    },
+    "DS-13": {
+      "priority": "P1",
+      "status": "SYNC-01 修复引入，已复现"
+    },
+    "DS-14": {
+      "priority": "P1",
+      "status": "AI-04 部分修复，已复现"
+    },
+    "DS-15": {
+      "priority": "P2",
+      "status": "LIB-03 残留，已复现"
+    },
+    "DS-16": {
+      "priority": "P1",
+      "status": "AI-03 部分修复，已复现"
+    },
+    "DS-17": {
+      "priority": "P1",
+      "status": "LOCAL-07 相邻路径，故障注入"
+    },
+    "DS-18": {
+      "priority": "P1",
+      "status": "另发现，已复现"
+    }
+  },
+  "passed": {
+    "frontend": 319,
+    "node": 111,
+    "rust": 195,
+    "rust_ignored": 4,
+    "zotero_local_and_cloud_tests": 15,
+    "reliability": 8,
+    "fault_regressions": 6,
+    "production_renderer_build": true,
+    "rust_release_build": true,
+    "linux_archive_sha256": true
+  },
+  "observations": {
+    "legacy_library_and_core_import": {
+      "upgrade": {
+        "paper_still_opens": "Different Snapshot A",
+        "schema": 9,
+        "has_digest_column": false,
+        "digest": {
+          "ok": false,
+          "error": "no such column: digest_version_id in SELECT digest_json,digest_version_id FROM papers WHERE id=? at offset 19"
+        }
+      },
+      "reimport_trash": {
+        "status": "duplicate",
+        "still_deleted": true,
+        "notes": "Note survives reimport",
+        "active": 0
+      },
+      "arxiv_prefix": {
+        "long": {
+          "pages": 1,
+          "paper_id": "5ab91380-d79c-465b-8797-d9a10fdf175d",
+          "sha256": "a0ff115ef7be1fda8d4be85aa6d1d97fb1f09b652631c5d5bb43229b26940e4d",
+          "status": "imported",
+          "title": "Long arXiv Fixture",
+          "version_id": "27cbb6ea-5137-4b33-9789-a7c92949ec81"
+        },
+        "short": {
+          "attached": true,
+          "pages": 1,
+          "paper_id": "5ab91380-d79c-465b-8797-d9a10fdf175d",
+          "sha256": "61dd6c6b9e7583648cb0f72972f61a6e08f474d146d31bdb3ba3d64f60e80a7f",
+          "status": "imported",
+          "title": "Short arXiv Fixture",
+          "version_id": "e34ef5ff-414c-4458-ae33-f96f8d1eab77"
+        },
+        "row_arxiv": "2501.12345",
+        "versions": 2
+      },
+      "unprotected_encrypt_text": {
+        "file": {
+          "pages": 1,
+          "requires_password": false,
+          "text": "This is an unprotected PDF with a benign custom key."
+        },
+        "import": {
+          "error": "PDF 已加密或需要密码，请先解密并另存为普通 PDF 再导入",
+          "path": "<temporary-fixture>/literal-encrypt.pdf",
+          "status": "failed"
+        }
+      },
+      "bib_same_title_different_doi": {
+        "duplicates": 0,
+        "errors": [],
+        "failed": 0,
+        "imported": 2
+      },
+      "prior_pdf_cases": {
+        "ValidUpper.PDF": "imported",
+        "encrypted.pdf": "failed",
+        "no-pages.pdf": "failed",
+        "reference-doi.pdf": "imported"
+      },
+      "folder_case_collision": {
+        "move": {
+          "ok": false,
+          "error": "同一目录下已有这个名称"
+        },
+        "delete": {
+          "ok": true,
+          "result": {
+            "deleted": "acc3cfba-28e3-4fcf-95eb-970cfdb8b081",
+            "ok": true,
+            "papers_unassigned": 0,
+            "parent_id": null,
+            "reparented": 1
+          }
+        },
+        "root_names": [
+          "Case Collision",
+          "case collision"
+        ]
+      },
+      "backup_snapshots": {
+        "expected": [
+          {
+            "key": "SNAP0001",
+            "resource": "resource"
+          },
+          {
+            "key": "SNAP0002",
+            "resource": "second-resource"
+          }
+        ],
+        "restored": [
+          {
+            "key": "SNAP0001",
+            "resource": "second-resource"
+          },
+          {
+            "key": "SNAP0002",
+            "resource": "second-resource"
+          }
+        ],
+        "restore_succeeded": true
+      }
+    },
+    "network_identifier_stubs": {
+      "same_doi_distinct_pdfs": {
+        "first": "imported",
+        "second": "imported",
+        "distinct": true,
+        "count": 2,
+        "stored_dois": [
+          "10.1234/fixture",
+          "10.1234/fixture"
+        ]
+      },
+      "duplicate_metadata": {
+        "status": "duplicate",
+        "doiAfter": null,
+        "responseDoi": "10.1234/fixture",
+        "fieldsFilled": false
+      },
+      "link_fallback": {
+        "success": true,
+        "urls": [
+          "https://api.crossref.org/works/10.1234%2Ffixture",
+          "https://publisher.invalid/first.pdf",
+          "https://publisher.invalid/second.pdf"
+        ]
+      },
+      "pdf_doi_wrong": {
+        "embedded_doi": "10.9876/wrong",
+        "saved_doi": "10.1234/fixture",
+        "bound_wrong_bytes": true,
+        "reported_status": "imported"
+      },
+      "same_arxiv_two_versions": {
+        "distinct": true,
+        "stored": [
+          "2501.12345",
+          "2501.12345"
+        ]
+      },
+      "different_title": {
+        "result": {
+          "status": "imported",
+          "paper_id": "502427a8-b319-4158-84c1-be5e76f599ff",
+          "title": "Identical Article Title",
+          "source": "doi",
+          "metadata_filled": true,
+          "metadata_only": true,
+          "warning": "没有可安全绑定的开放 PDF（下载到的文件与题录不一致），仅导入了题录；可在浏览器下载 PDF 后拖入导入"
+        },
+        "active": 1,
+        "trash": 1
+      }
+    },
+    "existing_pdf_altered_and_backed_up": {
+      "reimport_status": "duplicate",
+      "original_sha": "7c5ad8c0af93ef5e7c1cee6311c4d9605f8040389c54d4c8b064f388daa5f068",
+      "managed_sha_after_reimport": "dcb69733b5bb9859d66117acca06409763c83c08053b6b2c72c503f1a8e02f9c",
+      "backup_restore_completed": true,
+      "restored_bytes_match_original": false,
+      "restored_bytes_match_replacement": true
+    },
+    "new_and_upgraded_peers_with_same_executable": {
+      "fresh_paper_id": "cb48394d-5954-4910-abc3-79f61674c366",
+      "upgraded_peer_sync": {
+        "error": "{'configured': True, 'conflicts': 0, 'error': 'unsupported papers fields', 'finished_at': 1795317985273, 'id': 'c99fe4cb-181c-4266-8459-3c6a2b7476d9', 'phase': '合并论文和笔记', 'running': False, 'started_at': 1795317984835, 'status': 'failed'}",
+        "status": {
+          "configured": true,
+          "conflicts": 0,
+          "error": "unsupported papers fields",
+          "finished_at": 1795317985273,
+          "id": "c99fe4cb-181c-4266-8459-3c6a2b7476d9",
+          "phase": "合并论文和笔记",
+          "running": false,
+          "started_at": 1795317984835,
+          "status": "failed"
+        }
+      },
+      "papers_after": 0
+    },
+    "restore_replays_obsolete_changes": {
+      "notes_after": "Latest published note",
+      "conflicts_before": 0,
+      "new_conflicts": [
+        {
+          "paths": [
+            "/paper"
+          ],
+          "remote_notes": "Previously published note"
+        }
+      ],
+      "sync": "completed",
+      "pulled": 2
+    },
+    "restore_redownloads_conflict_attachment": {
+      "file_conflict_visible_after_restore": true,
+      "resync": "completed",
+      "resync_pull_count": 2,
+      "can_resolve_remote_after_restore": true,
+      "error_kind": null,
+      "original_library_can_select_remote": true,
+      "remaining_conflicts": 1
+    },
+    "renderer_and_lan_paths": {
+      "results": [
+        {
+          "name": "LAN HTTP library, native SQL imports and attachment merge",
+          "versions": [
+            {
+              "kind": "source",
+              "pages": 8,
+              "pageMap": null
+            },
+            {
+              "kind": "source",
+              "pages": 3,
+              "pageMap": null
+            },
+            {
+              "kind": "translated",
+              "pages": 3,
+              "pageMap": [
+                3,
+                4,
+                5
+              ]
+            }
+          ]
+        },
+        {
+          "name": "library full-text hit in supplementary attachment",
+          "backendHitIsSupplement": true,
+          "readerDisplaysPrimary": true,
+          "findStatus": "无匹配"
+        },
+        {
+          "name": "partial translation changes source page on mode switch",
+          "before": "5",
+          "after": "4",
+          "persisted": 4
+        },
+        {
+          "name": "full-document find count",
+          "actualMatches": 30,
+          "displayed": "1/30"
+        },
+        {
+          "name": "rotated rectangular annotation is saved at different coordinates",
+          "error": "locator.click: Timeout 6500ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('.workspace-pane:not([hidden]) .reader').getByRole('button', { name: '保存批注', exact: true })\u001b[22m\n"
+        },
+        {
+          "name": "tablet portrait available controls and desktop-only actions",
+          "importVisible": false,
+          "importMessage": [],
+          "viewport": 917,
+          "toolbarHeight": 163,
+          "sheetHeight": 665.59375,
+          "toolbarWidth": 917,
+          "toolbarScrollWidth": 917,
+          "controls": []
+        },
+        {
+          "name": "LAN HTTP at insecure origin: pressing Send in AI reader",
+          "secureContext": false,
+          "uuid": "undefined",
+          "explanationRequests": 1
+        },
+        {
+          "name": "out-of-order writes overwrite saved paper notes",
+          "error": "locator.waitFor: Timeout 6500ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('.workspace-pane:not([hidden]) .reader').getByRole('status').filter({ hasText: '已保存' }) to be visible\u001b[22m\n"
+        },
+        {
+          "name": "keyboard Delete with selected and inspected papers",
+          "error": "locator.textContent: Timeout 6500ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('.paper-row[data-paper-id=\"6aedd542-20bc-4cf8-b7c8-73946c49c098\"]').locator('.paper-title')\u001b[22m\n"
+        },
+        {
+          "name": "unpaired browser first screen",
+          "feedback": "加载失败：平板端尚未配对：请用桌面端显示的带 token 链接重新打开",
+          "buttons": [
+            "全部论文…",
+            "星标",
+            "未读",
+            "回收站",
+            "新建 / 管理",
+            "管理",
+            "任务中心",
+            "设置与状态",
+            "",
+            "",
+            "显示列",
+            "全部",
+            "未读",
+            "在读",
+            "已读",
+            "已有译文",
+            "星标",
+            "上一页",
+            "下一页"
+          ]
+        },
+        {
+          "name": "real Electron preload, native chooser import and PDF protocol",
+          "topLevel": "file",
+          "pdfProtocol": "moonlight-pdf"
+        },
+        {
+          "name": "offline OCR in real Electron renderer",
+          "error": "locator.dblclick: Timeout 10000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('.paper-title').filter({ hasText: /scanned/i }).first()\u001b[22m\n"
+        }
+      ],
+      "errors": []
+    },
+    "electron_ocr_note_and_export": [
+      {
+        "name": "partial translation visible but current-page OCR uses source numbering",
+        "sourcePageDisplayed": "5",
+        "physicalTranslationPage": 2,
+        "toast": "原文第 5 页 OCR 已完成"
+      },
+      {
+        "name": "export annotated PDF while viewing translated PDF produces source PDF",
+        "selectedMode": "translated",
+        "translationPages": 3,
+        "exported": {
+          "pages": 3,
+          "title": "Fixture Translation",
+          "firstLine": "Fixture Translation - physical page 1"
+        },
+        "toast": "带批注 PDF 已另存为：<temporary-fixture>/annotated-output.pdf（0 条批注）"
+      },
+      {
+        "name": "page thumbnail from source persists after source attachment switch",
+        "error": "locator.waitFor: Timeout 8500ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('.workspace-pane:not([hidden]) .reader').getByLabel('阅读导航', { exact: true }).getByRole('img', { name: '第 1 页缩略图', exact: true }) to be visible\u001b[22m\n"
+      },
+      {
+        "name": "unrelated favorite update during a pending note draft",
+        "favorite": true,
+        "noteFieldAfter": "Previously saved draft",
+        "notesDatabase": "Previously saved draft",
+        "warning": "笔记已在其他窗口更新，已重新载入最新版本"
+      },
+      {
+        "name": "dirty note when quitting the whole app",
+        "attempted": "New paragraph before immediate app close",
+        "persisted": "New paragraph before immediate app close"
+      }
+    ],
+    "app_shutdown_with_two_notes": {
+      "open_reader_tabs": 2,
+      "artificial_save_delay_ms": 950,
+      "status_before": "保存中…",
+      "shutdown_ms": 87,
+      "persisted_note": "previously stored"
+    },
+    "partial_sse_and_cancel": {
+      "headers": {
+        "cancelled": {
+          "cancelled": true,
+          "ok": true
+        },
+        "settled_within_1200ms": false,
+        "reply_ok": false,
+        "error": "已停止生成",
+        "stored_messages": 0
+      },
+      "silent": {
+        "cancelled": {
+          "cancelled": true,
+          "ok": true
+        },
+        "settled_within_1200ms": true,
+        "reply_ok": false,
+        "error": "已停止生成",
+        "stored_messages": 0
+      },
+      "partial": {
+        "cancelled": null,
+        "settled_within_1200ms": true,
+        "reply_ok": false,
+        "error": "模型流式响应未正常结束（缺少结束标记），本轮回答未保存，请重试",
+        "stored_messages": 0
+      }
+    },
+    "rust_export_digest_retrieval_and_sync": {
+      "export_styles": {
+        "styles_saved": {
+          "underline": "underline",
+          "strikeout": "strikeout",
+          "highlight": "highlight"
+        },
+        "legacy_visible_in_api": true,
+        "exported_count": 4,
+        "legacy_exported": true,
+        "cropbox_expected_top_left": [
+          54.6,
+          106.0
+        ],
+        "cropbox_actual_top_left": [
+          54.600006103515625,
+          106.0
+        ]
+      },
+      "partial_export": {
+        "stored_annotations": 3,
+        "export_ok": true,
+        "reported_count": 3,
+        "pdf_annotations_per_page": [
+          1,
+          1,
+          1
+        ]
+      },
+      "translation_accepts_wrong_pages": {
+        "status": "completed",
+        "pdf_page_count": 8,
+        "page_map": null,
+        "mapped_as_original_page": 4,
+        "what_the_first_view_actually_contains": "Original document marker for physical PDF page 1.",
+        "fourth_pdf_page_indexing": "ok"
+      },
+      "stale_digest": {
+        "first_generated_from": "supplement",
+        "second_requested": "main document",
+        "second_returns_main": true,
+        "reader_before_new_request_gets_supplement": true,
+        "same_exact_response": false,
+        "model_calls_total": 2
+      },
+      "missing_reimport": {
+        "reimport_status": "imported",
+        "still_missing": false,
+        "paper_record_still_exists": "Healthy PDF",
+        "backup_can_be_created": true
+      },
+      "translated_attachment_retrieval": {
+        "main_before_translation": {
+          "pages": [
+            1,
+            2,
+            4,
+            6,
+            8,
+            10,
+            12,
+            14
+          ],
+          "hits": 0
+        },
+        "main_after_indexing_supplement_translation": {
+          "pages": [
+            1,
+            2,
+            4,
+            6,
+            8,
+            10,
+            12,
+            14
+          ],
+          "hits": 0,
+          "sample": "Alpine unrelated model document marker for physical PDF page 1."
+        },
+        "supplement": {
+          "pages": [
+            12
+          ],
+          "hits": 1
+        }
+      },
+      "taxonomy_sync": {
+        "source": {
+          "parent_present": false,
+          "child_parent": null,
+          "tags": [
+            "RenamedTag"
+          ],
+          "paper_tags": [
+            "RenamedTag"
+          ],
+          "paper_categories": []
+        },
+        "receiver": {
+          "parent_present": false,
+          "child_parent": null,
+          "tags": [
+            "RenamedTag"
+          ],
+          "paper_tags": [
+            "RenamedTag"
+          ],
+          "paper_categories": []
+        },
+        "push_status": "completed",
+        "pull_status": "completed"
+      }
+    },
+    "zotero_api_matrix_mcp_and_python": {
+      "zotero_legacy_pdf_dropped": {
+        "bib": {
+          "duplicates": 0,
+          "errors": [],
+          "failed": 0,
+          "imported": 1
+        },
+        "report": {
+          "errors": [],
+          "imported": 1,
+          "items": 1,
+          "source": "local_api",
+          "without_pdf": 0
+        },
+        "versions": 1,
+        "requests": [
+          "/zotero/items?format=json&limit=100&start=0",
+          "/zotero/items/PAPERONLY/children?format=json",
+          "/zotero/items/CHECK311/file"
+        ],
+        "temp_copies": []
+      },
+      "matrix_contract": {
+        "expected_page": 1,
+        "response": {
+          "dimensions": [
+            "请比较这些研究在训练阶段的数据选择、标注质量、计算成本、实际显存占用、部署路径以及最后的跨领域泛化结果，并说明各自的失败案例"
+          ],
+          "rows": [
+            {
+              "cells": {
+                "请比较这些研究在训练阶段的数据选择、标注质量、计算成本、实际显存占用、部署路径以及最后的跨领域泛化结果，并说明各自的失败案例": {
+                  "page": 1,
+                  "text": "The benchmark improved",
+                  "version_id": "4df7f5fb-2fac-4d86-8185-a4d21ca95806"
+                }
+              },
+              "paper_id": "eb2a6b8d-2768-4675-900f-c3b6b4c3e738",
+              "title": "Different Snapshot A"
+            },
+            {
+              "cells": {
+                "请比较这些研究在训练阶段的数据选择、标注质量、计算成本、实际显存占用、部署路径以及最后的跨领域泛化结果，并说明各自的失败案例": {
+                  "text": "Hypothetical second answer"
+                }
+              },
+              "paper_id": "5fd45a76-84ef-4769-9d0d-905ea79be5fb",
+              "title": "Different Snapshot B"
+            }
+          ]
+        },
+        "question_len": 62,
+        "full_question_sent": true,
+        "truncated_question_sent": true
+      },
+      "mcp_seeded_matches": 1,
+      "mcp_search_beyond_limit": {
+        "content": [
+          {
+            "text": "{\"items\":[{\"bbox\":[],\"block_id\":\"bulk-20000\",\"block_index\":20010,\"page\":1,\"page_index\":0,\"paper_id\":\"eb2a6b8d-2768-4675-900f-c3b6b4c3e738\",\"score\":1.0,\"text\":\"lateronlyuniqueproof\"}],\"note\":\"page 为 1-based 页码；text 为命中段落附近的原文摘录。\",\"paper_id\":\"eb2a6b8d-2768-4675-900f-c3b6b4c3e738\",\"query\":\"lateronlyuniqueproof\",\"version_id\":\"4df7f5fb-2fac-4d86-8185-a4d21ca95806\"}",
+            "type": "text"
+          }
+        ],
+        "isError": false
+      },
+      "python_backend": {
+        "returncode": 0,
+        "methods": [
+          "ping",
+          "save_paper",
+          "set_reading_position",
+          "list_jobs",
+          "synthesis_matrix"
+        ],
+        "messages": [
+          {
+            "protocol": 1,
+            "event": "ready",
+            "version": "0.1.0",
+            "root": "<temporary-fixture>/python"
+          },
+          {
+            "protocol": 1,
+            "id": 0,
+            "ok": true,
+            "result": {
+              "pong": true,
+              "version": "0.1.0",
+              "backend": "python",
+              "unsupported": [
+                "ai_cancel",
+                "ai_clear",
+                "ai_delete",
+                "ai_digest",
+                "ai_history",
+                "ai_preview",
+                "ai_save",
+                "append_note",
+                "bulk_assign",
+                "bulk_purge",
+                "bulk_restore",
+                "bulk_set_status",
+                "bulk_trash",
+                "bulk_unassign",
+                "claim_verify",
+                "document_text_status",
+                "empty_trash",
+                "folder_delete",
+                "folder_merge",
+                "folder_move",
+                "import_bibliography",
+                "list_duplicates",
+                "list_glossary",
+                "merge_papers",
+                "organize_plan",
+                "refresh_citations",
+                "refresh_metadata",
+                "save_category",
+                "save_glossary",
+                "set_short_note",
+                "sync_cancel",
+                "sync_conflicts",
+                "sync_resolve",
+                "sync_start",
+                "sync_status",
+                "sync_test",
+                "synthesis_matrix",
+                "tag_delete",
+                "tag_rename",
+                "tag_set_color",
+                "zotero_api_import",
+                "zotero_files",
+                "zotero_import",
+                "zotero_probe"
+              ]
+            }
+          },
+          {
+            "protocol": 1,
+            "id": 1,
+            "ok": false,
+            "error": "ValueError: paper_id required"
+          },
+          {
+            "protocol": 1,
+            "id": 2,
+            "ok": false,
+            "error": "KeyError: 'paper_id'"
+          },
+          {
+            "protocol": 1,
+            "id": 3,
+            "ok": true,
+            "result": []
+          },
+          {
+            "protocol": 1,
+            "id": 4,
+            "ok": false,
+            "error": "UnsupportedBackendError: synthesis_matrix 仅由 Rust 核心后端提供，当前 Python 回退后端不支持；请使用完整安装包，或恢复 core/target/release/moonlight-core 后重启"
+          }
+        ]
+      }
+    },
+    "real_babeldoc_0_6_2_reused_isolated_engine_cache": {
+      "job_status": "completed",
+      "error": null,
+      "local_model_calls": 0,
+      "selector": "3-4",
+      "page_map": null,
+      "pdf_pages": 15,
+      "pages_text": [
+        "Provided proper attribution is provided, Google hereby grants permission to",
+        "1",
+        "这是用于验证页码的本地替身译文，不代表翻译质量。",
+        "这是用于验证页码的本地替身译文。",
+        "output values. These are concatenated and once again projected, resulting in the final values, as",
+        "Table 1: Maximum path lengths, per-layer complexity and minimum number of sequential operations",
+        "length n is smaller than the representation dimensionality d, which is most often the case with",
+        "Table 2: The Transformer achieves better BLEU scores than previous state-of-the-art models on the",
+        "Table 3: Variations on the Transformer architecture. Unlisted values are identical to those of the base",
+        "Table 4: The Transformer generalizes well to English constituency parsing (Results are on Section 23",
+        "[5] Kyunghyun Cho, Bart van Merrienboer, Caglar Gulcehre, Fethi Bougares, Holger Schwenk,",
+        "[25] Mitchell P Marcus, Mary Ann Marcinkiewicz, and Beatrice Santorini. Building a large annotated",
+        "Attention Visualizations",
+        "The",
+        "The"
+      ]
+    },
+    "packaged_electron_and_lan": {
+      "paper": "Attention Is All You Need",
+      "pdf": "moonlight-pdf",
+      "isPackaged": true,
+      "lan": {
+        "html": 200,
+        "manifest": 200,
+        "rpc": 200,
+        "papers": 1,
+        "pdfRange": 206
+      }
+    },
+    "partial_translation_thumbnails": [
+      {
+        "name": "translated page strips cross physical page count and source page labels",
+        "activeMode": "translated",
+        "physical_pages": 3,
+        "navLabels": [
+          "跳转到第 3 页",
+          "跳转到第 4 页",
+          "跳转到第 5 页",
+          "跳转到第 6 页",
+          "跳转到第 7 页",
+          "跳转到第 8 页"
+        ],
+        "thumbnailExistsForSource4": false,
+        "loadedPlaceholder": true,
+        "clicked_source_page": 4,
+        "displayed_source_page_after_click": "4"
+      }
+    ]
+  }
+}

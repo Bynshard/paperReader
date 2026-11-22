@@ -189,13 +189,41 @@ fn doi_from_header(header: &str) -> Option<String> {
         })
 }
 
+/// Does this byte range contain a real `/Encrypt` dictionary key?
+///
+/// PDF names end at a delimiter, so `/EncryptExample` is a *different* key.
+/// Review DS-10: a plain substring search rejected readable files that carried
+/// such a custom key, so the key must be followed by whitespace or a delimiter.
+fn has_encrypt_key(bytes: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"/Encrypt";
+    bytes.windows(NEEDLE.len()).enumerate().any(|(index, window)| {
+        if window != NEEDLE {
+            return false;
+        }
+        match bytes.get(index + NEEDLE.len()).copied() {
+            Some(byte) => byte.is_ascii_whitespace() || matches!(byte, b'<' | b'[' | b'(' | b'/' | b'%'),
+            // Ending exactly on the key is still a key.
+            None => true,
+        }
+    })
+}
+
 fn inspect_local(path: &Path) -> Result<(PdfMeta, String)> {
     let doc = Document::load(path).map_err(|error| anyhow!("无法读取 PDF：{error}"))?;
     // LOCAL-06: encrypted files and zero-page files are not importable.  They
     // used to count as successful imports and then failed in the reader.
-    // Some producers put `/Encrypt` in an object rather than the trailer; the
-    // reader still refuses the file, so reject it here too.
-    let raw_encrypted = std::fs::read(path).map(|bytes| bytes.windows(8).any(|window| window == b"/Encrypt")).unwrap_or(false);
+    // Review DS-10: scanning the raw bytes for the literal `/Encrypt` rejected
+    // perfectly readable PDFs that merely carried a custom key such as
+    // `/EncryptExample`.  Ask the parsed trailer first, then fall back to a
+    // *key-aware* byte scan for damaged files whose trailer never parsed.
+    let trailer_encrypted = doc.trailer.get(b"Encrypt").is_ok();
+    let raw_encrypted = trailer_encrypted
+        || std::fs::read(path)
+            .map(|bytes| {
+                let start = bytes.len().saturating_sub(64 * 1024);
+                has_encrypt_key(&bytes[start..])
+            })
+            .unwrap_or(false);
     if doc.is_encrypted() || raw_encrypted {
         return Err(anyhow!("PDF 已加密或需要密码，请先解密并另存为普通 PDF 再导入"));
     }
@@ -758,6 +786,17 @@ pub fn refresh_metadata(lib: &Library, params: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use rusqlite::params;
+
+    #[test]
+    fn encrypt_detection_requires_a_real_dictionary_key() {
+        // Review DS-10: a readable PDF with a custom `/EncryptExample` key must
+        // not be reported as encrypted, while a real trailer key still must be.
+        assert!(!has_encrypt_key(b"trailer << /EncryptExample 4 0 R >>"));
+        assert!(!has_encrypt_key(b"/EncryptedDocuments"));
+        assert!(has_encrypt_key(b"trailer << /Encrypt 12 0 R /Size 13 >>"));
+        assert!(has_encrypt_key(b"/Encrypt<<"));
+        assert!(has_encrypt_key(b"/Encrypt"));
+    }
 
     const ARXIV_FEED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">

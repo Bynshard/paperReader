@@ -1,0 +1,268 @@
+{
+  "baseline": "20095659687eb78da1ecb84e6d6023469284a183",
+  "inventory": {
+    "tracked_total": 341,
+    "python": 38,
+    "node": 39,
+    "json": 63
+  },
+  "findings": {
+    "WIDE-01": {
+      "priority": "P1",
+      "evidence": "真实 WebDAV 往返"
+    },
+    "WIDE-02": {
+      "priority": "P1",
+      "evidence": "真实 WebDAV 往返"
+    },
+    "WIDE-03": {
+      "priority": "P0",
+      "evidence": "真实 WebDAV 往返"
+    },
+    "WIDE-04": {
+      "priority": "P1",
+      "evidence": "Electron 配置模块故障注入"
+    },
+    "WIDE-05": {
+      "priority": "P1",
+      "evidence": "真实 WebDAV 往返，引用量用数据库样本注入"
+    },
+    "WIDE-06": {
+      "priority": "P0",
+      "evidence": "真实 Rust RPC"
+    },
+    "WIDE-07": {
+      "priority": "P1",
+      "evidence": "Zotero SQLite 迁移实测"
+    },
+    "WIDE-08": {
+      "priority": "P2",
+      "evidence": "Zotero SQLite 迁移实测"
+    },
+    "WIDE-09": {
+      "priority": "P2",
+      "evidence": "真实导出后回导"
+    },
+    "WIDE-10": {
+      "priority": "P2",
+      "evidence": "真实 Rust RPC"
+    },
+    "WIDE-11": {
+      "priority": "P1",
+      "evidence": "真实核心和本地模型替身"
+    },
+    "WIDE-12": {
+      "priority": "P1",
+      "evidence": "真实核心和本地模型替身"
+    },
+    "WIDE-13": {
+      "priority": "P0",
+      "evidence": "真实 React 组件，受控数据刷新"
+    },
+    "WIDE-14": {
+      "priority": "P1",
+      "evidence": "真实 React 组件，受控分组失败"
+    },
+    "WIDE-15": {
+      "priority": "P1",
+      "evidence": "真实 Rust 队列，受控翻译引擎"
+    },
+    "WIDE-16": {
+      "priority": "P1",
+      "evidence": "真实 React 组件，受控应答顺序"
+    },
+    "WIDE-17": {
+      "priority": "P1",
+      "evidence": "WebView 用户代理组件实测，原生路径源码确认"
+    },
+    "WIDE-18": {
+      "priority": "P1",
+      "evidence": "实际 Python 命令"
+    }
+  },
+  "priorities": {
+    "P1": 12,
+    "P0": 3,
+    "P2": 3
+  },
+  "baseline_tests": {
+    "frontend": 319,
+    "node": 111,
+    "rust": 195,
+    "rust_ignored": 4,
+    "zotero_and_cloud": 15,
+    "release_reliability": 8,
+    "app_build": "pass"
+  },
+  "observations": {
+    "cloud_sync_file_lifecycle": {
+      "purge_remote_copies": {
+        "removed_on_sender": true,
+        "seen_peer_trashed_count": 0,
+        "seen_peer_active_count": 0,
+        "seen_peer_pdf_exists": true,
+        "new_peer_active_count": 0,
+        "new_peer_pdf_files": 1,
+        "receiver_sync_status": "completed",
+        "new_peer_sync_status": "completed",
+        "new_peer_commits_pulled": 3
+      },
+      "synced_linked_html": {
+        "source_resource_exists": true,
+        "local_after_normalization_exists": false,
+        "recipient_html_exists": true,
+        "recipient_resource_exists": false,
+        "sender_status": "completed",
+        "receiver_status": "completed"
+      },
+      "synced_updated_linked_pdf": {
+        "original_hash_recorded": "162c116d90dc26e9d572451b221bd6db22edeebc35566ecf9032014acad10415",
+        "peer_hash_recorded": "162c116d90dc26e9d572451b221bd6db22edeebc35566ecf9032014acad10415",
+        "peer_pdf_hash": "a30d15c72649a7493d70ff154df6eb95196d4710c83ab6f4fcd932249e8325f1",
+        "stored_pages": 1,
+        "actual_pages": 2,
+        "peer_version_bytes": 803,
+        "actual_bytes": 1237
+      }
+    },
+    "citation_count_cloud_sync_roundtrip": {
+      "source_count_before": 123,
+      "receiver_doi": "10.1234/after",
+      "receiver_count": null,
+      "receiver_pushed": 1,
+      "source_count_after_round_trip": null,
+      "source_conflicts": 0,
+      "source_sync_status": "completed"
+    },
+    "cloud_settings_keychain_failure": {
+      "loaded": "https://old.invalid",
+      "save": {
+        "resolved": false,
+        "error": "fixture keychain write failure"
+      },
+      "active": "https://new.invalid",
+      "displayed": "https://new.invalid",
+      "persisted": "https://old.invalid",
+      "autoMinutes": 5
+    },
+    "merge_notes_ai_citations_and_exports": {
+      "merge_repeated_paragraphs": {
+        "input": "# Cohort A\n\nNo complications.\n\n# Cohort B\n\nNo complications.",
+        "after": "# Literature notes\n\nDetailed independent note.\n\n# Cohort A\n\nNo complications.\n\n# Cohort B",
+        "expected_occurrences": 2,
+        "actual_occurrences": 1
+      },
+      "matrix_row_without_evidence": {
+        "number_of_versions": 0,
+        "evidence_absent_in_prompt": true,
+        "returned_cell": {
+          "text": "报道存活率达到 97%"
+        }
+      },
+      "validated_claim_fake_cite": {
+        "reply": {
+          "answer": "原文明确支持 [999]",
+          "sources": [],
+          "verdict": "supported"
+        },
+        "fake_citation": 999,
+        "real_sources": 1
+      },
+      "bibliography_ascii_literal_brace": {
+        "export": "@article{doe2024,\n  title = {A Study of Curly } Braces},\n  author = {Jane Doe},\n  year = {2024}\n}",
+        "expected_title": "A Study of Curly } Braces",
+        "roundtrip": {
+          "duplicates": 0,
+          "errors": [],
+          "failed": 0,
+          "imported": 1
+        },
+        "roundtrip_titles": [
+          "A Study of Curly Braces"
+        ]
+      },
+      "ris_export_abstract": {
+        "saved_abstract": "Full published abstract.",
+        "export": "TY  - JOUR\nTI  - A Study of Curly } Braces\nAU  - Jane Doe\nPY  - 2024\nER  - "
+      }
+    },
+    "zotero_attachments": {
+      "reimport_copy_missing_in_zotero": {
+        "before_status": "copied",
+        "after_status": "missing",
+        "version_still_openable": true,
+        "attachment_error_listed": true
+      },
+      "encrypted": {
+        "paper_migrated": true,
+        "file_counted": true,
+        "stored_pages": 1,
+        "requires_password": true,
+        "main_import_error": false
+      },
+      "zero_page": {
+        "paper_migrated": true,
+        "file_counted": true,
+        "stored_pages": 0,
+        "requires_password": false,
+        "main_import_error": false
+      }
+    },
+    "translation_queue_after_cancellation": {
+      "cancelled_in_ui": 32,
+      "queued_in_ui": 0,
+      "active_in_ui": 1,
+      "new_job_error": "翻译队列已满，请稍后重试",
+      "after_running_job_cancelled_can_enqueue": true
+    },
+    "agent_component": {
+      "observed": [
+        "unchecked false; retry still sent: {\"paper_ids\":[\"p2\"],\"category_id\":\"c2\",\"tags\":[]}",
+        "reviewed revision 9; write used refreshed revision 10 and overwrote unseen note"
+      ],
+      "probe_count": 2
+    },
+    "quick_selection_popup_and_android_url": {
+      "observed": [
+        "Android WebView URI=data; React saved=true",
+        "first request failed; second succeeded; popup only displays the first error"
+      ],
+      "probe_count": 2
+    },
+    "uncommitted_migration_snapshot": {
+      "snapshot_library_source_sha256": "4d5b4c82af94a039840aa9dde5ade71f477fc2ee9dddca8e2a9977ff8ecb63b9",
+      "new_unit_test_fixture_stored_schema": null,
+      "actual_old_schema": 9,
+      "actual_upgraded_schema": 10,
+      "upgraded_notes": "Known prior notes",
+      "upgraded_cached_digest": "Cached v9 guide",
+      "migration_backup_count": 1,
+      "fresh_publish": "completed",
+      "upgraded_receive": "completed",
+      "fresh_paper_read_on_upgraded": "Fresh v10 paper",
+      "arxiv_prefix_distinct_papers": true
+    },
+    "python_gateway_cli": [
+      {
+        "arguments": [
+          "gateway",
+          "--provider",
+          "fake",
+          "--port",
+          "4010"
+        ],
+        "exit_code": 2,
+        "diagnostic": "moonlight: error: unrecognized arguments: --provider"
+      },
+      {
+        "arguments": [
+          "gateway",
+          "--",
+          "--help"
+        ],
+        "exit_code": 2,
+        "diagnostic": "__main__.py: error: unrecognized arguments: -- --help"
+      }
+    ]
+  }
+}
