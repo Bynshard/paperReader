@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { flexRender, getCoreRowModel, useReactTable, type ColumnDef, type VisibilityState, type ColumnSizingState } from "@tanstack/react-table";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { BookOpen, MoreHorizontal, Star } from "lucide-react";
+import { BookOpen, MoreHorizontal, RefreshCw, Star } from "lucide-react";
 import FloatingLayer from "./FloatingLayer";
 import { useConfirm } from "./ConfirmDialog";
 import { PaperMenuItems, type CitationFormat, type PaperMenuActions } from "./PaperMenu";
@@ -9,6 +9,12 @@ import { matchVenueTier } from "./venueTier";
 import { setPaperDragData } from "./drag";
 import Snippet from "./Snippet";
 import type { PaperSort, PaperSummary, Tag } from "./types";
+
+/**
+ * Batch G6: live translation progress for one paper, derived by `App` from the
+ * jobs query + `job` events. Keyed by paper id, passed down to every row.
+ */
+export type JobProgress = { status: string; progress?: number; phase?: string };
 
 export type PaperTableActions = {
   onOpen: (paper: PaperSummary, jump?: { page: number; query?: string; versionId?: string }) => void;
@@ -23,6 +29,10 @@ export type PaperTableActions = {
   onExport: (paper: PaperSummary, format: "bibtex" | "ris") => void;
   onCopyCitation?: (paper: PaperSummary, format: CitationFormat) => void;
   onCycleStatus: (paper: PaperSummary) => void;
+  /** Batch G5: right-click / row menu quick actions. */
+  onTranslateQuick?: (paper: PaperSummary) => void;
+  onExportTranslated?: (paper: PaperSummary) => void;
+  onReveal?: (paper: PaperSummary) => void;
 };
 
 type Props = PaperTableActions & {
@@ -37,21 +47,45 @@ type Props = PaperTableActions & {
   onCloseInspect?: () => void;
   /** Bulk trash selected rows (keyboard Delete, FEAT-UX-05). */
   onTrashMany?: (ids: string[]) => void;
+  /** Batch G6: per-paper translation progress from the App job tracker. */
+  jobProgress?: Record<string, JobProgress>;
 };
 
 export const COLUMN_LABELS: Record<string, string> = { select: "选择", title: "标题", venue: "期刊 / 会议", year: "年份", categories: "目录", tags: "标签", short_note: "一句话速记", citations: "引用量", status: "阅读状态", actions: "操作" };
 export const HIDEABLE_COLUMNS = ["venue", "year", "categories", "tags", "short_note", "citations", "status"];
-export const DEFAULT_COLUMN_VISIBILITY: VisibilityState = { categories: false };
+/**
+ * Batch G5: the default table only shows the core columns so the total width
+ * stays inside ~704px (fits next to the 320px Inspector at 1440px, no clipped
+ * “操作” column). Venue / tags / note / categories stay one click away in
+ * 「显示列」 or the Inspector.
+ */
+export const DEFAULT_COLUMN_VISIBILITY: VisibilityState = { venue: false, tags: false, short_note: false, categories: false };
 
 const palette = ["#36665a", "#8158a0", "#366ca0", "#97601f", "#9a4d63", "#4d6b34"];
-const STATUS_ORDER = { unread: "reading", reading: "read", read: "unread" } as const;
 const STATUS_LABEL = { unread: "未读", reading: "在读", read: "已读" } as const;
+const JOB_LABEL: Record<string, string> = { queued: "排队中", pending: "排队中", running: "翻译中", translating: "翻译中", indexing: "索引中" };
 
 export function tagColor(tag: Tag) {
   if (/^#[\da-f]{6}$/i.test(tag.color || "")) return tag.color!;
   let hash = 0;
   for (const char of tag.name) hash = (Math.imul(hash, 31) + char.charCodeAt(0)) >>> 0;
   return palette[hash % palette.length];
+}
+
+/** Clamp the 0-based `last_read_page` into the user-facing 1..total range. */
+export function readingProgress(paper: PaperSummary): { current: number; total: number; percent: number } | null {
+  const total = paper.total_pages ?? 0;
+  if (!total || total < 1 || paper.last_read_page == null) return null;
+  const current = Math.min(Math.max(1, paper.last_read_page + 1), total);
+  return { current, total, percent: Math.max(3, Math.round((current / total) * 100)) };
+}
+
+/** Percent badge for a paper with an in-flight translation job (null = unknown). */
+export function jobPercent(job: JobProgress | undefined): number | null {
+  if (job && typeof job.progress === "number" && Number.isFinite(job.progress)) {
+    return Math.max(0, Math.min(100, Math.round(job.progress)));
+  }
+  return null;
 }
 
 export default function PaperTable(props: Props) {
@@ -81,6 +115,9 @@ export default function PaperTable(props: Props) {
     onTrash: (paper) => latest.current.onTrash(paper),
     onRestore: (paper) => latest.current.onRestore(paper),
     onPurge: (paper) => latest.current.onPurge(paper),
+    onTranslateQuick: latest.current.onTranslateQuick ? (paper) => latest.current.onTranslateQuick?.(paper) : undefined,
+    onExportTranslated: latest.current.onExportTranslated ? (paper) => latest.current.onExportTranslated?.(paper) : undefined,
+    onReveal: latest.current.onReveal ? (paper) => latest.current.onReveal?.(paper) : undefined,
   };
 
   const columns = useMemo<ColumnDef<PaperSummary>[]>(() => [
@@ -90,35 +127,75 @@ export default function PaperTable(props: Props) {
         const checked = selectable.length > 0 && selectable.every((paper) => latest.current.selected.has(paper.id));
         return <input type="checkbox" aria-label="选择当前页论文" checked={checked} onChange={(event) => latest.current.onSelectAll(event.target.checked)} onClick={(event) => event.stopPropagation()} />;
       },
-      size: 64, minSize: 64, maxSize: 90, enableHiding: false, enableResizing: false,
+      size: 58, minSize: 52, maxSize: 90, enableHiding: false, enableResizing: false,
       cell: ({ row }) => { const paper = row.original; return <div className="table-select">{<input type="checkbox" aria-label={`选择论文 ${paper.title}`} checked={latest.current.selected.has(paper.id)} readOnly onClick={(event) => { event.stopPropagation(); latest.current.onSelect(paper.id, !latest.current.selected.has(paper.id), event.shiftKey); }} />}<button className={`icon-btn star ${paper.favorite ? "on" : ""}`} aria-label={paper.favorite ? "取消星标" : "星标"} title="星标" onClick={(event) => { event.stopPropagation(); latest.current.onToggleFavorite(paper); }}><Star size={15} fill={paper.favorite ? "currentColor" : "none"} /></button></div>; },
     },
     {
-      id: "title", accessorKey: "title", header: "标题", size: 300, minSize: 180, maxSize: 800, enableHiding: false,
-      cell: ({ row }) => { const paper = row.original; return <div className="table-title-cell">
-        <button className={`paper-title ${paper.read_status === "unread" ? "unread" : ""}`} title={paper.title}
-          onClick={(event) => { if (event.detail > 1) return; previewLater(paper); }}
-          onDoubleClick={(event) => { event.stopPropagation(); clearTimeout(inspectTimer.current); latest.current.onOpen(paper); }}>{paper.title}</button>
-        <div className="small muted table-authors" title={paper.authors}>{paper.authors || "未知作者"}{paper.has_translation ? " · 已有译文" : ""}</div>
-        {paper.match_snippet && <div className="table-match" title={paper.match_snippet.text}>
-          <Snippet text={paper.match_snippet.text} query={latest.current.query} />
-          <button className="match-jump" onClick={(event) => { event.stopPropagation(); latest.current.onOpen(paper, { page: paper.match_snippet!.page + 1, query: latest.current.query, versionId: paper.match_snippet!.version_id ?? undefined }); }}>p.{paper.match_snippet.page + 1} 直达</button>
-        </div>}
-      </div>; },
+      id: "title", accessorKey: "title", header: "标题", size: 320, minSize: 220, maxSize: 800, enableHiding: false,
+      cell: ({ row }) => {
+        const paper = row.original;
+        // Batch G5: keep the subtitle light — 译 badge + at most two chips so
+        // the 320px title column never wraps into a three-line block.
+        const chips = [
+          ...paper.categories.map((category) => ({ id: `c-${category.id}`, label: category.name, tag: false })),
+          ...paper.tags.map((tag) => ({ id: `t-${tag.id}`, label: `#${tag.name}`, tag: true })),
+        ].slice(0, 2);
+        const job = latest.current.jobProgress?.[paper.id];
+        const percent = jobPercent(job);
+        return <div className="table-title-cell">
+          <button className={`paper-title ${paper.read_status === "unread" ? "unread" : ""}`} title={paper.title}
+            onClick={(event) => { if (event.detail > 1) return; previewLater(paper); }}
+            onDoubleClick={(event) => { event.stopPropagation(); clearTimeout(inspectTimer.current); latest.current.onOpen(paper); }}>{paper.title}</button>
+          <div className="small muted table-title-sub">
+            <span className="table-authors" title={paper.authors}>{paper.authors || "未知作者"}</span>
+            {paper.has_translation && <span className="title-translated" title="已有译文" aria-label="已有译文">译</span>}
+            {chips.map((chip) => chip.tag
+              ? <button key={chip.id} className="title-chip tag" title={`筛选标签 ${chip.label.replace(/^#/, "")}`} onClick={(event) => { event.stopPropagation(); latest.current.onTag?.(chip.label.replace(/^#/, "")); }}>{chip.label}</button>
+              : <span key={chip.id} className="title-chip" title={chip.label}>{chip.label}</span>)}
+            {job && <span className={`job-progress-capsule ${job.status}`} role="status" title={job.phase || "后台翻译进度"}
+              aria-label={percent == null ? `翻译状态 ${JOB_LABEL[job.status] || job.status}` : `翻译进度 ${percent}%`}>
+              <span className="job-progress-fill" style={percent == null ? undefined : { width: `${percent}%` }} aria-hidden="true" />
+              <span className="job-progress-text">{percent == null ? (JOB_LABEL[job.status] || job.status) : `${percent}%`}</span>
+            </span>}
+          </div>
+          {paper.match_snippet && <div className="table-match" title={paper.match_snippet.text}>
+            <Snippet text={paper.match_snippet.text} query={latest.current.query} />
+            <button className="match-jump" onClick={(event) => { event.stopPropagation(); latest.current.onOpen(paper, { page: paper.match_snippet!.page + 1, query: latest.current.query, versionId: paper.match_snippet!.version_id ?? undefined }); }}>p.{paper.match_snippet.page + 1} 直达</button>
+          </div>}
+        </div>;
+      },
     },
     { id: "venue", accessorKey: "venue", header: "期刊 / 会议", size: 156, minSize: 96, maxSize: 320,
       cell: ({ row }) => { const venue = row.original.venue; const tier = matchVenueTier(venue); return <div className="table-venue-cell" title={venue || "未补全期刊 / 会议"}>
         <span className="table-venue-name">{venue || "—"}</span>
         {tier && <span className={`venue-badge ${tier.tone}`} title={`${tier.name} · ${tier.label}`}>{tier.label}</span>}
       </div>; } },
-    { id: "year", accessorKey: "year", header: "年份", size: 70, minSize: 60, maxSize: 120, cell: ({ getValue }) => getValue<string>() || "—" },
-    { id: "citations", header: "引用量", size: 132, minSize: 112, maxSize: 240, cell: ({ row }) => { const paper = row.original; return <div className="table-citations"><span title={paper.citation_updated_at ? `更新：${new Date(paper.citation_updated_at).toLocaleString()}` : "尚未获取"}>{paper.citation_count == null ? "未知" : paper.citation_count.toLocaleString()}</span><small>{paper.citation_source || "未查询"}</small>{!paper.deleted && <button className="btn tiny ghost" disabled={latest.current.refreshing} onClick={(event) => { event.stopPropagation(); latest.current.onRefresh(paper.id); }}>刷新</button>}</div>; } },
+    { id: "year", accessorKey: "year", header: "年份", size: 58, minSize: 52, maxSize: 120, cell: ({ getValue }) => getValue<string>() || "—" },
+    { id: "citations", header: "引用量", size: 84, minSize: 76, maxSize: 200, cell: ({ row }) => { const paper = row.original; return <div className="table-citations single-line" title={paper.citation_count == null ? "尚未获取引用量" : `${paper.citation_source || "未知来源"}${paper.citation_updated_at ? ` · 更新于 ${new Date(paper.citation_updated_at).toLocaleString()}` : ""}`}>
+      <span className="citation-value">{paper.citation_count == null ? "—" : paper.citation_count.toLocaleString()}</span>
+      {!paper.deleted && <button className="citation-refresh" aria-label={`刷新引用量 ${paper.title}`} title="刷新引用量" disabled={latest.current.refreshing} onClick={(event) => { event.stopPropagation(); latest.current.onRefresh(paper.id); }}><RefreshCw size={12} /></button>}
+    </div>; } },
     { id: "tags", header: "标签", size: 170, minSize: 90, maxSize: 450, cell: ({ row }) => <div className="table-tags">{row.original.tags.slice(0, 4).map((tag) => { const color = tagColor(tag); return <button key={tag.id} className="chip" style={{ color, background: color + "18", border: `1px solid ${color}44` }} onClick={(event) => { event.stopPropagation(); latest.current.onTag?.(tag.name); }} title={`筛选标签 ${tag.name}`}>{tag.name}</button>; })}{row.original.tags.length > 4 && <span title={row.original.tags.map((tag) => tag.name).join("、")}>+{row.original.tags.length - 4}</span>}<button className="btn tiny ghost" disabled={row.original.deleted} aria-label={`编辑标签 ${row.original.title}`} onClick={(event) => { event.stopPropagation(); latest.current.onOrganize?.([row.original.id]); }}>+</button></div> },
     { id: "short_note", header: "一句话速记", size: 200, minSize: 130, maxSize: 600, cell: ({ row }) => latest.current.noteId === row.id ? latest.current.renderNote(row.original) : <button disabled={row.original.deleted} className="table-inline-edit table-short-note" title={row.original.short_note || "填写这篇论文的一句话总结"} onClick={(event) => { event.stopPropagation(); latest.current.onNote(row.original); }}>{row.original.short_note || "＋ 添加速记"}</button> },
     { id: "categories", header: "目录", size: 150, minSize: 90, maxSize: 400, cell: ({ row }) => <button className="table-inline-edit" disabled={row.original.deleted} onClick={(event) => { event.stopPropagation(); latest.current.onOrganize?.([row.original.id]); }} title={row.original.categories.map((category) => category.name).join("、")}>{row.original.categories.map((category) => category.name).join(" / ") || "添加目录"}</button> },
-    { id: "status", header: "阅读状态", size: 92, minSize: 82, maxSize: 140, cell: ({ row }) => { const status = row.original.read_status; return <button className={`reading-state ${status}`} title="点击切换：未读 → 在读 → 已读" aria-label={`切换阅读状态 ${row.original.title}（当前${STATUS_LABEL[status]}）`} onClick={(event) => { event.stopPropagation(); latest.current.onCycleStatus(row.original); }}>{STATUS_LABEL[status]}</button>; } },
     {
-      id: "actions", header: "操作", size: 108, minSize: 104, maxSize: 180, enableHiding: false, enableResizing: false,
+      id: "status", header: "阅读状态", size: 96, minSize: 88, maxSize: 150,
+      cell: ({ row }) => {
+        const paper = row.original;
+        const progress = readingProgress(paper);
+        return <div className="reading-status-cell">
+          <button className={`reading-state ${paper.read_status}`} title="点击切换：未读 → 在读 → 已读" aria-label={`切换阅读状态 ${paper.title}（当前${STATUS_LABEL[paper.read_status]}）`} onClick={(event) => { event.stopPropagation(); latest.current.onCycleStatus(paper); }}>{STATUS_LABEL[paper.read_status]}</button>
+          {progress && <span className="reading-progress" title={`阅读进度 p.${progress.current}/${progress.total}`}>
+            <span className="reading-progress-text">在读 p.{progress.current}/{progress.total}</span>
+            <span className="reading-progress-bar" role="progressbar" aria-label={`阅读进度 ${progress.current}/${progress.total}`} aria-valuemin={1} aria-valuemax={progress.total} aria-valuenow={progress.current}>
+              <span className="reading-progress-fill" style={{ width: `${progress.percent}%` }} />
+            </span>
+          </span>}
+        </div>;
+      },
+    },
+    {
+      id: "actions", header: "操作", size: 88, minSize: 84, maxSize: 180, enableHiding: false, enableResizing: false,
       cell: ({ row }) => { const paper = row.original; return <div className="table-actions">
         <button className="icon-btn" aria-label={`阅读 ${paper.title}`} title="打开阅读器" onClick={(event) => { event.stopPropagation(); latest.current.onOpen(paper); }}><BookOpen size={16} /></button>
         <button className="icon-btn" aria-label={`更多操作 ${paper.title}`} title="更多操作" aria-haspopup="menu" onClick={(event) => { event.stopPropagation(); menuTrigger.current = event.currentTarget; const rect = event.currentTarget.getBoundingClientRect(); setMenu((open) => open?.paper.id === paper.id ? null : { paper, x: rect.left + rect.width / 2, y: rect.bottom }); }}><MoreHorizontal size={17} /></button>
@@ -178,15 +255,15 @@ export default function PaperTable(props: Props) {
       const ids = props.selected.size ? [...props.selected] : inspected ? [inspected.id] : [];
       if (!ids.length) return;
       event.preventDefault();
-      const target = inspected ?? props.papers.find((row) => row.id === ids[0]);
+      const row = inspected ?? props.papers.find((row) => row.id === ids[0]);
       const question = ids.length > 1
         ? `将所选的 ${ids.length} 篇论文移入回收站？`
-        : `将《${target?.title || ids[0]}》移入回收站？`;
+        : `将《${row?.title || ids[0]}》移入回收站？`;
       // Batch G4: in-app confirmation instead of a blocking native `confirm`.
       void askConfirm({ title: question, description: "可以在回收站中恢复。", confirmLabel: "移到回收站" }).then((ok) => {
         if (!ok) return;
         if (ids.length > 1) latest.current.onTrashMany?.(ids);
-        else if (target) latest.current.onTrash(target);
+        else if (row) latest.current.onTrash(row);
       });
       return;
     }
@@ -221,7 +298,7 @@ export default function PaperTable(props: Props) {
     <div className="paper-data-table" role="table" aria-label="论文增强列表" aria-rowcount={props.total + 1} aria-colcount={table.getVisibleLeafColumns().length} tabIndex={0} onKeyDown={onKeyDown}>
       <div className="paper-table-header-scroll" ref={header}>
         <div className="paper-table-header" role="row" style={{ width: table.getTotalSize() }}>
-          {table.getHeaderGroups()[0].headers.map((headerCell) => { const sorting = sortFor(headerCell.id); return <div key={headerCell.id} role="columnheader" aria-sort={sorting && props.sort === sorting ? (sorting === "title" ? "ascending" : "descending") : undefined} className="paper-table-th" style={{ width: headerCell.getSize() }}>
+          {table.getHeaderGroups()[0].headers.map((headerCell) => { const sorting = sortFor(headerCell.id); return <div key={headerCell.id} role="columnheader" aria-label={COLUMN_LABELS[headerCell.id]} aria-sort={sorting && props.sort === sorting ? (sorting === "title" ? "ascending" : "descending") : undefined} className={`paper-table-th col-${headerCell.id}`} style={{ width: headerCell.getSize() }}>
             {sorting ? <button className="table-sort" onClick={() => props.onSort(sorting)}>{COLUMN_LABELS[headerCell.id]}{props.sort === sorting ? (sorting === "title" ? " ↑" : " ↓") : ""}</button> : flexRender(headerCell.column.columnDef.header, headerCell.getContext())}
             {headerCell.column.getCanResize() && <div role="separator" aria-label={`调整${COLUMN_LABELS[headerCell.id]}列宽`} aria-orientation="vertical" className="table-resizer" onMouseDown={headerCell.getResizeHandler()} onTouchStart={headerCell.getResizeHandler()} onDoubleClick={() => headerCell.column.resetSize()} />}
           </div>; })}
@@ -241,7 +318,7 @@ export default function PaperTable(props: Props) {
               onClick={(event) => { if (event.detail > 1) return; if ((event.target as HTMLElement).closest("button,input,form,a,select,textarea")) return; previewLater(paper); }}
               onDoubleClick={(event) => { if ((event.target as HTMLElement).closest("button,input,form,a,select,textarea")) return; clearTimeout(inspectTimer.current); latest.current.onOpen(paper); }}
               onContextMenu={(event) => { event.preventDefault(); setMenu({ paper, x: event.clientX, y: event.clientY }); }}>
-              {row.getVisibleCells().map((cell) => <div role="cell" className="paper-table-cell" key={cell.id} style={{ width: cell.column.getSize() }}>{flexRender(cell.column.columnDef.cell, cell.getContext())}</div>)}
+              {row.getVisibleCells().map((cell) => <div role="cell" className={`paper-table-cell col-${cell.column.id}`} key={cell.id} style={{ width: cell.column.getSize() }}>{flexRender(cell.column.columnDef.cell, cell.getContext())}</div>)}
             </div>;
           })}
         </div>

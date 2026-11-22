@@ -1,0 +1,409 @@
+//! Batch G8 · C10: write Moonlight annotations into a standard ISO 32000 PDF.
+//!
+//! The library copies are immutable: this module always writes a *new* file and
+//! refuses `out == src`.  It uses the already-vendored `lopdf` crate, so export
+//! is 100% offline and needs no Python/ghostscript dependency.
+//!
+//! Coordinates: Moonlight stores `rects` normalised with the origin at the TOP
+//! left.  PDF annotations use a bottom-left origin, so every rect is flipped
+//! against the page's `/MediaBox`.  `/QuadPoints` follows the PDF spec order
+//! `[x1,y2, x2,y2, x1,y1, x2,y1]`.
+use anyhow::{anyhow, Result};
+use lopdf::{Document, Object, StringFormat};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+/// One annotation as persisted in SQLite, shaped for the exporter.
+#[derive(Clone, Debug)]
+pub struct AnnotationRow {
+    /// 0-based page index inside the exported version.
+    pub page: i64,
+    /// Normalised top-left rects: `[{"x":0.1,"y":0.2,"w":0.3,"h":0.04}]`.
+    pub rects: Value,
+    pub quote: String,
+    pub comment: String,
+    pub color: String,
+    /// `highlight` | `underline` | `strikeout` (schema v9, defaults highlight).
+    pub style: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PageBox {
+    x0: f64,
+    y0: f64,
+    w: f64,
+    h: f64,
+}
+
+/// Map a user-facing colour name to an RGB triplet (PDF `/C`).
+fn color_rgb(name: &str) -> (f64, f64, f64) {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "yellow" => (1.0, 0.83, 0.0),
+        "green" => (0.29, 0.86, 0.5),
+        "blue" => (0.38, 0.65, 0.98),
+        "red" => (0.94, 0.27, 0.27),
+        "pink" => (0.96, 0.45, 0.71),
+        "purple" => (0.65, 0.55, 0.98),
+        hex if hex.starts_with('#') && hex.len() == 7 => {
+            let parse = |range: std::ops::Range<usize>| u8::from_str_radix(&hex[range], 16).ok();
+            match (parse(1..3), parse(3..5), parse(5..7)) {
+                (Some(r), Some(g), Some(b)) => (r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0),
+                _ => (1.0, 0.83, 0.0),
+            }
+        }
+        _ => (1.0, 0.83, 0.0),
+    }
+}
+
+fn subtype_for(style: &str) -> &'static str {
+    match style.trim().to_ascii_lowercase().as_str() {
+        "underline" => "Underline",
+        "strikeout" => "StrikeOut",
+        _ => "Highlight",
+    }
+}
+
+/// PDF text strings need UTF-16BE + BOM for any non-ASCII comment to survive
+/// Adobe Acrobat / Preview / Edge round-trips.
+fn utf16be(text: &str) -> Vec<u8> {
+    let mut bytes = vec![0xFE, 0xFF];
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_be_bytes());
+    }
+    bytes
+}
+
+fn number(value: &Object) -> Option<f64> {
+    match value {
+        Object::Integer(value) => Some(*value as f64),
+        Object::Real(value) => Some(*value as f64),
+        _ => None,
+    }
+}
+
+fn resolve_array(doc: &Document, object: &Object) -> Option<Vec<Object>> {
+    match object {
+        Object::Array(values) => Some(values.clone()),
+        Object::Reference(id) => match doc.get_object(*id).ok()? {
+            Object::Array(values) => Some(values.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `/MediaBox` may live on the page or be inherited from a `/Pages` ancestor.
+fn media_box(doc: &Document, page_id: lopdf::ObjectId) -> Option<PageBox> {
+    let mut current = page_id;
+    for _ in 0..8 {
+        let dictionary = doc.get_dictionary(current).ok()?;
+        if let Ok(raw) = dictionary.get(b"MediaBox") {
+            if let Some(values) = resolve_array(doc, raw) {
+                if values.len() == 4 {
+                    let nums: Vec<f64> = values.iter().filter_map(number).collect();
+                    if nums.len() == 4 {
+                        let (x0, y0, x1, y1) = (nums[0], nums[1], nums[2], nums[3]);
+                        let w = (x1 - x0).abs();
+                        let h = (y1 - y0).abs();
+                        if w > 1.0 && h > 1.0 {
+                            return Some(PageBox { x0, y0, w, h });
+                        }
+                    }
+                }
+            }
+        }
+        let parent = dictionary.get(b"Parent").ok()?.as_reference().ok()?;
+        current = parent;
+    }
+    None
+}
+
+/// Normalise two paths for the "never overwrite the source" guard, even when
+/// the destination file does not exist yet.
+fn comparable(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let parent = path.parent().and_then(|value| std::fs::canonicalize(value).ok()).unwrap_or_else(|| PathBuf::from("."));
+    match path.file_name() {
+        Some(name) => parent.join(name),
+        None => parent,
+    }
+}
+
+fn normalized_rects(rects: &Value) -> Vec<(f64, f64, f64, f64)> {
+    let Some(rows) = rects.as_array() else { return Vec::new() };
+    rows.iter()
+        .filter_map(|row| {
+            let x = row.get("x")?.as_f64()?;
+            let y = row.get("y")?.as_f64()?;
+            let w = row.get("w")?.as_f64()?;
+            let h = row.get("h")?.as_f64()?;
+            if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()) {
+                return None;
+            }
+            let x = x.clamp(0.0, 1.0);
+            let y = y.clamp(0.0, 1.0);
+            let w = w.clamp(0.0, 1.0 - x);
+            let h = h.clamp(0.0, 1.0 - y);
+            (w > 0.0001 && h > 0.0001).then_some((x, y, w, h))
+        })
+        .collect()
+}
+
+/// Append every annotation to its page's `/Annots` array and save `out_pdf`.
+/// Returns the number of rectangles written.
+///
+/// Existing `/Annots` entries (usually `/Link` outlines / TOC links) are preserved
+/// whether the array is stored directly or behind an indirect reference.
+pub fn export_annotated_pdf(
+    src_pdf: &Path,
+    out_pdf: &Path,
+    annotations: &[AnnotationRow],
+    page_map: Option<&[i64]>,
+) -> Result<usize> {
+    anyhow::ensure!(src_pdf.exists(), "原始 PDF 不存在，无法导出批注");
+    anyhow::ensure!(comparable(src_pdf) != comparable(out_pdf), "导出路径不能是原 PDF 本身，请选择一个新文件");
+    let mut doc = Document::load(src_pdf).map_err(|error| anyhow!("无法读取 PDF 以写入批注：{error}"))?;
+    let pages = doc.get_pages();
+    let mut written = 0usize;
+
+    for annotation in annotations {
+        let page_index = page_map
+            .and_then(|map| map.get(annotation.page.max(0) as usize))
+            .copied()
+            .unwrap_or(annotation.page);
+        if page_index < 0 {
+            continue;
+        }
+        let Some(&page_id) = pages.get(&(page_index as u32 + 1)) else { continue };
+        let Some(bounds) = media_box(&doc, page_id) else { continue };
+
+        let rects = normalized_rects(&annotation.rects);
+        if rects.is_empty() {
+            continue;
+        }
+        let style = subtype_for(&annotation.style);
+        let (red, green, blue) = color_rgb(&annotation.color);
+        let alpha = if style == "Highlight" { 0.35 } else { 1.0 };
+
+        // Quads in the spec's required order; `Rect` is their bounding box.
+        let mut quads: Vec<Object> = Vec::with_capacity(rects.len() * 8);
+        let mut bounds_rect = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for (x, y, w, h) in &rects {
+            let x1 = bounds.x0 + x * bounds.w;
+            let x2 = bounds.x0 + (x + w) * bounds.w;
+            // Top-left normalised -> bottom-left PDF.
+            let y_top = bounds.y0 + bounds.h - y * bounds.h;
+            let y_bottom = bounds.y0 + bounds.h - (y + h) * bounds.h;
+            for value in [x1, y_top, x2, y_top, x1, y_bottom, x2, y_bottom] {
+                quads.push(Object::Real(value as f32));
+            }
+            bounds_rect.0 = bounds_rect.0.min(x1);
+            bounds_rect.1 = bounds_rect.1.min(y_bottom);
+            bounds_rect.2 = bounds_rect.2.max(x2);
+            bounds_rect.3 = bounds_rect.3.max(y_top);
+        }
+
+        let comment = if annotation.comment.trim().is_empty() {
+            annotation.quote.trim().to_string()
+        } else {
+            annotation.comment.trim().to_string()
+        };
+        let mut dictionary = lopdf::Dictionary::new();
+        dictionary.set("Type", Object::Name(b"Annot".to_vec()));
+        dictionary.set("Subtype", Object::Name(style.as_bytes().to_vec()));
+        dictionary.set(
+            "Rect",
+            Object::Array(vec![
+                Object::Real(bounds_rect.0 as f32),
+                Object::Real(bounds_rect.1 as f32),
+                Object::Real(bounds_rect.2 as f32),
+                Object::Real(bounds_rect.3 as f32),
+            ]),
+        );
+        dictionary.set("QuadPoints", Object::Array(quads));
+        dictionary.set("C", Object::Array(vec![Object::Real(red as f32), Object::Real(green as f32), Object::Real(blue as f32)]));
+        dictionary.set("CA", Object::Real(alpha as f32));
+        dictionary.set("F", Object::Integer(4));
+        dictionary.set("T", Object::String(utf16be("Moonlight"), StringFormat::Literal));
+        if !comment.is_empty() {
+            dictionary.set("Contents", Object::String(utf16be(&comment), StringFormat::Literal));
+        }
+        let annotation_id = doc.add_object(dictionary);
+
+        // Resolve the existing array *before* taking a mutable borrow of the page.
+        let mut existing = match doc.get_object(page_id) {
+            Ok(Object::Dictionary(dictionary)) => match dictionary.get(b"Annots") {
+                Ok(Object::Array(values)) => values.clone(),
+                Ok(Object::Reference(id)) => match doc.get_object(*id) {
+                    Ok(Object::Array(values)) => values.clone(),
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        existing.push(Object::Reference(annotation_id));
+        let page = doc.get_object_mut(page_id)?;
+        let Object::Dictionary(page_dict) = page else { continue };
+        page_dict.set("Annots", Object::Array(existing));
+        written += rects.len();
+    }
+
+    doc.save(out_pdf).map_err(|error| anyhow!("写入带批注 PDF 失败：{error}"))?;
+    Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lopdf::dictionary;
+    use serde_json::json;
+    use std::fs;
+
+    fn sample_pdf(path: &Path) {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(lopdf::dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            // Non-zero origin exercises the MediaBox offset math.
+            "MediaBox" => Object::Array(vec![
+                Object::Integer(10), Object::Integer(20),
+                Object::Integer(610), Object::Integer(812),
+            ]),
+            // A pre-existing link must survive the append.
+            "Annots" => Object::Array(vec![Object::Dictionary(lopdf::dictionary! {
+                "Type" => "Annot", "Subtype" => "Link", "Rect" => Object::Array(vec![
+                    Object::Integer(0), Object::Integer(0), Object::Integer(10), Object::Integer(10)
+                ])
+            })]),
+        });
+        let pages = lopdf::dictionary! {
+            "Type" => "Pages",
+            "Kids" => Object::Array(vec![Object::Reference(page_id)]),
+            "Count" => Object::Integer(1),
+        };
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(lopdf::dictionary! {
+            "Type" => "Catalog", "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        doc.save(path).unwrap();
+    }
+
+    #[test]
+    fn writes_highlight_and_underline_with_utf16be_comments() {
+        let root = std::env::temp_dir().join(format!("moonlight-annot-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("source.pdf");
+        let out = root.join("annotated.pdf");
+        sample_pdf(&src);
+        let rows = vec![
+            AnnotationRow {
+                page: 0,
+                rects: json!([{"x":0.25,"y":0.20,"w":0.30,"h":0.04}]),
+                quote: "注意力机制".into(),
+                comment: "中文批注：核心结论".into(),
+                color: "yellow".into(),
+                style: "highlight".into(),
+            },
+            AnnotationRow {
+                page: 0,
+                rects: json!([{"x":0.10,"y":0.50,"w":0.20,"h":0.03}]),
+                quote: "underline me".into(),
+                comment: String::new(),
+                color: "blue".into(),
+                style: "underline".into(),
+            },
+        ];
+        let written = export_annotated_pdf(&src, &out, &rows, None).unwrap();
+        assert_eq!(written, 2);
+        assert!(out.exists());
+
+        let doc = Document::load(&out).unwrap();
+        let page_id = *doc.get_pages().get(&1).unwrap();
+        let page = doc.get_dictionary(page_id).unwrap();
+        let annots = page.get(b"Annots").unwrap().as_array().unwrap();
+        assert_eq!(annots.len(), 3, "the existing /Link annotation must be preserved");
+        let mut subtypes = Vec::new();
+        let mut contents = Vec::new();
+        for object in annots {
+            let annotation = match object {
+                Object::Reference(id) => doc.get_dictionary(*id).ok(),
+                Object::Dictionary(dictionary) => Some(dictionary),
+                _ => None,
+            };
+            if let Some(dictionary) = annotation {
+                if let Ok(subtype) = dictionary.get(b"Subtype") {
+                    subtypes.push(String::from_utf8_lossy(subtype.as_name().unwrap_or_default()).to_string());
+                }
+                if let Ok(value) = dictionary.get(b"Contents") {
+                    if let Object::String(bytes, _) = value {
+                        contents.push(bytes.clone());
+                    }
+                }
+                if dictionary.get(b"Subtype").and_then(Object::as_name).map(|name| name == b"Highlight").unwrap_or(false) {
+                    let quad = dictionary.get(b"QuadPoints").unwrap().as_array().unwrap();
+                    assert_eq!(quad.len(), 8, "one rect means eight QuadPoints numbers");
+                    let rect = dictionary.get(b"Rect").unwrap().as_array().unwrap();
+                    let values: Vec<f64> = rect.iter().filter_map(number).collect();
+                    assert_eq!(values.len(), 4, "Rect keeps four numeric bounds: {rect:?}");
+                    assert!(values[0] >= 10.0 && values[2] <= 610.0, "rect stays inside the offset MediaBox");
+                    assert!(values[1] >= 20.0 && values[3] <= 812.0);
+                }
+            }
+        }
+        assert!(subtypes.contains(&"Link".to_string()));
+        assert!(subtypes.contains(&"Highlight".to_string()));
+        assert!(subtypes.contains(&"Underline".to_string()));
+        assert!(contents.iter().any(|bytes| bytes.starts_with(&[0xFE, 0xFF])), "Chinese comment keeps the UTF-16BE BOM");
+        assert!(contents.iter().any(|bytes| {
+            String::from_utf16_lossy(&bytes[2..].chunks(2).map(|pair| u16::from_be_bytes([pair[0], pair[1]])).collect::<Vec<_>>()).contains("核心结论")
+        }));
+
+        // The source PDF must never be modified.
+        assert_eq!(Document::load(&src).unwrap().get_pages().len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn refuses_to_overwrite_the_source_pdf() {
+        let root = std::env::temp_dir().join(format!("moonlight-annot-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("source.pdf");
+        sample_pdf(&src);
+        let rows = vec![AnnotationRow {
+            page: 0,
+            rects: json!([{"x":0.1,"y":0.1,"w":0.1,"h":0.1}]),
+            quote: "q".into(),
+            comment: String::new(),
+            color: "yellow".into(),
+            style: "highlight".into(),
+        }];
+        assert!(export_annotated_pdf(&src, &src, &rows, None).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn maps_source_pages_through_the_translation_page_map() {
+        let root = std::env::temp_dir().join(format!("moonlight-annot-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("source.pdf");
+        let out = root.join("annotated.pdf");
+        sample_pdf(&src);
+        let rows = vec![AnnotationRow {
+            page: 0,
+            rects: json!([{"x":0.3,"y":0.3,"w":0.1,"h":0.1}]),
+            quote: "mapped".into(),
+            comment: "mapped page".into(),
+            color: "green".into(),
+            style: "strikeout".into(),
+        }];
+        // Page map [1] sends source page 0 to translated page 1; the one-page PDF
+        // has no page 2, so nothing is written (no crash, no wrong-page write).
+        assert_eq!(export_annotated_pdf(&src, &out, &rows, Some(&[1])).unwrap(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

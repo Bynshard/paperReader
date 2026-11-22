@@ -1,4 +1,4 @@
-import { BookOpen, Copy, ExternalLink, FileDown, FolderTree, PencilLine, Quote, RotateCcw, Trash2, Undo2 } from "lucide-react";
+import { BookOpen, Copy, ExternalLink, FileDown, FolderSearch, FolderTree, Languages, PencilLine, Quote, Trash2, Undo2 } from "lucide-react";
 import type { PaperSummary } from "./types";
 
 /** Citation formats that can be copied to the clipboard (FEAT-UX-04). */
@@ -15,6 +15,12 @@ export type PaperMenuActions = {
   onTrash: (paper: PaperSummary) => void;
   onRestore: (paper: PaperSummary) => void;
   onPurge: (paper: PaperSummary) => void;
+  /** Batch G5: one-click full-document translation without deep thinking. */
+  onTranslateQuick?: (paper: PaperSummary) => void;
+  /** Batch G5: export the translated PDF (only offered when it exists). */
+  onExportTranslated?: (paper: PaperSummary) => void;
+  /** Batch G5: reveal the primary PDF in the OS file manager. */
+  onReveal?: (paper: PaperSummary) => void;
 };
 
 export function PaperMenuItems({ paper, actions, close }: { paper: PaperSummary; actions: PaperMenuActions; close: () => void }) {
@@ -32,6 +38,14 @@ export function PaperMenuItems({ paper, actions, close }: { paper: PaperSummary;
       <button onClick={() => { close(); actions.onOpen(paper); }}><ExternalLink size={16} />打开阅读器</button>
       <button onClick={() => { close(); actions.onEdit?.(paper); }}><PencilLine size={16} />编辑资料</button>
       <button onClick={() => { close(); actions.onOrganize?.([paper.id]); }}><FolderTree size={16} />分类 / 标签</button>
+      <div className="menu-sep" />
+      {/* Batch G5: launch a fast (thinking-off) whole-document translation. */}
+      <button disabled={!actions.onTranslateQuick} onClick={() => { close(); actions.onTranslateQuick?.(paper); }}><Languages size={16} />翻译全文（快速）</button>
+      {/* Batch G5: translated-PDF export is only meaningful when a translation exists. */}
+      {paper.has_translation && (
+        <button disabled={!actions.onExportTranslated} onClick={() => { close(); actions.onExportTranslated?.(paper); }}><FileDown size={16} />导出译文 PDF</button>
+      )}
+      <button disabled={!actions.onReveal} onClick={() => { close(); actions.onReveal?.(paper); }}><FolderSearch size={16} />打开文件位置</button>
       <div className="menu-sep" />
       <button onClick={() => { close(); actions.onExport(paper, "bibtex"); }}><FileDown size={16} />导出 BibTeX</button>
       <button onClick={() => { close(); actions.onExport(paper, "ris"); }}><FileDown size={16} />导出 RIS</button>

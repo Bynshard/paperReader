@@ -107,4 +107,29 @@ describe('translation API configuration',()=>{
   // 保存后必须回调 SettingsModal，让「通用与论文库」即时刷新模型与凭据状态。
   await waitFor(()=>expect(onChanged).toHaveBeenCalled());
  });
+
+ it('edits presets and binds translation / Q&A roles in the advanced section',async()=>{
+  const withPresets={...legacy,provider_preset:'deepseek',chat_thinking:true,
+   presets:[
+    {id:'translation-default',name:'DeepSeek Flash（极速翻译）',provider_preset:'deepseek',base_url:'https://api.deepseek.com/v1',model:'deepseek-flash',supports_thinking:true,key_configured:true},
+    {id:'qa-default',name:'DeepSeek V4 Pro（深度思考问答）',provider_preset:'deepseek',base_url:'https://api.deepseek.com/v1',model:'deepseek-v4-pro',supports_thinking:true,key_configured:true},
+   ],translation_preset_id:'translation-default',qa_preset_id:'qa-default'};
+  action.mockImplementation(async(name:string,input:any)=>{
+   if(name==='status')return withPresets;
+   if(name==='save')return {...withPresets,...input,pending_restart:false,key_configured:true};
+   return {};
+  });
+  render(<TranslationSettings/>);
+  await screen.findByLabelText('翻译 API 地址');
+  fireEvent.click(screen.getByText('多模型预设与分角色绑定（高级）'));
+  expect(screen.getByLabelText('预设模型 DeepSeek Flash（极速翻译）')).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('预设名称 DeepSeek V4 Pro（深度思考问答）'),{target:{value:'V4 Pro 深度问答'}});
+  fireEvent.change(screen.getByLabelText('AI 伴读问答默认使用预设'),{target:{value:'translation-default'}});
+  fireEvent.change(screen.getByLabelText('翻译 API Key'),{target:{value:'fresh-key'}});
+  fireEvent.click(screen.getByRole('button',{name:'保存翻译配置'}));
+  await waitFor(()=>expect(action).toHaveBeenCalledWith('save',expect.objectContaining({
+   qa_preset_id:'translation-default',
+   presets:expect.arrayContaining([expect.objectContaining({id:'qa-default',name:'V4 Pro 深度问答'})]),
+  })));
+ });
 });

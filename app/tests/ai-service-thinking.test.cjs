@@ -65,3 +65,19 @@ test('reasoning deltas are throttled into ai_delta without dropping the field',(
   assert.equal(last.reasoning,'先计算梯度');
   service.stop();
 }));
+
+test('coalesced answer deltas do not drop the buffered reasoning field',()=>fixture(async(directory)=>{
+  const emitted=[];
+  const codex=new FakeCodex();
+  const service=createAiService({directory,call:async()=>({ok:true}),openExternal:async()=>{},emit:(message)=>emitted.push(message),client:codex});
+  // Both deltas land inside the 50 ms throttle window; the answer-only payload
+  // must not silently erase the reasoning that was buffered first.
+  codex.emit('delta',{request_id:'r-10',answer:'',reasoning_content:'先想一步'});
+  codex.emit('delta',{request_id:'r-10',answer:'结论'});
+  await new Promise((resolve)=>setTimeout(resolve,120));
+  const delta=emitted.filter((message)=>message.event==='ai_delta').at(-1);
+  assert.ok(delta);
+  assert.equal(delta.answer,'结论');
+  assert.equal(delta.reasoning,'先想一步','合并节流不能丢掉思考字段');
+  service.stop();
+}));

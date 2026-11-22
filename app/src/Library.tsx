@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ChevronDown, Columns3, FileDown, FileUp, Inbox, LayoutGrid, MoreHorizontal, Search, Star, Table2, Trash2, Undo2, Upload, X } from "lucide-react";
-import PaperTable, { COLUMN_LABELS, DEFAULT_COLUMN_VISIBILITY, HIDEABLE_COLUMNS, type PaperTableActions } from "./PaperTable";
+import { CheckCircle2, ChevronDown, Columns3, FileDown, FileUp, Inbox, LayoutGrid, MoreHorizontal, Search, Star, Table2, Trash2, Undo2, Upload, X } from "lucide-react";
+import PaperTable, { COLUMN_LABELS, DEFAULT_COLUMN_VISIBILITY, HIDEABLE_COLUMNS, type JobProgress, type PaperTableActions } from "./PaperTable";
 import type { ColumnSizingState, VisibilityState } from "@tanstack/react-table";
 import FloatingLayer from "./FloatingLayer";
 import { PaperMenuItems, type CitationFormat, type PaperMenuActions } from "./PaperMenu";
@@ -9,7 +9,19 @@ import IdentifierImport from "./IdentifierImport";
 import { matchVenueTier } from "./venueTier";
 import { setPaperDragData } from "./drag";
 import Snippet from "./Snippet";
-import type { PaperSort, PaperSummary } from "./types";
+import type { AppInfo, PaperSort, PaperSummary } from "./types";
+
+/** Batch G5: the one-click status/translation pills above the list. */
+export type LibraryFilterKind = "all" | "unread" | "reading" | "read" | "has_translation" | "favorite";
+
+export const QUICK_FILTERS: { key: LibraryFilterKind; label: string }[] = [
+  { key: "all", label: "全部" },
+  { key: "unread", label: "未读" },
+  { key: "reading", label: "在读" },
+  { key: "read", label: "已读" },
+  { key: "has_translation", label: "已有译文" },
+  { key: "favorite", label: "星标" },
+];
 
 type Props = {
   papers: PaperSummary[];
@@ -18,6 +30,14 @@ type Props = {
   offset: number; pageSize: number; onOffset: (offset: number) => void;
   query: string; onQuery: (q: string) => void;
   title?: string;
+  /** Batch G5: active quick-filter pill (undefined = a tree/trash filter is active). */
+  filterKind?: LibraryFilterKind;
+  onFilter?: (kind: LibraryFilterKind) => void;
+  /** Batch G5: onboarding step 1 reads the live credential status. */
+  appInfo?: AppInfo | null;
+  onConfigureApiKey?: () => void;
+  /** Batch G6: per-paper translation progress (App job tracker). */
+  jobProgress?: Record<string, JobProgress>;
   onOpen: (p: PaperSummary, jump?: { page: number; query?: string; versionId?: string }) => void;
   onInspect?: (p: PaperSummary) => void;
   inspectedId?: string;
@@ -54,6 +74,10 @@ type Props = {
   onImported?: (message: string) => void;
   importing: boolean;
   importProgress?: string;
+  /** Batch G5: row/menu quick actions (translate, export translated PDF, reveal file). */
+  onTranslateQuick?: (p: PaperSummary) => void;
+  onExportTranslated?: (p: PaperSummary) => void;
+  onReveal?: (p: PaperSummary) => void;
 };
 
 const columnsKey = "moonlight-library-columns-v1";
@@ -68,14 +92,16 @@ function initialPrefs(): { visibility: VisibilityState; sizing: ColumnSizingStat
   }
 }
 
+/** Presets only *add* the specialist columns; the G5 default stays compact. */
 const PRESETS: Record<string, Record<string, boolean>> = {
-  overview: { categories: false },
-  reading: { categories: false, citations: false },
-  citations: { categories: false, short_note: false, status: false },
+  overview: {},
+  reading: { short_note: true },
+  citations: { tags: true, venue: true },
 };
 
 export default function Library(props: Props) {
   const { papers, total, loading, error, sort, onSort, offset, pageSize, onOffset, query, onQuery, onOpen, onInspect, inspectedId, onCloseInspect, onImport, onImportBibliography, onImported, onZotero, onToggleFavorite, onTrash, onRestore, onPurge, onExport, onCopyCitation, onBulkExport, onEdit, onOrganize, onSynthesize, onAgent, onShortNote, onRefreshCitations, onTag, onCycleStatus, onMarkMany, onTranslateMany, onTrashMany, onRestoreMany, onPurgeMany, onEmptyTrash, trashed, importing, importProgress } = props;
+  const { filterKind, onFilter, appInfo, onConfigureApiKey, jobProgress } = props;
   const [view, setView] = useState<"table" | "cards">(() => { try { return localStorage.getItem("moonlight-library-view-v1") === "cards" ? "cards" : "table"; } catch { return "table"; } });
   useEffect(() => { try { localStorage.setItem("moonlight-library-view-v1", view); } catch { /* ignore */ } }, [view]);
   const initial = useMemo(initialPrefs, []);
@@ -103,6 +129,11 @@ export default function Library(props: Props) {
   const [bibliographyBusy, setBibliographyBusy] = useState(false);
   const bibliographyInput = useRef<HTMLInputElement>(null);
   const [columnsMenu, setColumnsMenu] = useState<{ x: number; y: number } | null>(null);
+  /** Batch G5: collapsed batch bar → 标记状态 dropdown + ⋯ 更多 overflow menu. */
+  const [statusMenu, setStatusMenu] = useState<{ x: number; y: number } | null>(null);
+  const [batchMore, setBatchMore] = useState<{ x: number; y: number } | null>(null);
+  const statusButton = useRef<HTMLButtonElement>(null);
+  const moreButton = useRef<HTMLButtonElement>(null);
   const importButton = useRef<HTMLButtonElement>(null);
   const columnsButton = useRef<HTMLButtonElement>(null);
   const search = useRef<HTMLInputElement>(null);
@@ -111,6 +142,8 @@ export default function Library(props: Props) {
 
   useEffect(() => { alive.current = true; return () => { alive.current = false; stop.current = true; }; }, []);
   useEffect(() => { const present = new Set(papers.map((paper) => paper.id)); setSelected((old) => new Set([...old].filter((id) => present.has(id)))); }, [papers]);
+  // A new selection or a closed bar must also close its pop-up menus.
+  useEffect(() => { if (!selected.size) { setStatusMenu(null); setBatchMore(null); } }, [selected]);
 
   const refresh = async (ids: string[], force = false) => {
     if (refreshing || !onRefreshCitations) return;
@@ -200,8 +233,12 @@ export default function Library(props: Props) {
 
   const tableActions: PaperTableActions = {
     onOpen, onInspect: onInspect ?? (() => undefined), onToggleFavorite, onOrganize, onTag, onEdit, onTrash, onRestore, onPurge, onExport, onCopyCitation, onCycleStatus,
+    onTranslateQuick: props.onTranslateQuick, onExportTranslated: props.onExportTranslated, onReveal: props.onReveal,
   };
-  const menuActions: PaperMenuActions = { onInspect, onOpen, onEdit, onOrganize, onExport, onCopyCitation, onTrash, onRestore, onPurge };
+  const menuActions: PaperMenuActions = {
+    onInspect, onOpen, onEdit, onOrganize, onExport, onCopyCitation, onTrash, onRestore, onPurge,
+    onTranslateQuick: props.onTranslateQuick, onExportTranslated: props.onExportTranslated, onReveal: props.onReveal,
+  };
 
   const preset = (value: string) => {
     setPresetName(value);
@@ -212,6 +249,9 @@ export default function Library(props: Props) {
 
   /** Cross-paper AI calls cost real model tokens: enforce the 2–20 budget in the UI. */
   const crossPaperDisabled = selected.size < 2 || selected.size > 20;
+  const markSelected = (status: "read" | "unread") => { onMarkMany?.([...selected], status); setStatusMenu(null); };
+  /** Batch G5: onboarding only when the library is genuinely empty and unfiltered. */
+  const showOnboarding = !loading && total === 0 && !query.trim() && !trashed && (!filterKind || filterKind === "all") && !error;
 
   const noteEditor = (paper: PaperSummary) => quick?.id === paper.id && (
     <form className="quick-note" onClick={(event) => event.stopPropagation()} onSubmit={(event) => { event.preventDefault(); void saveNote(paper); }}>
@@ -253,6 +293,15 @@ export default function Library(props: Props) {
         </div>
       </header>
 
+      {/* Batch G5: Zotero/小绿鲸-style quick filter pills above the list. */}
+      {!showOnboarding && (
+        <div className="quick-filters" role="group" aria-label="快捷筛选">
+          {QUICK_FILTERS.map((pill) => (
+            <button key={pill.key} className={`filter-pill ${filterKind === pill.key ? "on" : ""}`} aria-pressed={filterKind === pill.key} onClick={() => onFilter?.(pill.key)}>{pill.label}</button>
+          ))}
+        </div>
+      )}
+
       {importMenu && <FloatingLayer x={importMenu.x} y={importMenu.y} onClose={() => setImportMenu(null)} ignore={importButton} className="menu library-menu" label="导入方式">
         <button onClick={() => { setImportMenu(null); onImport(); }}><Upload size={15} />导入本地 PDF</button>
         <button onClick={() => { setImportMenu(null); onZotero(); }}>从 Zotero 导入</button>
@@ -278,7 +327,54 @@ export default function Library(props: Props) {
       {citationMessage && <div className="small citation-status" role="status">{citationMessage}</div>}
       {error && <div className="error-box" role="alert">加载失败：{error}</div>}
 
-      {papers.length === 0 ? (
+      {showOnboarding ? (
+        <section className="onboarding" aria-label="新手引导">
+          <header className="onboarding-head">
+            <h2>欢迎使用 Moonlight</h2>
+            <p>本地优先的论文库：PDF 存在你自己电脑上，翻译与问答用你自己的模型账户。三步就能开始。</p>
+          </header>
+          <ol className="onboarding-steps">
+            <li className="onboarding-step">
+              <span className="step-num" aria-hidden="true">1</span>
+              <div className="step-body">
+                <h3>配置 DeepSeek API Key</h3>
+                <p>翻译、解释与问答都走你自己的 Key；加密保存在本机，不上传、不进日志。</p>
+                {appInfo?.credentialConfigured
+                  ? <span className="step-done" role="status"><CheckCircle2 size={15} />已完成</span>
+                  : <button className="btn primary tiny" disabled={!onConfigureApiKey} onClick={() => onConfigureApiKey?.()}>立即配置</button>}
+              </div>
+            </li>
+            <li className="onboarding-step">
+              <span className="step-num" aria-hidden="true">2</span>
+              <div className="step-body">
+                <h3>导入第一篇论文</h3>
+                <p>PDF 拖进窗口即可导入，也可以粘贴 DOI / arXiv，或从 Zotero 迁移已有的分类与标签。</p>
+                <div className="step-actions">
+                  <button className="btn tiny" onClick={onImport}><Upload size={14} />拖入或选择 PDF</button>
+                  <button className="btn tiny" onClick={() => setIdentifierOpen(true)}>粘贴 DOI 或 arXiv</button>
+                  <button className="btn tiny" onClick={onZotero}>从 Zotero 迁移</button>
+                </div>
+              </div>
+            </li>
+            <li className="onboarding-step">
+              <span className="step-num" aria-hidden="true">3</span>
+              <div className="step-body">
+                <h3>体验原位翻译与 AI 伴读</h3>
+                <p>双语对照、划词即译、整篇导读与追问，都在同一个阅读器里完成。</p>
+                <details className="onboarding-tips">
+                  <summary>快捷键与使用技巧</summary>
+                  <ul>
+                    <li><kbd>双击</kbd> 论文行直接打开阅读器，<kbd>空格</kbd> 先预览右侧信息</li>
+                    <li><kbd>/</kbd> 或 <kbd>Ctrl</kbd>+<kbd>K</kbd> 聚焦搜索，<kbd>Enter</kbd> 打开当前选中论文</li>
+                    <li>把 PDF 直接拖进窗口即可导入，重复文件会自动跳过</li>
+                  </ul>
+                </details>
+              </div>
+            </li>
+          </ol>
+          <button className="btn primary onboarding-cta" onClick={onImport}><Upload size={15} />导入 PDF</button>
+        </section>
+      ) : papers.length === 0 ? (
         <div className="empty">
           <div className="empty-icon"><Inbox size={44} /></div>
           <h2>{loading ? "正在加载论文…" : query ? "没有匹配的论文" : "当前分类没有论文"}</h2>
@@ -287,7 +383,7 @@ export default function Library(props: Props) {
         </div>
       ) : view === "table" ? (
         <PaperTable {...tableActions} papers={papers} total={total} offset={offset} query={query} sort={sort} selected={selected} inspectedId={inspectedId}
-          onCloseInspect={onCloseInspect} onTrashMany={onTrashMany}
+          onCloseInspect={onCloseInspect} onTrashMany={onTrashMany} jobProgress={jobProgress}
           onSelect={toggleOne} onSelectAll={toggleAll} onSort={onSort} onNote={(paper) => { setQuick({ id: paper.id, text: paper.short_note || "", updatedAt: paper.updated_at }); setNoteError(""); }} noteId={quick?.id} renderNote={noteEditor}
           refreshing={refreshing} onRefresh={(id) => void refresh([id], true)} visibility={visibility} onVisibilityChange={changeVisibility} sizing={sizing} onColumnSizingChange={setSizing} />
       ) : (
@@ -300,6 +396,7 @@ export default function Library(props: Props) {
               {virtual.getVirtualItems().map((item) => {
                 const paper = papers[item.index];
                 const tier = matchVenueTier(paper.venue);
+                const job = jobProgress?.[paper.id];
                 return (
                   <div key={item.key} data-index={item.index} ref={virtual.measureElement} style={{ position: "absolute", top: 0, left: 0, width: "100%", paddingBottom: 8, transform: `translateY(${item.start}px)` }}>
                     <div className={`paper-row card-row ${paper.deleted ? "deleted" : ""} ${inspectedId === paper.id ? "inspected" : ""} ${selected.has(paper.id) ? "selected" : ""}`} data-paper-id={paper.id}
@@ -329,6 +426,7 @@ export default function Library(props: Props) {
                           {paper.categories.map((category) => <span className="chip" key={category.id}>{category.name}</span>)}
                           {paper.tags.map((tag) => <button className="chip ghost tag-filter" key={tag.id} onClick={(event) => { event.stopPropagation(); onTag?.(tag.name); }} title={`筛选标签 ${tag.name}`}>#{tag.name}</button>)}
                           {paper.has_translation && <span className="chip accent">已有译文</span>}
+                          {job && <span className={`job-progress-capsule ${job.status}`} role="status" aria-label={jobLabel(job, paper.id)} title={job.phase}>{jobPercentLabel(job)}</span>}
                           <button className={`reading-state ${paper.read_status}`} title="点击切换阅读状态" onClick={(event) => { event.stopPropagation(); onCycleStatus(paper); }}>{(STATUS_LABELS as Record<string, string>)[paper.read_status]}</button>
                         </div>
                       </div>
@@ -361,27 +459,37 @@ export default function Library(props: Props) {
             <button className="btn tiny danger" disabled={!onPurgeMany} onClick={() => { onPurgeMany?.([...selected]); setSelected(new Set()); }}><Trash2 size={13} />永久删除</button>
             <button className="btn tiny danger" disabled={!onEmptyTrash} onClick={() => { onEmptyTrash?.(); setSelected(new Set()); }}>清空回收站</button>
           </> : <>
+            {/* Batch G5: four高频 primary actions keep the floating bar one line tall. */}
+            <button className="btn tiny primary" disabled={!onTranslateMany} onClick={() => onTranslateMany?.([...selected])}>批量翻译</button>
             <button className="btn tiny" disabled={!onOrganize} onClick={() => onOrganize?.([...selected])}>分类 / 标签</button>
-            <button className="btn tiny" disabled={!onSynthesize || crossPaperDisabled}
-              title={crossPaperDisabled ? "跨论文提问需选择 2–20 篇论文" : "跨论文提问"}
-              onClick={() => onSynthesize?.([...selected], "ask")}>💬 跨论文提问</button>
-            <button className="btn tiny" disabled={!onSynthesize || crossPaperDisabled}
-              title={crossPaperDisabled ? "对比矩阵需选择 2–20 篇论文" : "生成对比矩阵"}
-              onClick={() => onSynthesize?.([...selected], "matrix")}>📊 生成对比矩阵</button>
-            <button className="btn tiny" disabled={!onAgent} title="先预览 AI 整理计划，再逐条确认应用"
-              onClick={() => onAgent?.([...selected])}>🤖 整理 Agent</button>
-            <button className="btn tiny" disabled={refreshing || !onRefreshCitations} onClick={() => void refresh([...selected])}>更新引用量</button>
-            {refreshing && <button className="btn tiny" onClick={() => { stop.current = true; }}>停止</button>}
-            <button className="btn tiny" disabled={!onMarkMany} onClick={() => onMarkMany?.([...selected], "read")}>标记已读</button>
-            <button className="btn tiny" disabled={!onMarkMany} onClick={() => onMarkMany?.([...selected], "unread")}>标记未读</button>
-            <button className="btn tiny" disabled={!onTranslateMany} onClick={() => onTranslateMany?.([...selected])}>批量翻译</button>
-            <button className="btn tiny" disabled={!onBulkExport} onClick={() => onBulkExport?.([...selected], "bibtex")}><FileDown size={13} />导出 BibTeX</button>
-            <button className="btn tiny" disabled={!onBulkExport} onClick={() => onBulkExport?.([...selected], "ris")}><FileDown size={13} />导出 RIS</button>
+            <button ref={statusButton} className="btn tiny icon-text" disabled={!onMarkMany} aria-haspopup="menu" aria-expanded={!!statusMenu} onClick={() => setStatusMenu(statusMenu ? null : anchorOf(statusButton.current))}>标记状态<ChevronDown size={12} /></button>
             <button className="btn tiny danger" disabled={!onTrashMany} onClick={() => { onTrashMany?.([...selected]); setSelected(new Set()); }}><Trash2 size={13} />移到回收站</button>
+            <button ref={moreButton} className="btn tiny icon-text" aria-label="更多批量操作" aria-haspopup="menu" aria-expanded={!!batchMore} title="更多批量操作" onClick={() => setBatchMore(batchMore ? null : anchorOf(moreButton.current))}>⋯ 更多</button>
           </>}
           <button className="btn tiny ghost" onClick={() => setSelected(new Set())}>取消选择</button>
         </div>
       )}
+
+      {statusMenu && <FloatingLayer x={statusMenu.x} y={statusMenu.y} onClose={() => setStatusMenu(null)} ignore={statusButton} className="menu batch-menu" label="标记状态">
+        <button onClick={() => markSelected("read")}>标记已读</button>
+        <button onClick={() => markSelected("unread")}>标记未读</button>
+      </FloatingLayer>}
+
+      {batchMore && <FloatingLayer x={batchMore.x} y={batchMore.y} onClose={() => setBatchMore(null)} ignore={moreButton} className="menu batch-menu" label="更多批量操作">
+        <button disabled={!onSynthesize || crossPaperDisabled}
+          title={crossPaperDisabled ? "跨论文提问需选择 2–20 篇论文" : "跨论文提问"}
+          onClick={() => { setBatchMore(null); onSynthesize?.([...selected], "ask"); }}>💬 跨论文提问</button>
+        <button disabled={!onSynthesize || crossPaperDisabled}
+          title={crossPaperDisabled ? "对比矩阵需选择 2–20 篇论文" : "生成对比矩阵"}
+          onClick={() => { setBatchMore(null); onSynthesize?.([...selected], "matrix"); }}>📊 生成对比矩阵</button>
+        <button disabled={!onAgent} title="先预览 AI 整理计划，再逐条确认应用"
+          onClick={() => { setBatchMore(null); onAgent?.([...selected]); }}>🤖 整理 Agent</button>
+        <button disabled={refreshing || !onRefreshCitations} onClick={() => void refresh([...selected])}>更新引用量</button>
+        {refreshing && <button onClick={() => { stop.current = true; }}>停止更新</button>}
+        <div className="menu-sep" />
+        <button disabled={!onBulkExport} onClick={() => { setBatchMore(null); onBulkExport?.([...selected], "bibtex"); }}><FileDown size={13} />导出 BibTeX</button>
+        <button disabled={!onBulkExport} onClick={() => { setBatchMore(null); onBulkExport?.([...selected], "ris"); }}><FileDown size={13} />导出 RIS</button>
+      </FloatingLayer>}
 
       <div className="pagination">
         <button className="btn tiny" disabled={loading || offset === 0} onClick={() => onOffset(Math.max(0, offset - pageSize))}>上一页</button>
@@ -400,6 +508,15 @@ export default function Library(props: Props) {
 }
 
 const STATUS_LABELS = { unread: "未读", reading: "在读", read: "已读" };
+
+const JOB_LABELS: Record<string, string> = { queued: "排队中", pending: "排队中", running: "翻译中", translating: "翻译中", indexing: "索引中" };
+
+function jobPercent(job: JobProgress): number | null {
+  if (typeof job.progress === "number" && Number.isFinite(job.progress)) return Math.max(0, Math.min(100, Math.round(job.progress)));
+  return null;
+}
+function jobPercentLabel(job: JobProgress) { const percent = jobPercent(job); return percent == null ? (JOB_LABELS[job.status] || job.status) : `${percent}%`; }
+function jobLabel(job: JobProgress, paperId: string) { return `论文 ${paperId} ${jobPercent(job) == null ? (JOB_LABELS[job.status] || job.status) : `翻译进度 ${jobPercent(job)}%`}`; }
 
 /** File.text() fallback for engines (older jsdom/WebViews) without Blob.text. */
 function readFileText(file: File): Promise<string> {

@@ -1,0 +1,120 @@
+/**
+ * Batch G8 · C10: a one-second model switcher for the reader's AI composer.
+ *
+ * It is deliberately a *pill + light menu*: the settings dialog owns the full
+ * preset editor; this component only binds the Q&A role to a saved preset and
+ * links to the advanced editor.  All styling is Moonlight CSS (no Tailwind).
+ */
+import { useMemo, useRef, useState } from "react";
+import { Check, ChevronDown, Settings2, Sparkles } from "lucide-react";
+import FloatingLayer from "./FloatingLayer";
+
+export type PresetSummary = {
+  id: string;
+  name: string;
+  provider_preset?: string;
+  base_url?: string;
+  model: string;
+  supports_thinking?: boolean;
+  key_configured?: boolean;
+};
+
+type Props = {
+  presets: PresetSummary[];
+  value?: string;
+  onChange: (id: string) => void;
+  onManage?: () => void;
+  disabled?: boolean;
+};
+
+const PROVIDER_LABEL: Record<string, string> = {
+  deepseek: "DeepSeek",
+  openai: "OpenAI",
+  custom: "自定义",
+};
+
+export default function ModelPresetPicker({ presets, value, onChange, onManage, disabled = false }: Props) {
+  const [open, setOpen] = useState(false);
+  const [anchor, setAnchor] = useState({ x: 0, y: 0 });
+  const button = useRef<HTMLButtonElement>(null);
+  const current = useMemo(
+    () => presets.find((preset) => preset.id === value) ?? presets[0],
+    [presets, value],
+  );
+
+  const toggle = () => {
+    const rect = button.current?.getBoundingClientRect();
+    if (rect) setAnchor({ x: rect.left + rect.width / 2, y: rect.top });
+    setOpen((state) => !state);
+  };
+
+  return (
+    <>
+      <button
+        ref={button}
+        type="button"
+        className={open ? "model-pill on" : "model-pill"}
+        aria-label="AI 问答模型"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        title={current ? `${current.name} · ${current.model}` : "选择问答模型"}
+        disabled={disabled}
+        onClick={toggle}
+      >
+        <Sparkles size={12} />
+        <span className="model-pill-name">{current ? current.name : "默认模型"}</span>
+        {current && <span className="model-pill-id">{current.model}</span>}
+        <ChevronDown size={12} />
+      </button>
+      {open && (
+        <FloatingLayer
+          x={anchor.x}
+          y={anchor.y}
+          placement="above"
+          gap={6}
+          className="model-picker menu"
+          label="AI 问答模型"
+          ignore={button}
+          onClose={() => setOpen(false)}
+        >
+          <div className="menu-head">AI 问答模型</div>
+          {presets.length === 0 && <p className="muted small model-picker-empty">还没有模型预设，请先在设置里配置 API Key。</p>}
+          {presets.map((preset) => (
+            <button
+              key={preset.id}
+              className={preset.id === current?.id ? "model-option on" : "model-option"}
+              aria-pressed={preset.id === current?.id}
+              onClick={() => {
+                setOpen(false);
+                if (preset.id !== current?.id) onChange(preset.id);
+              }}
+            >
+              <span className="model-option-main">
+                <strong>{preset.name}</strong>
+                <span className="muted small">
+                  {PROVIDER_LABEL[preset.provider_preset || "custom"] || preset.provider_preset} · {preset.model}
+                </span>
+              </span>
+              {preset.supports_thinking !== false && <span className="chip">思考</span>}
+              {preset.id === current?.id && <Check size={14} />}
+            </button>
+          ))}
+          {onManage && (
+            <>
+              <div className="menu-sep" />
+              <button
+                className="model-manage"
+                onClick={() => {
+                  setOpen(false);
+                  onManage();
+                }}
+              >
+                <Settings2 size={13} />管理模型预设…
+              </button>
+            </>
+          )}
+        </FloatingLayer>
+      )}
+    </>
+  );
+}

@@ -21,6 +21,108 @@ const FIT_PAGE_PADDING = 12;
 const FIT_SCROLLBAR_MARGIN = 24;
 /** Total horizontal inset removed from the scroll container before fitting. */
 const FIT_HORIZONTAL_INSET = FIT_PAGE_PADDING + FIT_SCROLLBAR_MARGIN;
+/** Batch G7: the four right angles the reader toolbar can rotate the page to. */
+export type Rotation = 0 | 90 | 180 | 270;
+/** Batch G8: visual style of an annotation (`highlight` is the legacy default). */
+export type AnnotationStyle = "highlight" | "underline" | "strikeout";
+/**
+ * Batch G7: normalises a rotation input to 0/90/180/270. Anything missing,
+ * negative or non-cardinal falls back to 0 so a bad prop can never tilt the
+ * page geometry the link/annotation hit-testing depends on.
+ */
+export function normalizeRotation(value?: number | null): Rotation {
+  const raw = Number(value);
+  if (!Number.isFinite(raw)) return 0;
+  const turns = ((Math.trunc(raw / 90) * 90) % 360 + 360) % 360;
+  return (turns === 90 || turns === 180 || turns === 270 ? turns : 0);
+}
+
+/**
+ * Batch G7: **the only** way a pdf.js viewport is created in this pane.
+ *
+ * `extraRotation` is the reader's temporary 90° step on top of the page's own
+ * `/Rotate`; every call site has to go through here, because a viewport built
+ * with a different rotation than the canvas makes link rectangles, text-layer
+ * hit-testing and annotation boxes drift after a page turn (spec G7).
+ */
+export function getEffectiveViewport(
+  page: { rotate?: number; getViewport: (options: { scale: number; rotation?: number }) => any },
+  scale: number,
+  extraRotation?: number,
+) {
+  const rotation = ((Number(page?.rotate) || 0) + normalizeRotation(extraRotation)) % 360;
+  return page.getViewport({ scale, rotation: (rotation + 360) % 360 });
+}
+
+/** Intrinsic page size from the displayed (rotated) one: 90°/270° swap the axes. */
+function intrinsicSize(display: { w: number; h: number }, rotation?: number) {
+  return normalizeRotation(rotation) % 180 !== 0 ? { w: display.h, h: display.w } : { w: display.w, h: display.h };
+}
+
+/** Display (rotated) page size from the intrinsic one. */
+function displaySize(natural: { width: number; height: number }, rotation?: number) {
+  return normalizeRotation(rotation) % 180 !== 0
+    ? { width: natural.height, height: natural.width }
+    : { width: natural.width, height: natural.height };
+}
+
+/**
+ * Batch G8: selection/animation rects may sit a hair outside the page after a
+ * rotation, so every emitted 0-1 rect is clamped back into the sheet.
+ */
+function clampRect(rect: Rect): Rect {
+  const x = Math.max(0, Math.min(1, Number(rect.x) || 0));
+  const y = Math.max(0, Math.min(1, Number(rect.y) || 0));
+  const w = Math.max(0, Math.min(1 - x, Number(rect.w) || 0));
+  const h = Math.max(0, Math.min(1 - y, Number(rect.h) || 0));
+  return { x, y, w, h };
+}
+
+/**
+ * Batch G7: natural (intrinsic page) 0-1 rect → displayed 0-1 rect for the
+ * current rotation. Annotations are stored in *unrotated* page space, so they
+ * are rotated for display only and stay valid at every angle.
+ */
+export function rotateRectToDisplay(rect: Rect, rotation?: number): Rect {
+  const r = normalizeRotation(rotation);
+  if (r === 90) return { x: 1 - rect.y - rect.h, y: rect.x, w: rect.h, h: rect.w };
+  if (r === 180) return { x: 1 - rect.x - rect.w, y: 1 - rect.y - rect.h, w: rect.w, h: rect.h };
+  if (r === 270) return { x: rect.y, y: 1 - rect.x - rect.w, w: rect.h, h: rect.w };
+  return { x: rect.x, y: rect.y, w: rect.w, h: rect.h };
+}
+
+/** Inverse of {@link rotateRectToDisplay}: displayed 0-1 rect → natural rect. */
+export function rotateRectFromDisplay(rect: Rect, rotation?: number): Rect {
+  const r = normalizeRotation(rotation);
+  if (r === 90) return { x: rect.y, y: 1 - rect.x - rect.w, w: rect.h, h: rect.w };
+  if (r === 180) return { x: 1 - rect.x - rect.w, y: 1 - rect.y - rect.h, w: rect.w, h: rect.h };
+  if (r === 270) return { x: 1 - rect.y - rect.h, y: rect.x, w: rect.h, h: rect.w };
+  return { x: rect.x, y: rect.y, w: rect.w, h: rect.h };
+}
+
+/** Display-normalised point → natural-normalised point (inverse rotation). */
+export function rotatePointFromDisplay(x: number, y: number, rotation?: number) {
+  const r = normalizeRotation(rotation);
+  if (r === 90) return { x: y, y: 1 - x };
+  if (r === 180) return { x: 1 - x, y: 1 - y };
+  if (r === 270) return { x: 1 - y, y: x };
+  return { x, y };
+}
+
+/** Natural page-pixel bbox (`[l, t, r, b]`, in points) → displayed pixel box. */
+function boxToDisplay(box: number[], natural: { width: number; height: number }, rotation: number, scale: number) {
+  const [left, top, right, bottom] = box.map(Number);
+  if (!natural || !natural.width || !natural.height) return { left: 0, top: 0, width: 0, height: 0 };
+  const display = rotateRectToDisplay({
+    x: left / natural.width, y: top / natural.height,
+    w: (right - left) / natural.width, h: (bottom - top) / natural.height,
+  }, rotation);
+  const size = displaySize(natural, rotation);
+  const width = size.width * scale;
+  const height = size.height * scale;
+  return { left: display.x * width, top: display.y * height, width: display.w * width, height: display.h * height };
+}
+
 export type Selection = {
   page: number; rects: Rect[]; quote: string; side: "source" | "translated";
   /** Anchor point (centre-top of the selection) kept for older callers/tests. */
@@ -109,6 +211,21 @@ type Props = {
   alignedBox?: { page: number; bbox: number[] } | null;
   /** Report a paragraph point (natural PDF coordinates) on click/hover. */
   onParagraphPoint?: (point: { page: number; x: number; y: number } | null, kind: "hover" | "click") => void;
+  /**
+   * Batch G7: temporary 90° reading rotation laid on top of the page's own
+   * `/Rotate`. Missing/undefined means 0 (never tilts existing layouts).
+   */
+  rotation?: Rotation;
+  /**
+   * Batch G7: hand tool. A pointer drag pans the pane (`cursor: grab`), text
+   * selection and reference clicks are suppressed, and the wheel still scrolls.
+   */
+  handMode?: boolean;
+  /**
+   * Batch G8: style of the annotation about to be created. The live selection
+   * preview follows it (underline / strikeout draw a line instead of a block).
+   */
+  annotationStyle?: AnnotationStyle;
 };
 
 type LinkBox = { left: number; top: number; width: number; height: number; url?: string; dest?: unknown };
@@ -460,8 +577,13 @@ export function pixelBudget(longEdgeCssPx: number, devicePixelRatio: number): nu
   return devicePixelRatio >= 2 && physicalLongEdge >= 2560 ? 12_582_912 : 8_388_608;
 }
 
-const PageView = memo(function PageView({ doc, index, scale, annotations, onSize, onBlocks, loadOcr, textRevision, focus, onNativeText, onHighlightClick, onLink, findHits, activeMatchIndex, alignedBox, autoCrop, onCrop }: {
+const PageView = memo(function PageView({ doc, index, scale, rotation, annotations, draftRects, draftStyle, onSize, onBlocks, loadOcr, textRevision, focus, onNativeText, onHighlightClick, onLink, findHits, activeMatchIndex, alignedBox, autoCrop, onCrop }: {
   doc: pdfjsLib.PDFDocumentProxy; index: number; scale: number; annotations: Annotation[];
+  /** Batch G7: extra 90° reading rotation (annotations are stored unrotated). */
+  rotation: Rotation;
+  /** Batch G8: live selection preview rects (natural page space). */
+  draftRects?: Rect[];
+  draftStyle?: AnnotationStyle;
   onSize: (index: number, width: number, height: number) => void;
   onBlocks: (index: number, blocks: Block[]) => void;
   loadOcr?: (page:number) => Promise<Block[]>;
@@ -512,11 +634,12 @@ const PageView = memo(function PageView({ doc, index, scale, annotations, onSize
     if (existingCache && existingCache.doc === doc && existingCache.index === index) {
       const existingCanvas = mount.current?.querySelector("canvas");
       if (existingCanvas) {
-        existingCanvas.style.width = `${existingCache.natural.width * scale}px`;
-        existingCanvas.style.height = `${existingCache.natural.height * scale}px`;
+        const shown = displaySize(existingCache.natural, rotation);
+        existingCanvas.style.width = `${shown.width * scale}px`;
+        existingCanvas.style.height = `${shown.height * scale}px`;
       }
       if (existingCache.rawLinks.length) {
-        setLinks(computeLinks(existingCache.rawLinks, existingCache.page.getViewport({ scale })));
+        setLinks(computeLinks(existingCache.rawLinks, getEffectiveViewport(existingCache.page, scale, rotation)));
       }
     } else {
       setLinks([]);
@@ -532,9 +655,13 @@ const PageView = memo(function PageView({ doc, index, scale, annotations, onSize
         const reusePage = cached && cached.doc === doc && cached.index === index ? cached.page : undefined;
         const page = reusePage ?? await doc.getPage(index + 1);
         if (cancelled) { if (!reusePage) page.cleanup(); return; }
-        const naturalViewport = page.getViewport({ scale: 1 });
+        // Text/OCR geometry never carries the reading rotation: blocks are
+        // indexed in *intrinsic* page coordinates so alignment and evidence
+        // stay valid whichever way the sheet is displayed.
+        const naturalViewport = getEffectiveViewport(page, 1, 0);
         const natural = { width: naturalViewport.width, height: naturalViewport.height };
-        onSize(index, natural.width, natural.height);
+        const shown = displaySize(natural, rotation);
+        onSize(index, shown.width, shown.height);
         const rawLinks = cached && reusePage
           ? cached.rawLinks
           : (typeof page.getAnnotations === "function" ? await page.getAnnotations({ intent: "display" }).catch(() => [] as any[]) : []);
@@ -550,12 +677,16 @@ const PageView = memo(function PageView({ doc, index, scale, annotations, onSize
         if (native.length && !saved.length) onBlocks(index, native);
       }
 
-      const viewport = cached.page.getViewport({ scale });
+      // The one viewport used for the canvas, text layer and link hot zones.
+      const viewport = getEffectiveViewport(cached.page, scale, rotation);
       // Auto-crop margins: compute the body envelope from the text layer boxes
       // and report it so the holder can clip the whitespace. Page geometry,
       // pdf.js coordinates and normalised 0-1 annotations are untouched.
+      // A rotated sheet has no axis-aligned envelope, so cropping pauses.
       naturalRef.current = cached.natural;
-      const envelope = autoCrop ? contentEnvelope([...cached.native, ...cached.saved], cached.natural) : null;
+      const envelope = autoCrop && normalizeRotation(rotation) === 0
+        ? contentEnvelope([...cached.native, ...cached.saved], cached.natural)
+        : null;
       const signature = envelope ? `${envelope.x},${envelope.y},${envelope.w},${envelope.h}` : "";
       if (signature !== cropSignature.current) {
         cropSignature.current = signature;
@@ -580,7 +711,7 @@ const PageView = memo(function PageView({ doc, index, scale, annotations, onSize
       const ctx = canvas.getContext("2d");
       if (!ctx) throw new Error("无法创建 PDF 画布");
       task = cached.page.render({ canvasContext: ctx, viewport, transform: dpr === 1 ? undefined : [dpr, 0, 0, dpr, 0, 0] });
-      if (cached.saved.length) {
+      if (cached.saved.length && normalized === 0) {
         const measure = document.createElement('canvas').getContext('2d');
         for (const block of cached.saved) {
           const [x, y, right, bottom] = block.bbox;
@@ -625,8 +756,9 @@ const PageView = memo(function PageView({ doc, index, scale, annotations, onSize
       if (task) void task.promise.catch(() => undefined).finally(releaseOffscreen);
       else releaseOffscreen();
     };
-  }, [doc, index, scale, onSize, onBlocks, loadOcr, textRevision, onNativeText, onLink, autoCrop, onCrop]);
+  }, [doc, index, scale, rotation, onSize, onBlocks, loadOcr, textRevision, onNativeText, onLink, autoCrop, onCrop]);
   const natural = naturalRef.current;
+  const normalized = normalizeRotation(rotation);
   return <>
     <div className={`page-inner${crop ? " cropped" : ""}`} style={crop && natural ? {
       width: `${natural.width * scale}px`, height: `${natural.height * scale}px`,
@@ -642,10 +774,30 @@ const PageView = memo(function PageView({ doc, index, scale, annotations, onSize
         : <button key={key} type="button" className="pdf-link" title="预览并跳转到文中位置" onClick={(event) => onLink?.(box.dest, { x: event.clientX, y: event.clientY })} style={{ left: box.left, top: box.top, width: box.width, height: box.height }} />)}
     </div>}
     <div className="highlightLayer">
-      {annotations.flatMap((a) => a.rects.map((r, i) => <div key={`${a.id}:${i}`} className={`highlight ${a.color}`} title={a.comment || a.quote} onClick={(event) => { event.stopPropagation(); onHighlightClick?.(a, event.clientX, event.clientY); }} style={{ left: `${r.x * 100}%`, top: `${r.y * 100}%`, width: `${r.w * 100}%`, height: `${r.h * 100}%` }} />))}
-      {findHits?.map((hit) => hit.bbox.length === 4 && <div key={`find-${hit.globalIndex}`} className={`find-hit ${activeMatchIndex === hit.globalIndex ? "on" : ""}`} style={{ left: hit.bbox[0] * scale, top: hit.bbox[1] * scale, width: Math.max(2, (hit.bbox[2] - hit.bbox[0]) * scale), height: Math.max(2, (hit.bbox[3] - hit.bbox[1]) * scale) }} />)}
-      {alignedBox && alignedBox.length === 4 && <div className="alignment-focus" style={{ left: alignedBox[0]*scale, top: alignedBox[1]*scale, width: (alignedBox[2]-alignedBox[0])*scale, height: (alignedBox[3]-alignedBox[1])*scale }} />}
-      {focus && focus.length === 4 && <div className="evidence-focus" style={{ left: focus[0]*scale, top: focus[1]*scale, width: (focus[2]-focus[0])*scale, height: (focus[3]-focus[1])*scale }} />}
+      {annotations.flatMap((a) => a.rects.map((r, i) => {
+        // Annotations are stored in unrotated page space; only the *display*
+        // rect follows the reading rotation (spec G7 hit-testing contract).
+        const box = rotateRectToDisplay(r, normalized);
+        const style = a.style ?? "highlight";
+        return <div key={`${a.id}:${i}`} className={`highlight ${a.color} style-${style}`} data-style={style} title={a.comment || a.quote} onClick={(event) => { event.stopPropagation(); onHighlightClick?.(a, event.clientX, event.clientY); }} style={{ left: `${box.x * 100}%`, top: `${box.y * 100}%`, width: `${box.w * 100}%`, height: `${box.h * 100}%` }} />;
+      }))}
+      {(draftRects ?? EMPTY_RECTS).map((r, i) => {
+        const box = rotateRectToDisplay(r, normalized);
+        const style = draftStyle ?? "highlight";
+        return <div key={`draft-${i}`} className={`highlight draft style-${style}`} data-style={style} aria-hidden="true" style={{ left: `${box.x * 100}%`, top: `${box.y * 100}%`, width: `${box.w * 100}%`, height: `${box.h * 100}%` }} />;
+      })}
+      {findHits?.map((hit) => hit.bbox.length === 4 && (() => {
+        const box = boxToDisplay(hit.bbox, natural ?? { width: 0, height: 0 }, normalized, scale);
+        return <div key={`find-${hit.globalIndex}`} className={`find-hit ${activeMatchIndex === hit.globalIndex ? "on" : ""}`} style={{ left: box.left, top: box.top, width: Math.max(2, box.width), height: Math.max(2, box.height) }} />;
+      })())}
+      {alignedBox && alignedBox.length === 4 && (() => {
+        const box = boxToDisplay(alignedBox, natural ?? { width: 0, height: 0 }, normalized, scale);
+        return <div className="alignment-focus" style={{ left: box.left, top: box.top, width: box.width, height: box.height }} />;
+      })()}
+      {focus && focus.length === 4 && (() => {
+        const box = boxToDisplay(focus, natural ?? { width: 0, height: 0 }, normalized, scale);
+        return <div className="evidence-focus" style={{ left: box.left, top: box.top, width: box.width, height: box.height }} />;
+      })()}
     </div>
     </div>
   </>;
@@ -662,7 +814,7 @@ type ZoomAnchor = {
 };
 
 export default function PdfPane(props: Props) {
-  const { bytes, url, scale, annotations, registerApi, side } = props;
+  const { bytes, url, scale, annotations, registerApi, side, rotation = 0 } = props;
   const latest = useRef(props); latest.current = props;
   const scroll = useRef<HTMLDivElement>(null);
   const [doc, setDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
@@ -690,6 +842,8 @@ export default function PdfPane(props: Props) {
   const pendingZoomScroll = useRef<{ top: number; left: number } | null>(null);
   const lastScroll = useRef({ top: 0, left: 0 });
   const [spacePan, setSpacePan] = useState(false);
+  /** Explicit hand tool (H) OR a held Space temporarily turns the pane into a hand. */
+  const hand = !!props.handMode || spacePan;
   const [panning, setPanning] = useState(false);
   const pan = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
   const virtual = useVirtualizer<HTMLDivElement, HTMLDivElement>({
@@ -1093,7 +1247,7 @@ export default function PdfPane(props: Props) {
   const onPanPointerDown = (event: ReactPointerEvent) => {
     const element = scroll.current;
     if (!element || area.current) return;
-    if (!(spacePan || event.button === 1)) return;
+    if (!(hand || event.button === 1)) return;
     event.preventDefault();
     pan.current = { x: event.clientX, y: event.clientY, left: element.scrollLeft, top: element.scrollTop };
     setPanning(true);
@@ -1499,13 +1653,13 @@ export default function PdfPane(props: Props) {
   const width = (widest || natural.w) * scale + 32;
   const userInput = () => { programmatic.current = false; };
   return <div className={`pane pane-${side}`}>
-    <div className={`pane-scroll ${spacePan ? "grab" : ""} ${panning ? "grabbing" : ""}${props.areaMode ? " area-mode" : ""}`} ref={scroll} onScroll={handleScroll}
-      onMouseUp={(event) => { if (event.altKey) return; handleSelection(); if (handleTextReference(event)) return; handleParagraphUp(event); }}
+    <div className={`pane-scroll ${hand ? "grab" : ""} ${panning ? "grabbing" : ""}${props.areaMode ? " area-mode" : ""}`} ref={scroll} onScroll={handleScroll}
+      onMouseUp={(event) => { if (event.altKey || hand) return; handleSelection(); if (handleTextReference(event)) return; handleParagraphUp(event); }}
       onMouseMove={handleParagraphHover}
       onMouseLeave={() => { window.clearTimeout(hoverTimer.current); latest.current.onParagraphPoint?.(null, "hover"); }}
       onPointerEnter={() => { hover.current = true; }} onPointerLeave={() => { hover.current = false; }}
       onWheelCapture={userInput} onPointerDownCapture={userInput} onKeyDownCapture={userInput}
-      onPointerDown={(event) => { refPress.current = { x: event.clientX, y: event.clientY }; refDragged.current = false; trackPointerDown(event); onAreaPointerDown(event); onPanPointerDown(event); }}
+      onPointerDown={(event) => { refPress.current = { x: event.clientX, y: event.clientY }; refDragged.current = false; if (hand) { onPanPointerDown(event); return; } trackPointerDown(event); onAreaPointerDown(event); onPanPointerDown(event); }}
       onPointerMove={(event) => { const pressed = refPress.current; if (pressed && Math.hypot(event.clientX - pressed.x, event.clientY - pressed.y) > 6) refDragged.current = true; trackPointerMove(event); onAreaPointerMove(event); onPanPointerMove(event); }}
       onPointerUp={(event) => { trackPointerUp(event); onAreaPointerUp(event); onPanPointerUp(); }}
       onPointerCancel={(event) => { trackPointerUp(event); onPanPointerUp(); }}
@@ -1519,7 +1673,7 @@ export default function PdfPane(props: Props) {
           const fullWidth = (sizes.current.get(item.index)?.w ?? natural.w) * scale;
           return <div key={item.key} className="page-holder" data-page={item.index+1}
             style={{ width: crop ? crop.w * scale : fullWidth, height: item.size, position: "absolute", top: 0, left: "50%", transform: `translate(-50%, ${item.start}px)`, "--scale-factor": scale } as React.CSSProperties}>
-            <PageView doc={doc} index={item.index} scale={scale} annotations={byPage.get(item.index) ?? EMPTY_ANNOTATIONS}
+            <PageView doc={doc} index={item.index} scale={scale} rotation={rotation} draftStyle={props.annotationStyle} annotations={byPage.get(item.index) ?? EMPTY_ANNOTATIONS}
               onSize={onSize} onBlocks={onBlocks} loadOcr={props.loadOcr} textRevision={props.textRevision} focus={focus?.page === item.index ? focus.bbox : undefined}
               onNativeText={onNativeText} onHighlightClick={onHighlightClick} onLink={resolveDest}
               autoCrop={props.autoCrop} onCrop={onCrop}
@@ -1534,3 +1688,4 @@ export default function PdfPane(props: Props) {
   </div>;
 }
 const EMPTY_ANNOTATIONS: Annotation[] = [];
+const EMPTY_RECTS: Rect[] = [];

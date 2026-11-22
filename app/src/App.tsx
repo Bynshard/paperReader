@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Circle, FileText, LibraryBig, ListChecks, MailOpen, Moon, Settings, Star, Trash2, UploadCloud, X } from "lucide-react";
-import Library from "./Library";
+import Library, { type LibraryFilterKind } from "./Library";
 import FolderTreeView from "./FolderTree";
 import FolderManager from "./FolderManager";
 import OrganizePapers from "./OrganizePapers";
@@ -17,6 +17,8 @@ import LibraryAgentModal from "./LibraryAgentModal";
 import { useConfirm } from "./ConfirmDialog";
 import { api } from "./api";
 import type { CitationFormat } from "./PaperMenu";
+import type { JobProgress } from "./PaperTable";
+import { jobPercent } from "./PaperTable";
 import type { AppInfo, Paper, PaperPageOptions, PaperSort, PaperSummary } from "./types";
 
 const Reader = lazy(() => import("./Reader"));
@@ -28,9 +30,24 @@ type Filter =
   | { kind: "all" }
   | { kind: "favorite" }
   | { kind: "unread" }
+  | { kind: "reading" }
+  | { kind: "read" }
+  | { kind: "has_translation" }
   | { kind: "trash" }
   | { kind: "category"; id: string; name: string }
   | { kind: "tag"; name: string };
+
+/** Batch G5: pill key → filter object, shared by the sidebar and Library pills. */
+const PILL_FILTERS: Record<LibraryFilterKind, Filter> = {
+  all: { kind: "all" },
+  favorite: { kind: "favorite" },
+  unread: { kind: "unread" },
+  reading: { kind: "reading" },
+  read: { kind: "read" },
+  has_translation: { kind: "has_translation" },
+};
+
+const ACTIVE_JOB_STATUSES = ["queued", "pending", "running", "translating", "indexing"];
 
 type InspectState = { summary: PaperSummary; paper: Paper | null; loading: boolean; error?: string };
 
@@ -87,6 +104,9 @@ export default function App() {
   if (filter.kind === "trash") opts.trashed = true;
   if (filter.kind === "favorite") opts.favorite = true;
   if (filter.kind === "unread") opts.status = "unread";
+  if (filter.kind === "reading") opts.status = "reading";
+  if (filter.kind === "read") opts.status = "read";
+  if (filter.kind === "has_translation") opts.has_translation = true;
   if (filter.kind === "category") opts.category = filter.id;
   if (filter.kind === "tag") opts.tag = filter.name;
   const pageQuery = useQuery({ queryKey: ["papers", opts], queryFn: () => api.paperPage(opts), enabled: activeTabId === "library" });
@@ -94,6 +114,53 @@ export default function App() {
   const syncQuery = useQuery({ queryKey: ["sync-status"], queryFn: api.syncStatus, refetchInterval: 5000, retry: false });
   const jobsQuery = useQuery({ queryKey: ["jobs"], queryFn: () => (api.listJobs ? api.listJobs() : Promise.resolve([])), refetchInterval: 5000, retry: false });
   const activeJobs = (jobsQuery.data || []).filter((job) => !["completed", "failed", "cancelled"].includes(job.status)).length;
+
+  /**
+   * Batch G6: one live progress map for the workspace tabs and every list row.
+   * `list_jobs` gives the paper/job mapping (and progress when the sidecar
+   * reports it); `job` events stream finer-grained progress percentages.
+   */
+  const [jobProgress, setJobProgress] = useState<Record<string, JobProgress>>({});
+  const jobsById = useRef<Record<string, string>>({});
+  const progressTouched = useRef<Record<string, number>>({});
+  useEffect(() => {
+    const rows = (jobsQuery.data || []) as { id?: string; paper_id?: string; status?: string; progress?: number; phase?: string }[];
+    const mapped: Record<string, string> = {};
+    const active: Record<string, JobProgress> = {};
+    for (const row of rows) {
+      const paperId = (row as { paper_id?: string }).paper_id;
+      const jobId = (row as { id?: string }).id;
+      const status = String((row as { status?: string }).status || "");
+      const extra = row as { progress?: number; phase?: string };
+      if (paperId && jobId) mapped[String(jobId)] = paperId;
+      if (!paperId || !ACTIVE_JOB_STATUSES.includes(status)) continue;
+      active[paperId] = { status, progress: typeof extra.progress === "number" ? extra.progress : undefined, phase: extra.phase };
+    }
+    jobsById.current = mapped;
+    setJobProgress((previous) => {
+      // Keep locally-known percentages (events / optimistic starts) when the
+      // 5s polling snapshot does not carry a progress number.
+      const next: Record<string, JobProgress> = {};
+      const now = Date.now();
+      for (const [paperId, entry] of Object.entries(active)) {
+        const last = previous[paperId];
+        next[paperId] = {
+          status: entry.status,
+          progress: entry.progress ?? last?.progress,
+          phase: entry.phase ?? last?.phase,
+        };
+      }
+      for (const [paperId, entry] of Object.entries(previous)) {
+        if (next[paperId] || !ACTIVE_JOB_STATUSES.includes(entry.status)) continue;
+        // An optimistically started job may not be in list_jobs yet; prune it
+        // after two minutes if the backend never acknowledges it.
+        if (now - (progressTouched.current[paperId] || 0) < 120_000) next[paperId] = entry;
+      }
+      const same = Object.keys(previous).length === Object.keys(next).length
+        && Object.entries(next).every(([id, entry]) => previous[id]?.status === entry.status && previous[id]?.progress === entry.progress && previous[id]?.phase === entry.phase);
+      return same ? previous : next;
+    });
+  }, [jobsQuery.data]);
 
   const refreshCloud = useCallback(() => {
     void client.invalidateQueries({ queryKey: ["papers"] });
@@ -150,7 +217,27 @@ export default function App() {
   };
 
   useEffect(() => api.onEvent((event) => {
-    if (event.event === "job" && "status" in event && ["completed", "failed", "cancelled"].includes(String(event.status))) refreshCloud();
+    if (event.event === "job") {
+      const payload = event as { jobId?: string; status?: string; progress?: number; phase?: string };
+      const paperId = payload.jobId ? jobsById.current[payload.jobId] : undefined;
+      const terminal = ["completed", "failed", "cancelled"].includes(String(payload.status));
+      if (paperId) {
+        progressTouched.current[paperId] = Date.now();
+        setJobProgress((previous) => {
+          const next = { ...previous };
+          if (terminal) delete next[paperId];
+          else next[paperId] = {
+            status: String(payload.status || "running"),
+            progress: typeof payload.progress === "number" ? payload.progress : previous[paperId]?.progress,
+            phase: payload.phase ?? previous[paperId]?.phase,
+          };
+          return next;
+        });
+      }
+      // A job event is the only place a fresh job id → paper mapping appears.
+      if (terminal || !paperId) void client.invalidateQueries({ queryKey: ["jobs"] });
+      if (terminal) refreshCloud();
+    }
     if (event.event === "import_progress" && "completed" in event) {
       setImportProgress(`${event.completed.toLocaleString()} / ${event.total.toLocaleString()}`);
       void client.invalidateQueries({ queryKey: ["papers"] });
@@ -168,7 +255,9 @@ export default function App() {
   }, [navOpen]);
 
   const changeFilter = (next: Filter) => { setFilter(next); setOffset(0); setActiveTabId("library"); setNavOpen(false); };
-  const title = filter.kind === "category" ? filter.name : filter.kind === "tag" ? `#${filter.name}` : filter.kind === "favorite" ? "星标" : filter.kind === "unread" ? "未读" : filter.kind === "trash" ? "回收站" : "论文库";
+  const title = filter.kind === "category" ? filter.name : filter.kind === "tag" ? `#${filter.name}` : filter.kind === "favorite" ? "星标" : filter.kind === "unread" ? "未读" : filter.kind === "reading" ? "在读" : filter.kind === "read" ? "已读" : filter.kind === "has_translation" ? "已有译文" : filter.kind === "trash" ? "回收站" : "论文库";
+  /** Batch G5: quick-filter pill state (undefined while a folder/tag/trash view is active). */
+  const activePill: LibraryFilterKind | undefined = filter.kind === "category" || filter.kind === "tag" || filter.kind === "trash" ? undefined : filter.kind;
 
   const activateTab = (id: string) => {
     setActiveTabId(id);
@@ -350,10 +439,43 @@ export default function App() {
     if (!ok) return;
     let started = 0;
     try {
-      for (const id of ids) { await api.startTranslate(id); started++; }
+      for (const id of ids) { await api.startTranslate(id); started++; progressTouched.current[id] = Date.now(); }
+      setJobProgress((previous) => { const next = { ...previous }; for (const id of ids) next[id] = { status: "queued", progress: previous[id]?.progress }; return next; });
       void client.invalidateQueries({ queryKey: ["jobs"] });
       setToast(`已加入翻译队列：${started} 篇`);
     } catch (e) { setToast(`批量翻译失败（已加入 ${started} 篇）：${(e as Error).message}`); }
+  };
+
+  /** Batch G5: menu 翻译全文（快速）— thinking stays off for a fast first pass. */
+  const translateQuick = async (paper: PaperSummary) => {
+    try {
+      await api.startTranslate(paper.id, undefined, undefined, false);
+      progressTouched.current[paper.id] = Date.now();
+      setJobProgress((previous) => ({ ...previous, [paper.id]: { status: "queued" } }));
+      void client.invalidateQueries({ queryKey: ["jobs"] });
+      setToast(`已开始快速翻译：${paper.title.slice(0, 40)}`);
+    } catch (e) { setToast(`启动翻译失败：${(e as Error).message}`); }
+  };
+
+  /** Batch G5: menu 导出译文 PDF (only offered for papers with a translation). */
+  const exportTranslated = async (paper: PaperSummary) => {
+    try {
+      const result = await api.exportPdf({ paperId: paper.id, kind: "translated" });
+      if (result.download) setToast("已开始下载译文 PDF");
+      else if (result.saved) setToast(`已导出译文 PDF${result.path ? `：${result.path}` : ""}`);
+    } catch (e) { setToast(`导出译文失败：${(e as Error).message}`); }
+  };
+
+  /** Batch G5: menu 打开文件位置 — resolve the primary version first. */
+  const revealPaper = async (paper: PaperSummary) => {
+    try {
+      const full = await api.getPaper(paper.id);
+      const versions = full.versions || [];
+      const version = versions.find((row) => row.kind === "source") ?? versions[0];
+      if (!version) { setToast("这篇论文还没有可定位的 PDF 文件"); return; }
+      const result = await api.revealVersion({ paperId: paper.id, kind: version.kind, versionId: version.id });
+      if (!result.ok) setToast(result.error || "当前环境无法打开文件管理器，请在桌面端操作");
+    } catch (e) { setToast(`打开文件位置失败：${(e as Error).message}`); }
   };
 
   const updatePaper = (paper: Paper) => {
@@ -480,8 +602,17 @@ export default function App() {
             {tabs.map((tab) => (
               <div key={tab.paper.id} className={`workspace-tab ${activeTabId === tab.paper.id ? "on" : ""}`}
                 onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); closeTab(tab.paper.id); } }}>
-                <button role="tab" aria-selected={activeTabId === tab.paper.id} className="workspace-tab-label" title={tab.paper.title} onClick={() => activateTab(tab.paper.id)}><FileText size={13} /><span>{tab.paper.title}</span></button>
+                <button role="tab" aria-selected={activeTabId === tab.paper.id} className="workspace-tab-label" title={tab.paper.title} onClick={() => activateTab(tab.paper.id)}><FileText size={13} /><span>{tab.paper.title}</span>
+                  {/* Batch G6: background translation progress badge on the reader tab. */}
+                  {(() => {
+                    const job = jobProgress[tab.paper.id];
+                    if (!job) return null;
+                    const percent = jobPercent(job);
+                    return <span className="workspace-tab-progress" role="status" aria-label={`${tab.paper.title} ${percent == null ? "翻译中" : `翻译进度 ${percent}%`}`} data-progress={percent ?? ""} title={job.phase || "后台翻译进行中"}>{percent == null ? "…" : `${percent}%`}</span>;
+                  })()}
+                </button>
                 <button className="workspace-tab-close" aria-label={`关闭 ${tab.paper.title}`} title="关闭标签（Ctrl+W）" onClick={(event) => { event.stopPropagation(); closeTab(tab.paper.id); }}><X size={12} /></button>
+                {jobProgress[tab.paper.id] && <span className="workspace-tab-progress-line" aria-hidden="true" style={{ width: `${jobPercent(jobProgress[tab.paper.id]) ?? 12}%` }} />}
               </div>
             ))}
           </div>
@@ -493,6 +624,12 @@ export default function App() {
                 papers={papers} total={pageQuery.data?.total ?? 0} loading={pageQuery.isFetching} error={pageQuery.error?.message}
                 sort={sort} onSort={(next) => { setSort(next); setOffset(0); }} offset={offset} pageSize={100} onOffset={setOffset}
                 query={query} onQuery={setQuery} title={title}
+                filterKind={activePill} onFilter={(kind) => changeFilter(PILL_FILTERS[kind])}
+                appInfo={info} onConfigureApiKey={() => openSettings("translation")}
+                jobProgress={jobProgress}
+                onTranslateQuick={(paper) => void translateQuick(paper)}
+                onExportTranslated={(paper) => void exportTranslated(paper)}
+                onReveal={(paper) => void revealPaper(paper)}
                 onOpen={open} onInspect={inspectPaper} inspectedId={inspect?.summary.id}
                 onCloseInspect={() => { inspectRequest.current++; setInspect(null); }}
                 onImport={doImport} onImportBibliography={importBibliography} onZotero={openZotero}

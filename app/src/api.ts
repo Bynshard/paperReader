@@ -248,7 +248,9 @@ const bridge = (): MoonlightBridge => {
 
 export type ChatMessage={id:string;kind:string;question:string;answer:string;sources:Source[];warnings?:string[];model?:string;/** 深度思考过程（Schema v8 `chats.reasoning`），用于折叠思考块 */reasoning?:string};
 export type AiStatus={provider:'api'|'codex';model:string;chat_model?:string;account:{type:string;email:string;plan:string}|null;models:{id:string;name:string;isDefault?:boolean}[];limits?:{primary?:{usedPercent:number;windowDurationMins:number;resetsAt:number};secondary?:{usedPercent:number;windowDurationMins:number;resetsAt:number}};error?:string;loginPending:boolean};
-export type TranslationSettings={base_url:string;model:string;babeldoc:string;qps:number;key_configured:boolean;pending_restart:boolean;error?:string;/** 服务商预设（Batch G2）；旧配置缺省时由主进程按 Base URL 推断 */provider_preset?:ProviderPreset;/** 论文问答默认开启深度思考（默认 true） */chat_thinking?:boolean};
+/** Batch G8 · C10: one saved model endpoint.  `api_key` never crosses the IPC bridge. */
+export type ModelPresetSetting={id:string;name:string;provider_preset?:ProviderPreset;base_url?:string;model:string;supports_thinking?:boolean;key_configured?:boolean};
+export type TranslationSettings={base_url:string;model:string;babeldoc:string;qps:number;key_configured:boolean;pending_restart:boolean;error?:string;/** 服务商预设（Batch G2）；旧配置缺省时由主进程按 Base URL 推断 */provider_preset?:ProviderPreset;/** 论文问答默认开启深度思考（默认 true） */chat_thinking?:boolean;/** G8: multi-model presets + role bindings */presets?:ModelPresetSetting[];translation_preset_id?:string;qa_preset_id?:string};
 export type GlossaryTerm={source:string;target:string;domain?:string;enabled?:boolean};
 export const api = {
   translationAction: (action:string,input?:unknown) => bridge().translationAction?bridge().translationAction!(action,input):Promise.reject(new Error('请升级桌面客户端以配置翻译 API')),

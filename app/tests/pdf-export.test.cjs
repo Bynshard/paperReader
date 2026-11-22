@@ -25,6 +25,7 @@ function harness({file, copies, saveTo, onPaperPdf, onVersionPath}){
     calls.push({method,params});
     if(method==='paper_pdf')return onPaperPdf?onPaperPdf(params):{version_id:'v-translated',path:file,pages:3};
     if(method==='version_path')return onVersionPath?onVersionPath(params):{path:file};
+    if(method==='export_annotated_pdf')return {ok:true,count:2,path:params.dest_path};
     throw new Error(`unexpected sidecar call: ${method}`);
   };
   const dialog={showSaveDialog:async(...args)=>{
@@ -114,6 +115,36 @@ test('revealVersion hands the resolved absolute path to showItemInFolder',()=>sa
   assert.equal(kit.dialog.seen,undefined,'定位文件不弹任何对话框');
 }));
 
+
+test('exportAnnotatedPdf asks the sidecar to write a NEW standard PDF outside the library',()=>sandbox(async({root,library,source})=>{
+  const target=path.join(root,'论文-批注.pdf');
+  const kit=harness({file:source,copies:[],saveTo:target});
+  const exporter=createPdfExport({...kit,call:kit.call,getWindow:()=>null,libraryRoot:()=>library});
+  const result=await exporter.exportAnnotatedPdf({paperId:'paper-1',kind:'source',versionId:'v-source'});
+  assert.equal(result.saved,true);
+  assert.equal(result.path,target);
+  assert.equal(result.count,2);
+  assert.deepEqual(kit.calls.map((entry)=>entry.method),['version_path','export_annotated_pdf']);
+  assert.deepEqual(kit.calls[1].params,{paper_id:'paper-1',version_id:'v-source',dest_path:target});
+  assert.match(kit.dialog.seen.options.defaultPath,/-批注\.pdf$/);
+  assert.equal(await nodeFs.readFile(source,'utf8'),'%PDF-1.7 source','原文永不被就地覆盖');
+}));
+
+test('exportAnnotatedPdf refuses library destinations and never writes before the guard',()=>sandbox(async({root,library,versions,translated})=>{
+  const kit=harness({file:translated,copies:[],saveTo:path.join(versions,'annotated.pdf')});
+  const exporter=createPdfExport({...kit,call:kit.call,getWindow:()=>null,libraryRoot:()=>library});
+  await assert.rejects(exporter.exportAnnotatedPdf({paperId:'p',kind:'translated'}),/论文库目录/);
+  assert.deepEqual(kit.calls.map((entry)=>entry.method),['paper_pdf'],'拒绝后绝不调用写入 RPC');
+}));
+
+test('a cancelled annotated export reports cancelled',()=>sandbox(async({library,source})=>{
+  const kit=harness({file:source,copies:[],saveTo:undefined});
+  const exporter=createPdfExport({...kit,call:kit.call,getWindow:()=>null,libraryRoot:()=>library});
+  const result=await exporter.exportAnnotatedPdf({paperId:'p',kind:'source',versionId:'v-source'});
+  assert.equal(result.saved,false);
+  assert.equal(result.canceled,true);
+  assert.deepEqual(kit.calls.map((entry)=>entry.method),['version_path']);
+}));
 test('library containment and file-name helpers keep exports predictable',()=>{
   const root=path.join(os.tmpdir(),'lib');
   assert.equal(isInsideDirectory(root,path.join(root,'versions','a.pdf')),true);

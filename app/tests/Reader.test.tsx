@@ -4,7 +4,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import Reader, {claimVerdictLabel, pickReferenceBlock} from '../src/Reader';
 import { getRectOverlapArea } from '../src/popoverPosition';
 import type { Paper } from '../src/types';
-const {mocks, panes}=vi.hoisted(()=>({mocks:{pdf:vi.fn(),annotations:vi.fn(),zoteroFiles:vi.fn(),addAnnotation:vi.fn(),setBlocks:vi.fn(),textStatus:vi.fn(),blocks:vi.fn(),aiRun:vi.fn(),aiHistory:vi.fn(),listJobs:vi.fn(),aiPreferences:vi.fn(),aiAction:vi.fn(),startTranslate:vi.fn(),onEvent:vi.fn(),setReadingPosition:vi.fn(),translateText:vi.fn(),quickExplain:vi.fn(),updatePaper:vi.fn(),updateAnnotation:vi.fn(),saveText:vi.fn(),deleteAnnotation:vi.fn(),aiDigest:vi.fn(),searchBlocks:vi.fn(),claimVerify:vi.fn(),exportPdf:vi.fn(),revealVersion:vi.fn()},panes:{current:{} as Record<string,any>}}));
+const {mocks, panes}=vi.hoisted(()=>({mocks:{pdf:vi.fn(),annotations:vi.fn(),zoteroFiles:vi.fn(),addAnnotation:vi.fn(),setBlocks:vi.fn(),textStatus:vi.fn(),blocks:vi.fn(),aiRun:vi.fn(),aiHistory:vi.fn(),listJobs:vi.fn(),aiPreferences:vi.fn(),aiAction:vi.fn(),startTranslate:vi.fn(),onEvent:vi.fn(),setReadingPosition:vi.fn(),translateText:vi.fn(),quickExplain:vi.fn(),updatePaper:vi.fn(),updateAnnotation:vi.fn(),saveText:vi.fn(),deleteAnnotation:vi.fn(),aiDigest:vi.fn(),searchBlocks:vi.fn(),claimVerify:vi.fn(),exportPdf:vi.fn(),revealVersion:vi.fn(),appendNote:vi.fn(),exportAnnotatedPdf:vi.fn(),translationAction:vi.fn()},panes:{current:{} as Record<string,any>}}));
 vi.mock('../src/api',()=>({api:mocks}));
 vi.mock('../src/PdfPane',()=>({default:(props:any)=>{
   panes.current[props.side]=props;
@@ -25,7 +25,7 @@ beforeEach(()=>{
   mocks.updateAnnotation.mockResolvedValue({});mocks.saveText.mockResolvedValue({saved:true});mocks.deleteAnnotation.mockResolvedValue({});
   mocks.aiDigest.mockResolvedValue({markdown:'## 一句话总结\n用缓存层解决显存瓶颈 [p.2]',generated_at:1,model:'test'});
   mocks.searchBlocks.mockResolvedValue([]);mocks.claimVerify.mockResolvedValue({verdict:'supported',answer:'原文支持该说法 [1]。',sources:[]});
-  mocks.exportPdf.mockResolvedValue({saved:true,path:'/tmp/Example-译文.pdf'});mocks.revealVersion.mockResolvedValue({ok:true});
+  mocks.exportPdf.mockResolvedValue({saved:true,path:'/tmp/Example-译文.pdf'});mocks.revealVersion.mockResolvedValue({ok:true});mocks.appendNote.mockImplementation(async(_id:string,text:string)=>({...paper,notes:`${paper.notes}${text}`}));mocks.exportAnnotatedPdf.mockResolvedValue({saved:true,path:'/tmp/Example-批注.pdf',count:2});mocks.translationAction.mockImplementation(async(action:string)=>action==='status'?{presets:[],qa_preset_id:''}:{});
 });
 const mount=()=>render(<Reader paper={paper} onBack={vi.fn()} onChanged={vi.fn()} onToast={vi.fn()}/>);
 describe('reader regression',()=>{
@@ -357,13 +357,13 @@ describe('reader regression',()=>{
     expect(mocks.addAnnotation.mock.calls[1][0]).toMatchObject({page:3,quote:'cross page words',version_id:'src'});
   });
   it('shows BabelDOC numeric progress, detail and elapsed time in the job bar',async()=>{
-    let listener:(message:any)=>void=()=>undefined;
-    mocks.onEvent.mockImplementation((callback:any)=>{listener=callback;return ()=>undefined;});
+    const listeners:Array<(message:any)=>void>=[];
+    mocks.onEvent.mockImplementation((callback:any)=>{listeners.push(callback);return ()=>undefined;});
     mount();await screen.findByText('select source');
     fireEvent.click(screen.getByText('重新翻译'));
     fireEvent.click(await screen.findByText('翻译全文'));
     await waitFor(()=>expect(mocks.startTranslate).toHaveBeenCalled());
-    act(()=>listener({event:'job',jobId:'job-1',status:'translating',phase:'translating',progress:42,detail:'Translating 42%'}));
+    act(()=>{ for (const notify of listeners) notify({event:'job',jobId:'job-1',status:'translating',phase:'translating',progress:42,detail:'Translating 42%'}); });
     expect(await screen.findByText(/42%/)).toBeTruthy();
     expect(screen.getByText(/Translating 42%/)).toBeTruthy();
     expect(screen.getByText(/已用时/)).toBeTruthy();
@@ -624,5 +624,71 @@ describe('reader regression',()=>{
     // The selection toolbar flips below a top-edge selection instead of covering it.
     const toolbar=document.querySelector('.selection-toolbar') as HTMLElement;
     expect(parseFloat(toolbar.style.top)).toBeGreaterThanOrEqual(anchorRect.top+anchorRect.height);
+  });
+
+  it('streams the reasoning block before the answer and keeps it collapsible afterwards',async()=>{
+    const listeners:Array<(message:any)=>void>=[];
+    let finish:(value:any)=>void=()=>undefined;
+    mocks.onEvent.mockImplementation((callback:any)=>{listeners.push(callback);return ()=>undefined;});
+    mocks.aiRun.mockImplementation(()=>new Promise((resolve)=>{finish=resolve;}));
+    mocks.aiHistory.mockResolvedValueOnce([]).mockResolvedValue([{id:'c1',kind:'ask',question:'总结第 1 页的主要内容，并列出关键结论。',answer:'结论：混合并行更优。',sources:[],reasoning:'先核对公式 (3)，再比较消融实验。',created_at:1}]);
+    mount();await screen.findByText('select source');
+    fireEvent.click(screen.getByText('总结本页'));
+    await waitFor(()=>expect(mocks.aiRun).toHaveBeenCalled());
+    const requestId=mocks.aiRun.mock.calls[0][0].request_id;
+    act(()=>{ for (const notify of listeners) notify({event:'ai_delta',request_id:requestId,answer:'',reasoning:'先核对公式 (3)，再比较消融实验。'}); });
+    expect(await screen.findByText('思考中…')).toBeTruthy();
+    expect(screen.getByText(/先核对公式/)).toBeTruthy();
+    await act(async()=>{finish({answer:'结论：混合并行更优。',sources:[],warnings:[]});});
+    expect(await screen.findByText('思考过程')).toBeTruthy();
+    expect(screen.getByText('结论：混合并行更优。')).toBeTruthy();
+  });
+
+  it('toggles dual-pane scroll sync without leaving the reader',async()=>{
+    mount();await screen.findByText('select translated');
+    const lock=screen.getByRole('button',{name:'同步滚动'});
+    expect(lock.getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(lock);
+    await waitFor(()=>expect(lock.getAttribute('aria-pressed')).toBe('false'));
+  });
+
+  it('supports R rotate, H hand, F zen, Esc exit and the ? cheat-sheet',async()=>{
+    mount();await screen.findByText('select source');
+    fireEvent.keyDown(window,{key:'r'});
+    await waitFor(()=>expect(panes.current.source.rotation).toBe(90));
+    fireEvent.keyDown(window,{key:'h'});
+    await waitFor(()=>expect(panes.current.source.handMode).toBe(true));
+    fireEvent.keyDown(window,{key:'f'});
+    await waitFor(()=>expect(document.querySelector('.reader')?.getAttribute('data-zen')).toBe('true'));
+    fireEvent.keyDown(window,{key:'Escape'});
+    await waitFor(()=>expect(document.querySelector('.reader')?.getAttribute('data-zen')).toBe('false'));
+    fireEvent.keyDown(window,{key:'?'});
+    expect(await screen.findByRole('dialog',{name:'键盘快捷键'})).toBeTruthy();
+    fireEvent.click(screen.getByLabelText('关闭快捷键面板'));
+    await waitFor(()=>expect(screen.queryByRole('dialog',{name:'键盘快捷键'})).toBeNull());
+  });
+
+  it('saves the chosen underline style and can insert an annotation into the close-reading note',async()=>{
+    mocks.annotations.mockResolvedValue([
+      {id:'a1',paper_id:'paper',version_kind:'source',page:1,rects:[{x:.1,y:.1,w:.1,h:.1}],quote:'关键定义',color:'yellow',style:'underline',comment:'这条要背',created_at:1},
+    ]);
+    mount();await screen.findByText('select source');
+    fireEvent.click(screen.getByText('select source'));
+    fireEvent.click(screen.getByLabelText('批注样式：下划线'));
+    fireEvent.click(screen.getByText('黄色高亮'));
+    await waitFor(()=>expect(mocks.addAnnotation).toHaveBeenCalledWith(expect.objectContaining({style:'underline'})));
+    fireEvent.click(screen.getByRole('button',{name:'目录与页面导航'}));
+    fireEvent.click(await screen.findByText(/^批注/));
+    fireEvent.click(await screen.findByText('插入精读笔记'));
+    await waitFor(()=>expect(mocks.appendNote).toHaveBeenCalled());
+    expect(mocks.appendNote.mock.calls[0][1]).toContain('[p.2](#p-2)');
+    expect(mocks.appendNote.mock.calls[0][1]).toContain('这条要背');
+  });
+
+  it('exports a standard annotated PDF from the more-tools menu',async()=>{
+    mount();await screen.findByText('select source');
+    fireEvent.click(screen.getByLabelText('更多工具'));
+    fireEvent.click(await screen.findByText('导出带批注 PDF…'));
+    await waitFor(()=>expect(mocks.exportAnnotatedPdf).toHaveBeenCalledWith(expect.objectContaining({paperId:'paper',kind:'source',versionId:'src'})));
   });
 });

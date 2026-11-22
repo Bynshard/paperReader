@@ -1,8 +1,7 @@
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { describe, it, expect, vi } from 'vitest';
 import Library from '../src/Library';
-import type { PaperSummary } from '../src/types';
-function paper(index: number): PaperSummary {
+import type { PaperSummary } from '../src/types';function paper(index: number): PaperSummary {
   return {id:String(index),title:`Paper ${index}`,authors:'Author',imported_at:index,updated_at:index,favorite:false,read_status:'unread',deleted:false,categories:[],tags:[],has_translation:false};
 }
 function props(papers: PaperSummary[]) {
@@ -63,7 +62,14 @@ describe('Style-inspired table view',()=>{
     await screen.findByRole('table',{name:'论文增强列表'});
     fireEvent.click(screen.getByRole('button',{name:'引用量',exact:true}));expect(p.onSort).toHaveBeenCalledWith('citations');
     fireEvent.click(screen.getByRole('button',{name:'显示列',exact:true}));
-    const checkbox=screen.getByRole('checkbox',{name:'一句话速记',exact:true});fireEvent.click(checkbox);
+    // G5: the compact default table hides 速记/期刊/目录/标签 behind 显示列.
+    const hidden=screen.getByRole('checkbox',{name:'一句话速记',exact:true}) as HTMLInputElement;
+    expect(hidden.checked).toBe(false);
+    expect(screen.queryByRole('columnheader',{name:'一句话速记'})).toBeNull();
+    fireEvent.click(hidden);
+    await waitFor(()=>expect(JSON.parse(localStorage.getItem('moonlight-library-columns-v1')||'{}').visibility.short_note).toBe(true));
+    expect(screen.getByRole('columnheader',{name:'一句话速记'})).toBeTruthy();
+    fireEvent.click(screen.getByRole('checkbox',{name:'一句话速记',exact:true}));
     await waitFor(()=>expect(JSON.parse(localStorage.getItem('moonlight-library-columns-v1')||'{}').visibility.short_note).toBe(false));
     expect(screen.queryByRole('columnheader',{name:'一句话速记'})).toBeNull();
     fireEvent.click(screen.getByRole('button',{name:'卡片',exact:true}));await waitFor(()=>expect(localStorage.getItem('moonlight-library-view-v1')).toBe('cards'));
@@ -71,7 +77,10 @@ describe('Style-inspired table view',()=>{
   it('shows the venue column with an offline CCF badge',async()=>{
     const p=props([{...paper(1),venue:'Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)'}]);
     render(<Library {...p}/>);
-    expect(await screen.findByText('期刊 / 会议')).toBeTruthy();
+    // G5: venue is hidden by default to keep the table narrow; re-enable it.
+    fireEvent.click(await screen.findByRole('button',{name:'显示列',exact:true}));
+    fireEvent.click(await screen.findByRole('checkbox',{name:'期刊 / 会议',exact:true}));
+    expect(await screen.findByRole('columnheader',{name:'期刊 / 会议'})).toBeTruthy();
     expect(screen.getByText('CCF-A')).toBeTruthy();
   });
   it('shows a full-text match snippet and opens the reader at the matching page',async()=>{
@@ -93,5 +102,132 @@ describe('Style-inspired table view',()=>{
     fireEvent.click(screen.getByLabelText('选择论文 Paper 2'),{shiftKey:true});
     const bar=await screen.findByRole('toolbar',{name:'批量操作'});
     expect(bar.textContent).toContain('已选 3 篇');
+  });
+});
+
+describe('Batch G5 quick filters and onboarding',()=>{
+  it('renders the six quick-filter pills and reports the active one',async()=>{
+    const onFilter=vi.fn();
+    render(<Library {...props([paper(1)])} filterKind="unread" onFilter={onFilter}/>);
+    const group=await screen.findByRole('group',{name:'快捷筛选'});
+    expect(within(group).getAllByRole('button').map((button)=>button.textContent)).toEqual(['全部','未读','在读','已读','已有译文','星标']);
+    expect(within(group).getByRole('button',{name:'未读'}).getAttribute('aria-pressed')).toBe('true');
+    expect(within(group).getByRole('button',{name:'全部'}).getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(within(group).getByRole('button',{name:'已有译文'}));
+    expect(onFilter).toHaveBeenCalledWith('has_translation');
+    fireEvent.click(within(group).getByRole('button',{name:'星标'}));
+    expect(onFilter).toHaveBeenCalledWith('favorite');
+  });
+
+  it('shows the 3-step onboarding only for an empty unfiltered library and wires the API-key CTA',async()=>{
+    const onConfigureApiKey=vi.fn(),onImport=vi.fn(),onZotero=vi.fn();
+    const {rerender}=render(<Library {...props([])} appInfo={{credentialConfigured:false} as never} onConfigureApiKey={onConfigureApiKey} onImport={onImport} onZotero={onZotero}/>);
+    expect(await screen.findByLabelText('新手引导')).toBeTruthy();
+    expect(screen.getByText('配置 DeepSeek API Key')).toBeTruthy();
+    expect(screen.getByText('导入第一篇论文')).toBeTruthy();
+    expect(screen.getByText('体验原位翻译与 AI 伴读')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button',{name:'立即配置'}));
+    expect(onConfigureApiKey).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button',{name:'拖入或选择 PDF'}));
+    expect(onImport).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button',{name:'从 Zotero 迁移'}));
+    expect(onZotero).toHaveBeenCalledTimes(1);
+
+    // A configured key turns step 1 into a green 「已完成」 check.
+    rerender(<Library {...props([])} appInfo={{credentialConfigured:true} as never} onConfigureApiKey={onConfigureApiKey}/>);
+    expect(screen.getByText('已完成')).toBeTruthy();
+    expect(screen.queryByRole('button',{name:'立即配置'})).toBeNull();
+
+    // Search, trash and a non-default filter must never show onboarding.
+    rerender(<Library {...props([])} query="transformer"/>);
+    expect(screen.queryByLabelText('新手引导')).toBeNull();
+    rerender(<Library {...props([])} trashed/>);
+    expect(screen.queryByLabelText('新手引导')).toBeNull();
+    rerender(<Library {...props([])} filterKind="favorite"/>);
+    expect(screen.queryByLabelText('新手引导')).toBeNull();
+  });
+
+  it('collapses the bulk bar to four primaries plus a 更多 overflow menu',async()=>{
+    const p={...props([paper(1),paper(2)]),onOrganize:vi.fn(),onMarkMany:vi.fn(),onTranslateMany:vi.fn(),onTrashMany:vi.fn(),onSynthesize:vi.fn(),onAgent:vi.fn(),onBulkExport:vi.fn(),onRefreshCitations:vi.fn().mockResolvedValue(false)};
+    render(<Library {...p}/>);
+    fireEvent.click(await screen.findByLabelText('选择当前页论文'));
+    const bar=await screen.findByRole('toolbar',{name:'批量操作'});
+    expect(within(bar).getByRole('button',{name:'批量翻译'})).toBeTruthy();
+    expect(within(bar).getByRole('button',{name:'分类 / 标签'})).toBeTruthy();
+    expect(within(bar).getByRole('button',{name:'移到回收站'})).toBeTruthy();
+    expect(within(bar).queryByRole('button',{name:/跨论文提问/})).toBeNull();
+
+    // 标记状态 ▾ dropdown keeps the two status actions one click away.
+    fireEvent.click(within(bar).getByRole('button',{name:'标记状态'}));
+    const statusMenu=await screen.findByRole('dialog',{name:'标记状态'});
+    fireEvent.click(within(statusMenu).getByRole('button',{name:'标记已读'}));
+    expect(p.onMarkMany).toHaveBeenCalledWith(['1','2'],'read');
+
+    fireEvent.click(within(bar).getByRole('button',{name:'更多批量操作'}));
+    const more=await screen.findByRole('dialog',{name:'更多批量操作'});
+    fireEvent.click(within(more).getByRole('button',{name:/生成对比矩阵/}));
+    expect(p.onSynthesize).toHaveBeenCalledWith(['1','2'],'matrix');
+
+    fireEvent.click(within(bar).getByRole('button',{name:'更多批量操作'}));
+    const moreAgain=await screen.findByRole('dialog',{name:'更多批量操作'});
+    fireEvent.click(within(moreAgain).getByRole('button',{name:'导出 BibTeX'}));
+    expect(p.onBulkExport).toHaveBeenCalledWith(['1','2'],'bibtex');
+  });
+});
+
+describe('Batch G6 reading and translation progress',()=>{
+  it('shows clamped reading progress with a 3px bar and an inline job capsule',async()=>{
+    const p={...props([{...paper(1),last_read_page:11,total_pages:24},{...paper(2),last_read_page:0,total_pages:5}]),jobProgress:{'1':{status:'running',progress:42}}};
+    render(<Library {...p}/>);
+    await screen.findByRole('table',{name:'论文增强列表'});
+    expect(screen.getByText('在读 p.12/24')).toBeTruthy();
+    expect(screen.getByText('在读 p.1/5')).toBeTruthy();
+    const progress=screen.getByRole('progressbar',{name:'阅读进度 12/24'});
+    expect(progress.getAttribute('aria-valuenow')).toBe('12');
+    expect(progress.getAttribute('aria-valuemax')).toBe('24');
+    const capsule=screen.getByLabelText('翻译进度 42%');
+    expect(capsule.textContent).toContain('42%');
+    expect(capsule.closest('.paper-table-row')).toBeTruthy();
+  });
+
+  it('clamps out-of-range pages and hides progress without page counts',async()=>{
+    const p=props([{...paper(1),last_read_page:99,total_pages:10},{...paper(2)}]);
+    render(<Library {...p}/>);
+    await screen.findByRole('table',{name:'论文增强列表'});
+    expect(screen.getByText('在读 p.10/10')).toBeTruthy();
+    expect(screen.getAllByRole('progressbar')).toHaveLength(1);
+  });
+
+  it('renders the job capsule in cards view too',async()=>{
+    const p={...props([paper(1)]),jobProgress:{'1':{status:'queued'}}};
+    render(<Library {...p}/>);
+    fireEvent.click(screen.getByRole('button',{name:'卡片',exact:true}));
+    const capsule=await screen.findByLabelText('论文 1 排队中');
+    expect(capsule.textContent).toBe('排队中');
+  });
+});
+
+describe('Batch G5 row menu quick actions',()=>{
+  it('offers 翻译全文（快速）/ 打开文件位置 and only offers translated export when a translation exists',async()=>{
+    const onTranslateQuick=vi.fn(),onReveal=vi.fn(),onExportTranslated=vi.fn();
+    const p={...props([{...paper(1),has_translation:true}]),onTranslateQuick,onReveal,onExportTranslated};
+    const {rerender}=render(<Library {...p}/>);
+    fireEvent.click((await screen.findAllByLabelText(/更多操作/))[0]);
+    fireEvent.click(await screen.findByRole('button',{name:'翻译全文（快速）'}));
+    expect(onTranslateQuick).toHaveBeenCalledWith(expect.objectContaining({id:'1'}));
+
+    fireEvent.click(screen.getAllByLabelText(/更多操作/)[0]);
+    fireEvent.click(await screen.findByRole('button',{name:'导出译文 PDF'}));
+    expect(onExportTranslated).toHaveBeenCalledWith(expect.objectContaining({id:'1'}));
+
+    fireEvent.click(screen.getAllByLabelText(/更多操作/)[0]);
+    fireEvent.click(await screen.findByRole('button',{name:'打开文件位置'}));
+    expect(onReveal).toHaveBeenCalledWith(expect.objectContaining({id:'1'}));
+
+    // No translation → no translated-PDF entry at all.
+    rerender(<Library {...p} papers={[{...paper(1),has_translation:false}]}/>);
+    fireEvent.click(screen.getAllByLabelText(/更多操作/)[0]);
+    expect(screen.getByRole('button',{name:'翻译全文（快速）'})).toBeTruthy();
+    expect(screen.queryByRole('button',{name:'导出译文 PDF'})).toBeNull();
   });
 });

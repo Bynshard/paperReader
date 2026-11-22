@@ -1,8 +1,16 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ChevronDown, ChevronRight, FileText, Images, LayoutGrid, ListTree, Loader2, X } from "lucide-react";
+import { ChevronDown, ChevronRight, FileText, Images, LayoutGrid, ListTree, Loader2, NotebookPen, X } from "lucide-react";
 import type { FigureItem, OutlineItem, PaneApi } from "./PdfPane";
+import type { Annotation } from "./types";
 import "./reader-gallery.css";
+
+/** Batch G8: human labels for the three Zotero-style annotation styles. */
+export const ANNOTATION_STYLE_LABELS: Record<NonNullable<Annotation["style"]>, string> = {
+  highlight: "高亮",
+  underline: "下划线",
+  strikeout: "删除线",
+};
 
 type Props = {
   pane: RefObject<PaneApi | null>;
@@ -13,11 +21,14 @@ type Props = {
   /** Turns a figure card into the reader's pinned corner portal (FEAT-UX-06). */
   onPin?: (page: number, fraction: number, src: string) => void;
   onClose: () => void;
+  /** Batch G8: annotations rendered with their style chip + 「插入精读笔记」. */
+  annotations?: Annotation[];
+  onInsertNote?: (annotation: Annotation) => void;
 };
 
-/** Left-hand reader navigation: PDF outline, page thumbnails and a figures gallery. */
-export default function ReaderNav({ pane, pages, current, versionKey, onJump, onPin, onClose }: Props) {
-  const [tab, setTab] = useState<"outline" | "pages" | "figures">("outline");
+/** Left-hand reader navigation: PDF outline, page thumbnails, figures and annotations. */
+export default function ReaderNav({ pane, pages, current, versionKey, onJump, onPin, onClose, annotations, onInsertNote }: Props) {
+  const [tab, setTab] = useState<"outline" | "pages" | "figures" | "annotations">("outline");
   const [outline, setOutline] = useState<OutlineItem[] | null>(null);
   const [error, setError] = useState("");
 
@@ -41,6 +52,9 @@ export default function ReaderNav({ pane, pages, current, versionKey, onJump, on
         <button className={tab === "outline" ? "on" : ""} onClick={() => setTab("outline")}><ListTree size={14} />目录</button>
         <button className={tab === "pages" ? "on" : ""} onClick={() => setTab("pages")}><Images size={14} />页面</button>
         <button className={tab === "figures" ? "on" : ""} onClick={() => setTab("figures")} title="全文图表画廊"><LayoutGrid size={14} />图表</button>
+        <button className={tab === "annotations" ? "on" : ""} onClick={() => setTab("annotations")} title="全文划线、批注与精读笔记">
+          <NotebookPen size={14} />批注{annotations && annotations.length > 0 ? <span className="badge">{annotations.length}</span> : null}
+        </button>
         <button className="icon-btn reader-nav-close" aria-label="收起阅读导航" onClick={onClose}><X size={14} /></button>
       </div>
       {tab === "outline" && (
@@ -52,8 +66,37 @@ export default function ReaderNav({ pane, pages, current, versionKey, onJump, on
       )}
       {tab === "pages" && <PageStrip pane={pane} pages={pages} current={current} onJump={onJump} />}
       {tab === "figures" && <FigureGallery pane={pane} versionKey={versionKey} onJump={onJump} onPin={onPin} />}
+      {tab === "annotations" && <AnnotationList annotations={annotations ?? []} onJump={onJump} onInsertNote={onInsertNote} />}
     </aside>
   );
+}
+
+/** Batch G8: annotation cards with a style chip and one-click note insertion. */
+function AnnotationList({ annotations, onJump, onInsertNote }: {
+  annotations: Annotation[];
+  onJump: (page: number, fraction: number) => void;
+  onInsertNote?: (annotation: Annotation) => void;
+}) {
+  if (annotations.length === 0) return <p className="reader-nav-empty">还没有划线或批注。在 PDF 中选中文字即可标注。</p>;
+  return <div className="nav-annotations" aria-label="批注列表">
+    {annotations.map((annotation) => {
+      const style = annotation.style ?? "highlight";
+      const page = (annotation.source_page ?? annotation.page) + 1;
+      return <div className={`nav-annotation style-${style}`} key={annotation.id}>
+        <div className="nav-annotation-head">
+          <span className={`color-dot small ${annotation.color}`} />
+          <span className={`style-chip ${style}`}>{ANNOTATION_STYLE_LABELS[style]}</span>
+          <span className="muted small">第 {page} 页</span>
+        </div>
+        <p className="nav-annotation-quote" title={annotation.quote}>“{annotation.quote.slice(0, 140)}{annotation.quote.length > 140 ? "…" : ""}”</p>
+        {annotation.comment.trim() && <p className="nav-annotation-comment">{annotation.comment}</p>}
+        <div className="nav-annotation-actions">
+          <button className="link" onClick={() => onJump(page, annotation.rects[0]?.y ?? 0)}>跳转</button>
+          {onInsertNote && <button className="link" onClick={() => onInsertNote(annotation)}>插入精读笔记</button>}
+        </div>
+      </div>;
+    })}
+  </div>;
 }
 
 function OutlineRows({ items, depth, current, onJump }: { items: OutlineItem[]; depth: number; current: number; onJump: (page: number, fraction: number) => void }) {

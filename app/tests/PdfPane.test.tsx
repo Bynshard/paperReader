@@ -1,6 +1,6 @@
 import { act, fireEvent, render, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import PdfPane, {extractFiguresFromPage, matchTextReference, type PaneApi, pixelBudget} from '../src/PdfPane';
+import PdfPane, {extractFiguresFromPage, getEffectiveViewport, matchTextReference, rotateRectToDisplay, type PaneApi, pixelBudget} from '../src/PdfPane';
 const {pdf}=vi.hoisted(()=>({pdf:{getPage:vi.fn(),destroy:vi.fn(),cancel:vi.fn(),cleanup:vi.fn(),textCancel:vi.fn(),getDocument:vi.fn(),numPages:500}}));
 vi.mock('pdfjs-dist',()=>({
   GlobalWorkerOptions:{},Util:{transform:(_a:any,b:any)=>b},
@@ -313,3 +313,52 @@ function pointerEvent(type:string,init:{clientX:number;clientY:number;pointerId:
   Object.defineProperties(event,{pointerId:{value:init.pointerId},pointerType:{value:init.pointerType??'touch'},isPrimary:{value:true}});
   return event;
 }
+
+describe('rotation, annotation styles and hand tool',()=>{
+  it('applies page /Rotate plus the reading rotation through one viewport helper',()=>{
+    const calls:any[]=[];
+    const page={rotate:90,getViewport:(options:any)=>{calls.push(options);return {width:800*options.scale,height:600*options.scale};}};
+    getEffectiveViewport(page as any,1.5,90);
+    expect(calls.at(-1)).toEqual({scale:1.5,rotation:180});
+    getEffectiveViewport(page as any,1,270);
+    expect(calls.at(-1).rotation).toBe(0);
+    // Display rects rotate around the page centre: a left/top quarter lands at
+    // the top/right quarter for a 90° turn, and the inverse restores it.
+    const rotated=rotateRectToDisplay({x:0.1,y:0.2,w:0.2,h:0.1},90);
+    expect(rotated.x).toBeCloseTo(0.7,5);
+    expect(rotated.y).toBeCloseTo(0.1,5);
+  });
+  it('renders underline and strikeout annotations with their style class',async()=>{
+    const view=render(<PdfPane bytes={new Uint8Array([1])} scale={1} side="source" annotations={[
+      {id:'u',paper_id:'p',version_kind:'source',page:0,rects:[{x:.1,y:.1,w:.2,h:.05}],quote:'u',color:'green',comment:'',style:'underline',created_at:1},
+      {id:'s',paper_id:'p',version_kind:'source',page:0,rects:[{x:.1,y:.3,w:.2,h:.05}],quote:'s',color:'red',comment:'',style:'strikeout',created_at:2},
+    ] as any}/>);
+    try {
+      await waitFor(()=>expect(view.container.querySelector('canvas')).not.toBeNull());
+      await waitFor(()=>expect(view.container.querySelector('.highlight.style-underline')).not.toBeNull());
+      expect(view.container.querySelector('.highlight.style-strikeout')).not.toBeNull();
+      expect(view.container.querySelector('.highlight.style-underline')?.getAttribute('data-style')).toBe('underline');
+    } finally { view.unmount(); }
+  });
+  it('pans the pane with a pointer drag while the hand tool is active',async()=>{
+    const view=render(<PdfPane bytes={new Uint8Array([1])} scale={1} side="source" handMode annotations={[]}/>);
+    try {
+      await waitFor(()=>expect(view.container.querySelector('canvas')).not.toBeNull());
+      const scroll=view.container.querySelector<HTMLElement>('.pane-scroll')!;
+      expect(scroll.className).toContain('grab');
+      // jsdom clamps scrollLeft to (scrollWidth - clientWidth); give the pane a
+      // real scrollable extent so the drag math is observable.
+      Object.defineProperty(scroll,'scrollWidth',{value:1200,configurable:true});
+      Object.defineProperty(scroll,'clientWidth',{value:800,configurable:true});
+      Object.defineProperty(scroll,'scrollHeight',{value:1600,configurable:true});
+      Object.defineProperty(scroll,'clientHeight',{value:600,configurable:true});
+      scroll.scrollLeft=200; scroll.scrollTop=120;
+      act(()=>{scroll.dispatchEvent(pointerEvent('pointerdown',{clientX:300,clientY:300,pointerId:1,pointerType:'mouse'}));});
+      act(()=>{scroll.dispatchEvent(pointerEvent('pointermove',{clientX:260,clientY:280,pointerId:1,pointerType:'mouse'}));});
+      expect(scroll.scrollLeft).toBe(240);
+      expect(scroll.scrollTop).toBe(140);
+      act(()=>{scroll.dispatchEvent(pointerEvent('pointerup',{clientX:260,clientY:280,pointerId:1,pointerType:'mouse'}));});
+      expect(scroll.className).not.toContain('grabbing');
+    } finally { view.unmount(); }
+  });
+});

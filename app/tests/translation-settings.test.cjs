@@ -27,8 +27,20 @@ test('encrypted configuration round-trips into the sidecar environment without r
  assert.equal(saved.error,'');
  assert.equal(saved.api_key,undefined);
  assert.deepEqual(calls.map(entry=>entry.method),['reload_gateway']);
- assert.deepEqual(calls[0].params,{base_url:config.base_url,model:config.model,api_key:config.api_key,qps:config.qps,babeldoc:'',provider_preset:'custom',chat_thinking:true});
+ // Batch G8: the payload also carries the role bindings and the resolved QA
+ // override (here the QA default mirrors the 1-Key endpoint because it is not
+ // a DeepSeek host, so nothing silently points at api.deepseek.com).
+ assert.deepEqual(calls[0].params,{
+  base_url:config.base_url,model:config.model,api_key:config.api_key,qps:config.qps,babeldoc:'',provider_preset:'custom',chat_thinking:true,
+  translation_preset_id:'translation-default',qa_preset_id:'qa-default',
+  chat_upstream:config.base_url,chat_model:config.model,chat_api_key:config.api_key,chat_preset:'custom',
+ });
  assert(!(await fs.readFile(file,'utf8')).includes(config.api_key));
+ const visible=JSON.stringify(saved);
+ assert.equal(visible.includes(config.api_key),false,'summary 绝不能回传 API Key');
+ assert.equal(saved.presets.length,2);
+ assert.deepEqual(saved.presets.map(entry=>entry.id),['translation-default','qa-default']);
+ assert.equal(saved.presets[0].key_configured,true);
  const restored=createTranslationSettings({file,safeStorage,env:{}});await restored.load();
  assert.equal(restored.summary().pending_restart,false);assert.equal(restored.environment().MOONLIGHT_UPSTREAM_KEY,config.api_key);
  assert.equal(restored.environment().MOONLIGHT_MODEL,config.model);
@@ -87,7 +99,8 @@ test('test action probes the connection with translation_probe',()=>fixture(asyn
  assert.equal(calls[0].params.base_url,config.base_url);
  // A typed (not yet saved) key and model are forwarded as-is.
  await store.test({base_url:'https://draft.example/v1',model:'draft-model',api_key:'draft-key'});
- assert.deepEqual(calls[1].params,{base_url:'https://draft.example/v1',model:'draft-model',api_key:'draft-key'});
+ // Batch G4: 换了地址的草稿探测按新地址推断预设，绝不把旧 deepseek 预设带进 OpenAI/Ollama 端点。
+ assert.deepEqual(calls[1].params,{base_url:'https://draft.example/v1',model:'draft-model',api_key:'draft-key',provider_preset:'custom'});
  // Failure diagnostics are values, never throws.
  const failing=recorder({translation_probe:()=>({ok:false,error:'401 Key 无效'})});
  const probe=createTranslationSettings({file:file+'.probe',safeStorage,env:{},call:failing.call});
@@ -118,11 +131,15 @@ test('checkBabeldoc action forwards the selected executable path',()=>fixture(as
 }));
 
 test('translation action whitelist covers diagnostics and rejects unknown actions',()=>fixture(async file=>{
- assert.deepEqual(TRANSLATION_SETTINGS_ACTIONS,['status','save','test','checkBabeldoc','fetchModels']);
+ assert.deepEqual(TRANSLATION_SETTINGS_ACTIONS,['status','save','test','checkBabeldoc','fetchModels','setRolePreset']);
  const {call}=recorder();
  const store=createTranslationSettings({file,safeStorage,env:{},call});
- assert.deepEqual(store.actions(),['status','save','test','checkBabeldoc','fetchModels']);
+ assert.deepEqual(store.actions(),['status','save','test','checkBabeldoc','fetchModels','setRolePreset']);
  assert.equal((await store.handle('status')).key_configured,false);
+ await assert.rejects(store.handle('setRolePreset',{role:'qa',preset_id:'nope'}),/不存在/);
+ await assert.rejects(store.handle('setRolePreset',{role:'admin',preset_id:'translation-default'}),/未知的角色绑定/);
+ await assert.rejects(store.handle('setRolePreset',{role:'qa',preset_id:''}),/请选择要绑定的模型预设/);
+ await assert.rejects(store.handle('setRolePreset',null),/未知的角色绑定/);
  await assert.rejects(store.handle('pickBabeldoc'),/未知翻译配置操作/);
  await assert.rejects(store.handle('restart'),/未知翻译配置操作/);
  await assert.rejects(store.handle('unknown'),/未知翻译配置操作/);
@@ -300,3 +317,187 @@ test('app:info prefers the live saved settings over the boot-time environment', 
   model: 'relay-v2', credentialConfigured: false, providerPreset: 'custom', chatThinking: true,
  });
 });
+
+// ---------------------------------------------------------------------------
+// Batch G8 Part B — multi-model presets, role binding and the QA gateway override
+// ---------------------------------------------------------------------------
+
+const deepseekConfig = {base_url: 'https://api.deepseek.com/v1', model: 'deepseek-flash', api_key: 'sk-deepseek-fixture', babeldoc: '', qps: 6};
+
+test('a fresh 1-Key DeepSeek save materialises both default presets and routes QA to V4 Pro', () => fixture(async (file) => {
+ const {call, calls} = recorder();
+ const store = createTranslationSettings({file, safeStorage, env: {}, call});
+ await store.load();
+ const saved = await store.save(deepseekConfig);
+ assert.equal(saved.translation_preset_id, 'translation-default');
+ assert.equal(saved.qa_preset_id, 'qa-default');
+ assert.deepEqual(saved.presets, [
+  {id: 'translation-default', name: 'DeepSeek Flash（极速翻译）', provider_preset: 'deepseek', base_url: deepseekConfig.base_url, model: 'deepseek-flash', supports_thinking: true, key_configured: true},
+  {id: 'qa-default', name: 'DeepSeek V4 Pro（深度思考问答）', provider_preset: 'deepseek', base_url: deepseekConfig.base_url, model: 'deepseek-v4-pro', supports_thinking: true, key_configured: true},
+ ]);
+ assert.equal(JSON.stringify(saved).includes(deepseekConfig.api_key), false, '预设摘要只能给出 key_configured');
+ // 翻译继续用主配置的 flash；问答被解析成 V4 Pro 且继承同一个 Key（同源，不需要用户再输一次）。
+ assert.equal(saved.model, 'deepseek-flash');
+ const params = calls[0].params;
+ assert.equal(params.chat_upstream, deepseekConfig.base_url);
+ assert.equal(params.chat_model, 'deepseek-v4-pro');
+ assert.equal(params.chat_api_key, deepseekConfig.api_key);
+ assert.equal(params.chat_preset, 'deepseek');
+ assert.equal(params.translation_preset_id, 'translation-default');
+ assert.equal(params.qa_preset_id, 'qa-default');
+ // 重启后仍能从加密文件恢复同样的预设与绑定（冷启动 main.cjs 可重放 gatewayParams）。
+ const restored = createTranslationSettings({file, safeStorage, env: {}});
+ const status = await restored.load();
+ assert.deepEqual(status.presets, saved.presets);
+ assert.equal(restored.gatewayParams().chat_model, 'deepseek-v4-pro');
+ assert.equal(restored.gatewayParams().chat_api_key, deepseekConfig.api_key);
+}));
+
+test('editing the 1-Key model keeps the default presets in sync without duplicates', () => fixture(async (file) => {
+ const {call} = recorder();
+ const store = createTranslationSettings({file, safeStorage, env: {}, call});
+ await store.load();
+ await store.save(deepseekConfig);
+ const saved = await store.save({...deepseekConfig, model: 'deepseek-v4-pro'});
+ assert.equal(saved.presets.length, 2, '1-Key 保存只同步两个默认预设，不会越存越多');
+ const [translation, qa] = saved.presets;
+ assert.equal(translation.id, 'translation-default');
+ assert.equal(translation.model, 'deepseek-v4-pro', '翻译预设跟随主配置');
+ assert.equal(translation.name, 'deepseek-v4-pro（文档翻译）');
+ assert.equal(qa.model, 'deepseek-v4-pro');
+ assert.equal(qa.key_configured, true, '同源预设继承主 Key');
+}));
+
+test('a G2 configuration without presets is synthesised losslessly on load', () => fixture(async (file) => {
+ // 老用户：自定义中转 + 自己的模型 + Key，没有 presets / 角色绑定。
+ await writeLegacy(file, {base_url: 'https://provider.example/v1', model: 'academic-test', api_key: 'legacy-secret', babeldoc: '', qps: 2});
+ const store = createTranslationSettings({file, safeStorage, env: {}});
+ const status = await store.load();
+ assert.equal(status.error, '', '新增字段绝不能触发 invalid configuration');
+ assert.equal(status.base_url, 'https://provider.example/v1');
+ assert.equal(status.model, 'academic-test');
+ assert.equal(status.translation_preset_id, 'translation-default');
+ assert.equal(status.qa_preset_id, 'qa-default');
+ assert.equal(status.presets.length, 2);
+ assert.equal(status.presets[0].base_url, 'https://provider.example/v1', '合成预设必须复用老地址');
+ assert.equal(status.presets[0].model, 'academic-test', '合成预设必须复用老模型');
+ assert.equal(status.presets[0].key_configured, true, '同源预设继承已加密保存的 Key');
+ // 非 DeepSeek 端点绝不把问答悄悄指到 api.deepseek.com（会 401/400）。
+ assert.equal(status.presets[1].base_url, 'https://provider.example/v1');
+ assert.equal(status.presets[1].model, 'academic-test');
+ assert.equal(store.environment().MOONLIGHT_UPSTREAM_KEY, 'legacy-secret', 'Key 无损保留');
+ assert.equal(store.gatewayParams().chat_upstream, 'https://provider.example/v1');
+
+ // 老 DeepSeek 用户：问答默认升级到 V4 Pro，但翻译仍保留老模型别名。
+ await writeLegacy(file + '.ds', {base_url: 'https://api.deepseek.com/v1', model: 'deepseek-chat', api_key: 'legacy-secret', babeldoc: '', qps: 6});
+ const deepseek = createTranslationSettings({file: file + '.ds', safeStorage, env: {}});
+ const ds = await deepseek.load();
+ assert.equal(ds.presets[0].model, 'deepseek-chat');
+ assert.equal(ds.presets[1].model, 'deepseek-v4-pro');
+ assert.equal(deepseek.gatewayParams().chat_api_key, 'legacy-secret');
+}));
+
+test('presets inherit the main key on the same origin and require their own key across origins', () => fixture(async (file) => {
+ const {call, calls} = recorder();
+ const store = createTranslationSettings({file, safeStorage, env: {}, call});
+ await store.load();
+ const saved = await store.save({
+  ...config,
+  presets: [
+   {id: 'main', name: '主模型', base_url: config.base_url, model: config.model},
+   {id: 'relay', name: '中转站', provider_preset: 'openai', base_url: 'https://relay.example/v1', model: 'relay-x', api_key: 'relay-own-key', supports_thinking: false},
+  ],
+  translation_preset_id: 'main',
+  qa_preset_id: 'relay',
+ });
+ assert.deepEqual(saved.presets.map((entry) => entry.id), ['main', 'relay']);
+ assert.equal(saved.presets[0].key_configured, true, '同源预设无需重复输入 Key');
+ assert.equal(saved.presets[1].key_configured, true);
+ assert.equal(saved.presets[1].supports_thinking, false);
+ assert.equal(saved.presets[1].provider_preset, 'openai');
+ assert.equal(JSON.stringify(saved).includes('relay-own-key'), false, 'summary 绝不回传任何预设的 Key');
+ const params = calls[0].params;
+ assert.equal(params.chat_upstream, 'https://relay.example/v1');
+ assert.equal(params.chat_model, 'relay-x');
+ assert.equal(params.chat_api_key, 'relay-own-key');
+ assert.equal(params.chat_preset, 'openai');
+ assert.equal(params.qa_preset_id, 'relay');
+
+ // 跨源且没有自己的 Key → 拒绝保存并给出可读中文提示（绝不静默保存一个必然 401 的配置）。
+ // A brand-new cross-origin preset without its own key is rejected (an
+ // existing one keeps its already-saved key instead).
+ await assert.rejects(store.save({...config, presets: [{id: 'relay-new', base_url: 'https://another.example/v1', model: 'relay-x'}]}), /API Key/);
+ // 地址、模型、id、角色绑定都要校验。
+ await assert.rejects(store.save({...config, presets: [{id: 'a', base_url: 'file:///tmp/x', model: 'm'}]}), /HTTP/);
+ await assert.rejects(store.save({...config, presets: [{id: 'a', base_url: config.base_url, model: ''}]}), /模型 ID/);
+ await assert.rejects(store.save({...config, presets: [{id: 'bad id', base_url: config.base_url, model: 'm'}]}), /预设 ID/);
+ await assert.rejects(store.save({...config, presets: [
+  {id: 'dup', base_url: config.base_url, model: 'm'},
+  {id: 'dup', base_url: config.base_url, model: 'm2'},
+ ]}), /不能重复/);
+ await assert.rejects(store.save({...config, presets: []}), /至少保留一个/);
+ await assert.rejects(store.save({...config, presets: [{id: 'a', base_url: config.base_url, model: 'm'}], qa_preset_id: 'ghost'}), /请选择有效的AI 伴读问答预设/);
+ // 校验失败时旧配置（含 Key）保持不变。
+ assert.equal(store.summary().base_url, config.base_url);
+ assert.equal(store.environment().MOONLIGHT_UPSTREAM_KEY, config.api_key);
+
+ // 重新加载：预设与各自的 Key 都已加密持久化，同源继承依旧生效。
+ const restored = createTranslationSettings({file, safeStorage, env: {}});
+ const status = await restored.load();
+ assert.deepEqual(status.presets.map((entry) => [entry.id, entry.key_configured]), [['main', true], ['relay', true]]);
+ assert.equal(restored.gatewayParams().chat_api_key, 'relay-own-key');
+}));
+
+test('setRolePreset rebinds a role, persists it and reloads the gateway', () => fixture(async (file) => {
+ const {call, calls} = recorder();
+ const store = createTranslationSettings({file, safeStorage, env: {}, call});
+ await store.load();
+ await store.save({...config, presets: [
+  {id: 'fast', name: '快模型', base_url: config.base_url, model: 'fast-model'},
+  {id: 'deep', name: '深思考', base_url: config.base_url, model: 'deep-model'},
+ ]});
+ calls.length = 0;
+ const bound = await store.setRolePreset({role: 'qa', preset_id: 'deep'});
+ assert.equal(bound.qa_preset_id, 'deep');
+ assert.equal(calls[0].method, 'reload_gateway');
+ assert.equal(calls[0].params.chat_model, 'deep-model');
+ assert.equal(calls[0].params.chat_api_key, config.api_key);
+ assert.equal(calls[0].params.qa_preset_id, 'deep');
+ assert.equal(JSON.stringify(bound).includes(config.api_key), false);
+ // 重复绑定同一个预设不会触发多余的重载。
+ calls.length = 0;
+ await store.setRolePreset({role: 'qa', preset_id: 'deep'});
+ assert.deepEqual(calls, []);
+ // 绑定被加密持久化。
+ const restored = createTranslationSettings({file, safeStorage, env: {}});
+ const status = await restored.load();
+ assert.equal(status.qa_preset_id, 'deep');
+ assert.equal(restored.gatewayParams().chat_model, 'deep-model');
+ // 角色与预设都要校验。
+ await assert.rejects(store.setRolePreset({role: 'translation', preset_id: 'ghost'}), /不存在/);
+ await assert.rejects(store.setRolePreset({role: 'reader', preset_id: 'deep'}), /未知的角色绑定/);
+ await assert.rejects(store.setRolePreset({role: 'translation'}), /请选择要绑定的模型预设/);
+ // handle() 走同一条路径（主进程 translation:action 白名单直接可用）。
+ const viaHandle = await store.handle('setRolePreset', {role: 'translation', preset_id: 'fast'});
+ assert.equal(viaHandle.translation_preset_id, 'fast');
+}));
+
+test('customised presets survive a later 1-Key save and keep their own key', () => fixture(async (file) => {
+ const {call, calls} = recorder();
+ const store = createTranslationSettings({file, safeStorage, env: {}, call});
+ await store.load();
+ await store.save({...config, presets: [
+  {id: 'main', base_url: config.base_url, model: config.model},
+  {id: 'relay', base_url: 'https://relay.example/v1', model: 'relay-x', api_key: 'relay-own-key'},
+ ], translation_preset_id: 'main', qa_preset_id: 'relay'});
+ calls.length = 0;
+ // 用户之后只改 1-Key 表单（不传 presets）：默认预设重新同步，自定义中转预设及其 Key 原样保留。
+ const saved = await store.save({...config, model: 'academic-test-v2'});
+ const byId = new Map(saved.presets.map((entry) => [entry.id, entry]));
+ assert.equal(byId.has('relay'), true, '自定义预设不能被 1-Key 保存清掉');
+ assert.equal(byId.get('relay').key_configured, true);
+ assert.equal(byId.get('translation-default').model, 'academic-test-v2');
+ assert.equal(byId.has('main'), false, '旧的自动镜像预设被新默认值取代，不会重复堆积');
+ assert.equal(saved.qa_preset_id, 'relay', '角色绑定仍指向用户选的中转预设');
+ assert.equal(calls.at(-1).params.chat_upstream, 'https://relay.example/v1');
+}));

@@ -183,6 +183,21 @@ pub(crate) fn prepare_payload(
     payload
 }
 
+/// Optional Q&A-only upstream (G8 Part B).
+///
+/// Installed on the live loopback listener in addition to the translation
+/// configuration.  A request opts in with `X-Moonlight-Role: chat`; every
+/// other request keeps using the translation upstream.  The route is a plain
+/// value snapshotted per request, so a foreground question and a background
+/// BabelDOC translation can never see each other's switch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChatRoute {
+    pub upstream: String,
+    pub model: String,
+    pub api_key: String,
+    pub preset: String,
+}
+
 /// Mutable half of a running gateway.  BUG-06 hot reload swaps only these
 /// while the TCP listener, its loopback address and its token stay the same,
 /// so BabelDOC and in-flight SSE answers never lose their connection.
@@ -195,6 +210,9 @@ struct GatewayInner {
     /// `"openai"`, `"custom"`).  Snapshotted per request so an in-flight answer
     /// keeps the dialect it started with.
     preset: String,
+    /// Optional Q&A route (G8 Part B).  `None` keeps the historic single
+    /// upstream behaviour.
+    chat: Option<ChatRoute>,
 }
 
 #[derive(Clone)]
@@ -219,16 +237,30 @@ pub struct Gateway {
 }
 
 impl Gateway {
-    /// Swap upstream/model/key/preset in place.  Callers that already started a
-    /// request keep the snapshot they read when it began.
-    pub fn update(&mut self, upstream: String, model: String, key: String, preset: String) {
+    /// Swap upstream/model/key/preset (and the optional Q&A route) in place.
+    /// Callers that already started a request keep the snapshot they read when
+    /// it began.
+    pub fn update(&mut self, upstream: String, model: String, key: String, preset: String, chat: Option<ChatRoute>) {
         let upstream = upstream.trim_end_matches('/').to_string();
         {
             let mut inner = self.inner.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-            *inner = GatewayInner { upstream, model: model.clone(), api_key: key, preset: preset.clone() };
+            *inner = GatewayInner { upstream, model: model.clone(), api_key: key, preset: preset.clone(), chat };
         }
         self.model = model;
         self.preset = preset;
+    }
+
+    /// Model used for `X-Moonlight-Role: chat` traffic when the caller did not
+    /// ask for a specific one.  Empty when no Q&A route is configured, so the
+    /// caller falls back to [`Gateway::model`].
+    pub fn chat_model(&self) -> String {
+        self.inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .chat
+            .as_ref()
+            .map(|route| route.model.trim().to_string())
+            .unwrap_or_default()
     }
 
     /// Replace the enabled glossary snapshot (called on `save_glossary`,
@@ -257,7 +289,7 @@ fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
 }
 
-pub fn start_gateway(upstream: String, model: String, key: String, preset: String, usage_log: PathBuf) -> Result<Gateway> {
+pub fn start_gateway(upstream: String, model: String, key: String, preset: String, chat: Option<ChatRoute>, usage_log: PathBuf) -> Result<Gateway> {
     let server = Arc::new(Server::http("127.0.0.1:0").map_err(|e| anyhow!("gateway bind: {e}"))?);
     let port = match server.server_addr() {
         tiny_http::ListenAddr::IP(addr) => addr.port(),
@@ -269,6 +301,7 @@ pub fn start_gateway(upstream: String, model: String, key: String, preset: Strin
         model: model.clone(),
         api_key: key,
         preset: preset.clone(),
+        chat,
     }));
     let gateway = Gateway {
         base_url: format!("http://127.0.0.1:{port}/v1"),
@@ -313,7 +346,7 @@ pub fn start_gateway(upstream: String, model: String, key: String, preset: Strin
                     } else {
                         Vec::new()
                     };
-                    let _ = handle(request, &client, &snapshot.upstream, &snapshot.api_key, &snapshot.preset, &token, &snapshot.model, &session, &log_path, &terms);
+                    let _ = handle(request, &client, &snapshot, &token, &session, &log_path, &terms);
                 });
             }
         })?;
@@ -323,11 +356,8 @@ pub fn start_gateway(upstream: String, model: String, key: String, preset: Strin
 fn handle(
     mut request: tiny_http::Request,
     client: &reqwest::blocking::Client,
-    upstream: &str,
-    upstream_key: &str,
-    preset: &str,
+    config: &GatewayInner,
     token: &str,
-    model: &str,
     session: &str,
     log_path: &Path,
     glossary: &[(String, String)],
@@ -373,6 +403,24 @@ fn handle(
         .map(|h| h.value.as_str().trim().to_string())
         .filter(|m| !m.is_empty() && m.len() <= 200);
     let mut payload: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({"error": "invalid json"}));
+    // `X-Moonlight-Role` selects the optional Q&A route and labels usage logs.
+    // It is read per request and never stored globally: a background BabelDOC
+    // translation (`translate`) and a foreground question (`chat`) can be in
+    // flight at the same instant through the one listener.
+    let role = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("X-Moonlight-Role"))
+        .map(|h| h.value.as_str().trim().to_string())
+        .filter(|value| !value.is_empty() && value.len() <= 32);
+    let chat_route = if role.as_deref() == Some("chat") { config.chat.as_ref() } else { None };
+    // Upstream, credential and preset are chosen from the snapshot: a chat
+    // request goes to the Q&A route when one is installed, every other request
+    // (BabelDOC, `translate_text`, probes) keeps the translation configuration.
+    let (upstream, upstream_key, preset) = match chat_route {
+        Some(route) => (route.upstream.trim_end_matches('/'), route.api_key.as_str(), route.preset.as_str()),
+        None => (config.upstream.as_str(), config.api_key.as_str(), config.preset.as_str()),
+    };
     let routed = reqwest::Url::parse(upstream).ok().and_then(|url| url.host_str().map(str::to_string)).as_deref() == Some("opencode.ai");
     let dialect = resolve_dialect(Some(preset), upstream);
     // Per-request thinking: the explicit header wins (Rust `chat`/`chat_stream`/
@@ -384,15 +432,20 @@ fn handle(
         .find(|h| h.field.equiv("X-Moonlight-Thinking"))
         .and_then(|h| ThinkingMode::from_header(h.value.as_str()))
         .unwrap_or_else(|| ThinkingMode::from_payload(&payload));
-    // `X-Moonlight-Role` names the caller (`translate` | `chat`) for usage logs;
-    // it never changes the conversion, which is already fully per request.
-    let role = request
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv("X-Moonlight-Role"))
-        .map(|h| h.value.as_str().trim().to_string())
-        .filter(|value| !value.is_empty() && value.len() <= 32);
-    let selected_model = requested_model.unwrap_or_else(|| model.to_string());
+    // Model precedence: explicit `x-moonlight-model` header > Q&A route model >
+    // configured default.  `chat`/`chat_stream` always send the header with
+    // their clone's model, so a header that merely repeats the translation
+    // default means "no per-request choice" and the route model wins; a
+    // different header (the G8 model picker) always wins.
+    let mut selected_model = requested_model.clone().unwrap_or_else(|| config.model.clone());
+    if let Some(route) = chat_route {
+        let route_model = route.model.trim();
+        if !route_model.is_empty()
+            && (requested_model.is_none() || requested_model.as_deref() == Some(config.model.as_str()))
+        {
+            selected_model = route_model.to_string();
+        }
+    }
     payload = prepare_payload(payload, dialect, thinking, &selected_model, routed);
     // FEAT-UX-03 fallback: BabelDOC builds that reject a glossary CSV receive
     // the same constraints through their system prompt instead.  Requests that
@@ -780,7 +833,21 @@ pub fn normalize_upstream(raw: &str) -> Result<String> {
 /// settings dialog can show the concrete reason instead of a stack of anyhow
 /// context.
 pub fn probe_gateway(gateway: &Gateway, timeout: Duration) -> Value {
-    probe_url(&gateway.base_url, &gateway.token, &gateway.model, Some(&gateway.preset), timeout)
+    probe_url(&gateway.base_url, &gateway.token, &gateway.model, Some(&gateway.preset), None, timeout)
+}
+
+/// Probe the optional Q&A route (G8 Part B) through the same loopback listener.
+///
+/// Sending `X-Moonlight-Role: chat` lets the gateway apply the Q&A upstream,
+/// credential, preset and model exactly like a real AI-panel request, so the
+/// settings dialog tests what the user will actually hit.  With no route
+/// installed this is just a chat-labelled probe of the translation upstream.
+pub fn probe_chat(gateway: &Gateway, timeout: Duration) -> Value {
+    let model = {
+        let chat_model = gateway.chat_model();
+        if chat_model.is_empty() { gateway.model.clone() } else { chat_model }
+    };
+    probe_url(&gateway.base_url, &gateway.token, &model, Some(&gateway.preset), Some("chat"), timeout)
 }
 
 /// Probe an OpenAI-compatible `chat/completions` endpoint *directly* (the
@@ -790,7 +857,7 @@ pub fn probe_gateway(gateway: &Gateway, timeout: Duration) -> Value {
 /// upstream default is *on*, which would burn tokens and often exceed a short
 /// probe timeout, faking a connection failure.  `max_tokens` is 16 so a
 /// non-thinking answer cannot be truncated either.
-pub fn probe_url(base_url: &str, bearer: &str, model: &str, preset: Option<&str>, timeout: Duration) -> Value {
+pub fn probe_url(base_url: &str, bearer: &str, model: &str, preset: Option<&str>, role: Option<&str>, timeout: Duration) -> Value {
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let mut payload = json!({
         "model": model,
@@ -807,12 +874,14 @@ pub fn probe_url(base_url: &str, bearer: &str, model: &str, preset: Option<&str>
         Err(err) => return probe_failure(format!("网络错误：无法创建 HTTP 客户端（{err}）")),
     };
     let started = Instant::now();
-    let response = client
+    let mut request = client
         .post(&url)
         .bearer_auth(bearer)
-        .header("Content-Type", "application/json")
-        .json(&payload)
-        .send();
+        .header("Content-Type", "application/json");
+    if let Some(role) = role {
+        request = request.header("X-Moonlight-Role", role);
+    }
+    let response = request.json(&payload).send();
     let response = match response {
         Ok(response) => response,
         Err(err) => return probe_failure(describe_request_error(&err, timeout)),
@@ -1758,13 +1827,13 @@ mod diagnostic_tests {
         let log = std::env::temp_dir().join(format!("moonlight-usage-{}.jsonl", uuid::Uuid::new_v4()));
         let (upstream_a, seen_a) = mock_capturing_upstream("{\"choices\":[{\"message\":{\"content\":\"A\"}}]}");
         let (upstream_b, seen_b) = mock_capturing_upstream("{\"choices\":[{\"message\":{\"content\":\"B\"}}]}");
-        let mut gateway = start_gateway(upstream_a, "model-a".into(), "key-a".into(), "openai".into(), log.clone()).unwrap();
+        let mut gateway = start_gateway(upstream_a, "model-a".into(), "key-a".into(), "openai".into(), None, log.clone()).unwrap();
         let base_url = gateway.base_url.clone();
         let token = gateway.token.clone();
         assert_eq!(chat(&gateway, vec![json!({"role":"user","content":"hi"})], 0.0, ThinkingMode::Disabled).unwrap(), "A");
         assert!(seen_a.lock().unwrap().contains("\"model\":\"model-a\""), "the first upstream receives the configured model");
 
-        gateway.update(upstream_b, "model-b".into(), "key-b".into(), "openai".into());
+        gateway.update(upstream_b, "model-b".into(), "key-b".into(), "openai".into(), None);
         assert_eq!(gateway.base_url, base_url, "the listener address must not change");
         assert_eq!(gateway.token, token, "the token must not rotate");
         assert_eq!(gateway.model, "model-b");
@@ -1857,7 +1926,7 @@ mod diagnostic_tests {
     fn gateway_honours_a_per_request_chat_model_override() {
         let (upstream, captured) = mock_capturing_upstream("data: [DONE]\n\n");
         let log = std::env::temp_dir().join(format!("moonlight-usage-{}.jsonl", uuid::Uuid::new_v4()));
-        let mut gateway = start_gateway(upstream, "translation-model".into(), "sk-test".into(), "openai".into(), log.clone()).unwrap();
+        let mut gateway = start_gateway(upstream, "translation-model".into(), "sk-test".into(), "openai".into(), None, log.clone()).unwrap();
         // The AI panel clones the gateway and swaps only the chat model.
         gateway.model = "chat-model".into();
         let cancel = AtomicBool::new(false);
@@ -1882,7 +1951,7 @@ mod diagnostic_tests {
              data: [DONE]\n\n",
         );
         let log = std::env::temp_dir().join(format!("moonlight-usage-{}.jsonl", uuid::Uuid::new_v4()));
-        let gateway = start_gateway(upstream, "test-model".into(), "sk-test".into(), "openai".into(), log.clone()).unwrap();
+        let gateway = start_gateway(upstream, "test-model".into(), "sk-test".into(), "openai".into(), None, log.clone()).unwrap();
         let cancel = AtomicBool::new(false);
         let mut seen = Vec::new();
         let output = chat_stream(
@@ -1918,7 +1987,7 @@ mod diagnostic_tests {
             "data: {\"choices\":[{\"delta\":{\"content\":\"部分\"}}]}\n\ndata: [DONE]\n\n",
         );
         let log = std::env::temp_dir().join(format!("moonlight-usage-{}.jsonl", uuid::Uuid::new_v4()));
-        let gateway = start_gateway(upstream, "test-model".into(), "sk-test".into(), "openai".into(), log.clone()).unwrap();
+        let gateway = start_gateway(upstream, "test-model".into(), "sk-test".into(), "openai".into(), None, log.clone()).unwrap();
         let cancel = AtomicBool::new(true);
         let error = chat_stream(&gateway, vec![json!({"role":"user","content":"hi"})], 0.1, ThinkingMode::Disabled, &cancel, |_, _| {})
             .unwrap_err()
@@ -1976,7 +2045,7 @@ mod diagnostic_tests {
     fn gateway_injects_glossary_only_for_the_fallback_window_and_is_idempotent() {
         let (upstream, captured) = mock_capturing_upstream("{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}");
         let log = std::env::temp_dir().join(format!("moonlight-usage-{}.jsonl", uuid::Uuid::new_v4()));
-        let gateway = start_gateway(upstream, "test-model".into(), "sk-test".into(), "openai".into(), log.clone()).unwrap();
+        let gateway = start_gateway(upstream, "test-model".into(), "sk-test".into(), "openai".into(), None, log.clone()).unwrap();
         gateway.set_glossary(vec![("Rollout".into(), "轨迹采样".into())]);
         let wait_body = |predicate: &dyn Fn(&str) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -2196,7 +2265,7 @@ mod diagnostic_tests {
     fn deepseek_gateway_routes_translate_and_ask_thinking_per_request() {
         let (upstream, captured) = mock_capturing_upstream("{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}");
         let log = std::env::temp_dir().join(format!("moonlight-usage-{}.jsonl", uuid::Uuid::new_v4()));
-        let gateway = start_gateway(upstream, "deepseek-flash".into(), "sk-test".into(), "deepseek".into(), log.clone()).unwrap();
+        let gateway = start_gateway(upstream, "deepseek-flash".into(), "sk-test".into(), "deepseek".into(), None, log.clone()).unwrap();
         let wait_body = |predicate: &dyn Fn(&str) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
@@ -2233,7 +2302,7 @@ mod diagnostic_tests {
              data: [DONE]\n\n",
         );
         let log = std::env::temp_dir().join(format!("moonlight-usage-{}.jsonl", uuid::Uuid::new_v4()));
-        let gateway = start_gateway(upstream, "test-model".into(), "sk-test".into(), "deepseek".into(), log.clone()).unwrap();
+        let gateway = start_gateway(upstream, "test-model".into(), "sk-test".into(), "deepseek".into(), None, log.clone()).unwrap();
         let cancel = AtomicBool::new(false);
         let mut seen: Vec<(String, String)> = Vec::new();
         let output = chat_stream(

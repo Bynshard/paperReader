@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS annotations (
   id TEXT PRIMARY KEY, paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
   version_kind TEXT NOT NULL DEFAULT 'source', version_id TEXT, page INTEGER NOT NULL,
   rects TEXT NOT NULL, quote TEXT NOT NULL, color TEXT NOT NULL DEFAULT 'yellow',
+  style TEXT NOT NULL DEFAULT 'highlight',
   comment TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS jobs (
@@ -97,7 +98,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, appli
 "#;
 
 /// Bump whenever a migration in [`apply_migrations`] is added.
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 /// Upper bound for expanding a `--pages` selector into a page map.  A selector
 /// is user input (or an engine argument), so an absurd range like `1-99999999`
@@ -177,6 +178,42 @@ pub struct GatewayConfig {
     /// Q&A thinking policy (default `true`): translation always answers with
     /// thinking off, while the reader's questions opt into deep reasoning.
     pub chat_thinking: bool,
+    /// G8 Part B: optional Q&A-only upstream override.  Empty strings mean
+    /// "inherit the translation configuration", which is what the 1-Key
+    /// minimal setup keeps using.  A non-empty [chat_upstream] enables a
+    /// second route on the same loopback listener, selected per request by
+    /// `X-Moonlight-Role: chat` — never by a global mutable switch.
+    pub chat_upstream: String,
+    pub chat_model: String,
+    pub chat_api_key: String,
+    pub chat_preset: String,
+}
+
+impl GatewayConfig {
+    /// Build the optional Q&A route for the loopback gateway.
+    ///
+    /// A route exists only when `chat_upstream` is non-empty; the missing
+    /// pieces inherit the translation settings (same-source presets must
+    /// never force the user to paste the same API key twice).
+    pub fn chat_route(&self) -> Option<crate::engine::ChatRoute> {
+        if self.chat_upstream.trim().is_empty() {
+            return None;
+        }
+        Some(crate::engine::ChatRoute {
+            upstream: self.chat_upstream.trim().trim_end_matches('/').to_string(),
+            model: self.chat_model.trim().to_string(),
+            api_key: if self.chat_api_key.trim().is_empty() {
+                self.api_key.clone()
+            } else {
+                self.chat_api_key.trim().to_string()
+            },
+            preset: if self.chat_preset.trim().is_empty() {
+                crate::engine::infer_preset(&self.chat_upstream).to_string()
+            } else {
+                self.chat_preset.trim().to_ascii_lowercase()
+            },
+        })
+    }
 }
 
 pub struct Library {
@@ -480,6 +517,12 @@ fn apply_migrations(conn: &Connection, from: i64) -> Result<()> {
         // default, so an existing v7 library keeps every row untouched.
         ensure_column(conn, "jobs", "thinking", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(conn, "chats", "reasoning", "TEXT NOT NULL DEFAULT ''")?;
+    }
+    if from < 9 {
+        // G8 Part A: three annotation styles (highlight / underline /
+        // strikeout).  Existing rows predate the selector, so they remain
+        // classic highlights thanks to the NOT NULL default.
+        ensure_column(conn, "annotations", "style", "TEXT NOT NULL DEFAULT 'highlight'")?;
     }
     Ok(())
 }
@@ -1341,13 +1384,33 @@ impl Library {
     }
 
     // ---- annotations ----------------------------------------------------
+    /// G8 Part A: the only three styles the renderer can draw and the
+    /// exporter can map onto ISO 32000 subtypes.
+    pub const ANNOTATION_STYLES: [&'static str; 3] = ["highlight", "underline", "strikeout"];
+
+    /// Canonicalize one annotation style.  An absent/blank value keeps the
+    /// historic behaviour (`highlight`), which is also the v9 column default.
+    pub fn normalize_annotation_style(raw: &str) -> Result<String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "highlight" => Ok("highlight".into()),
+            "underline" => Ok("underline".into()),
+            "strikeout" | "strike-out" | "strike" => Ok("strikeout".into()),
+            _ => Err(anyhow!("不支持的批注样式：{raw}（仅支持 highlight / underline / strikeout）")),
+        }
+    }
+
     pub fn list_annotations(&self, paper_id: &str) -> Result<Vec<Value>> {
         Self::list_annotations_on(&self.conn(), paper_id)
     }
 
     /// Read-only annotation list for the LAN read pool.
     pub fn list_annotations_on(conn: &Connection, paper_id: &str) -> Result<Vec<Value>> {
-        let mut stmt = conn.prepare("SELECT * FROM annotations WHERE paper_id=? ORDER BY page,created_at")?;
+        // `COALESCE` keeps the reader working against a database whose v9
+        // migration has not run yet (for example a read snapshot taken during
+        // the upgrade); the value is always present after `initialize`.
+        let mut stmt = conn.prepare(
+            "SELECT id,paper_id,version_kind,version_id,page,rects,quote,color,COALESCE(style,'highlight') AS style,comment,created_at FROM annotations WHERE paper_id=? ORDER BY page,created_at",
+        )?;
         let rows = stmt.query_map(params![paper_id], |r| {
             let rects = r.get::<_, String>("rects")?;
             Ok(json!({
@@ -1359,6 +1422,7 @@ impl Library {
                 "rects": serde_json::from_str::<Value>(&rects).unwrap_or(Value::Array(vec![])),
                 "quote": r.get::<_, String>("quote")?,
                 "color": r.get::<_, String>("color")?,
+                "style": r.get::<_, String>("style")?,
                 "comment": r.get::<_, String>("comment")?,
                 "created_at": r.get::<_, i64>("created_at")?,
             }))
@@ -1366,10 +1430,19 @@ impl Library {
         Ok(rows.filter_map(Result::ok).collect())
     }
 
+    /// Legacy entry point: every highlight written through the original RPC is
+    /// a classic `highlight`, so existing callers keep their exact behaviour.
+    #[allow(clippy::too_many_arguments)]
     pub fn add_annotation(&self, paper_id: &str, page: i64, rects: Value, quote: &str, color: &str, comment: &str, version_kind: &str, version_id: Option<&str>) -> Result<Value> {
+        self.add_annotation_with_style(paper_id, page, rects, quote, color, comment, "highlight", version_kind, version_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_annotation_with_style(&self, paper_id: &str, page: i64, rects: Value, quote: &str, color: &str, comment: &str, style: &str, version_kind: &str, version_id: Option<&str>) -> Result<Value> {
         if page < 0 || !matches!(version_kind, "source" | "translated") {
             return Err(anyhow!("invalid annotation page or version kind"));
         }
+        let style = Self::normalize_annotation_style(style)?;
         if let Some(version) = version_id {
             let conn = self.conn();
             // BUG-01: for a partial translation the renderer already resolves
@@ -1390,10 +1463,10 @@ impl Library {
         }
         let id = Uuid::new_v4().to_string();
         self.conn().execute(
-            "INSERT INTO annotations(id,paper_id,version_kind,page,rects,quote,color,comment,created_at,updated_at,version_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            params![id, paper_id, version_kind, page, rects.to_string(), quote, color, comment, now_ms(), now_ms(), version_id],
+            "INSERT INTO annotations(id,paper_id,version_kind,page,rects,quote,color,style,comment,created_at,updated_at,version_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            params![id, paper_id, version_kind, page, rects.to_string(), quote, color, style, comment, now_ms(), now_ms(), version_id],
         )?;
-        Ok(json!({"id": id}))
+        Ok(json!({"id": id, "style": style}))
     }
 
     pub fn update_annotation(&self, id: &str, fields: &Value) -> Result<()> {
@@ -1404,6 +1477,13 @@ impl Library {
                 sets.push(format!("{key}=?"));
                 args.push(Box::new(v.as_str().unwrap_or_default().to_string()));
             }
+        }
+        // Only the three documented styles may be persisted; a typo must be an
+        // actionable error, never a silently invisible underline.
+        if let Some(raw) = fields.get("style") {
+            let style = Self::normalize_annotation_style(raw.as_str().unwrap_or_default())?;
+            sets.push("style=?".into());
+            args.push(Box::new(style));
         }
         if sets.is_empty() {
             return Ok(());
@@ -1420,6 +1500,48 @@ impl Library {
     pub fn delete_annotation(&self, id: &str) -> Result<()> {
         self.conn().execute("DELETE FROM annotations WHERE id=?", params![id])?;
         Ok(())
+    }
+
+    /// G8 Part A: resolve one version's stored PDF path plus the page map the
+    /// exporter needs (an empty/`None` map means the identity mapping).
+    ///
+    /// This is the single place that decides where a version's PDF lives, so
+    /// `export_annotated_pdf` can never be tricked into writing another paper's
+    /// annotations into the wrong document.
+    pub fn version_source_path_for_export(&self, version_id: &str) -> Result<(String, String, PathBuf, Option<Vec<i64>>)> {
+        let conn = self.conn();
+        let (paper_id, kind, rel_path, page_map): (String, String, String, Option<String>) = conn
+            .query_row(
+                "SELECT paper_id,kind,rel_path,page_map FROM versions WHERE id=?",
+                params![version_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("版本不存在或已被删除"))?;
+        let path = PathBuf::from(&rel_path);
+        let path = if path.is_absolute() { path } else { self.root.join(path) };
+        anyhow::ensure!(path.exists(), "PDF 文件不存在，无法导出批注");
+        Ok((paper_id, kind, path, stored_page_map(page_map.as_deref())))
+    }
+
+    /// Collect the annotations stored against one version, in render order.
+    pub fn annotations_for_export(&self, version_id: &str) -> Result<Vec<crate::pdf_export::AnnotationRow>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT page,rects,quote,comment,color,COALESCE(style,'highlight') FROM annotations WHERE version_id=? ORDER BY page,created_at",
+        )?;
+        let rows = stmt.query_map(params![version_id], |r| {
+            let rects: String = r.get(1)?;
+            Ok(crate::pdf_export::AnnotationRow {
+                page: r.get(0)?,
+                rects: serde_json::from_str(&rects).unwrap_or(Value::Array(vec![])),
+                quote: r.get(2)?,
+                comment: r.get(3)?,
+                color: r.get(4)?,
+                style: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     // ---- export ---------------------------------------------------------
@@ -1797,6 +1919,10 @@ impl Library {
             babeldoc: std::env::var("MOONLIGHT_BABELDOC_BIN").unwrap_or_default(),
             preset: preset.trim().to_ascii_lowercase(),
             chat_thinking: self.chat_thinking(),
+            chat_upstream: std::env::var("MOONLIGHT_CHAT_UPSTREAM").unwrap_or_default(),
+            chat_model: std::env::var("MOONLIGHT_CHAT_MODEL").unwrap_or_default(),
+            chat_api_key: std::env::var("MOONLIGHT_CHAT_UPSTREAM_KEY").unwrap_or_default(),
+            chat_preset: std::env::var("MOONLIGHT_CHAT_PRESET").unwrap_or_default(),
         };
         self.apply_gateway(&config)?;
         *self.gateway_config.lock().unwrap() = Some(config);
@@ -1814,13 +1940,20 @@ impl Library {
     fn apply_gateway(&self, config: &GatewayConfig) -> Result<()> {
         let mut guard = self.gateway.lock().unwrap();
         match guard.as_mut() {
-            Some(gateway) => gateway.update(config.upstream.clone(), config.model.clone(), config.api_key.clone(), config.preset.clone()),
+            Some(gateway) => gateway.update(
+                config.upstream.clone(),
+                config.model.clone(),
+                config.api_key.clone(),
+                config.preset.clone(),
+                config.chat_route(),
+            ),
             None => {
                 let gateway = engine::start_gateway(
                     config.upstream.clone(),
                     config.model.clone(),
                     config.api_key.clone(),
                     config.preset.clone(),
+                    config.chat_route(),
                     self.root.join("model-usage.jsonl"),
                 )
                 .map_err(|err| anyhow!("模型网关启动失败：{err}"))?;
@@ -1881,6 +2014,11 @@ impl Library {
             "babeldoc": config.babeldoc,
             "preset": config.preset,
             "chat_thinking": config.chat_thinking,
+            // The Q&A override is reported without ever echoing its key.
+            "chat_upstream": config.chat_upstream,
+            "chat_model": config.chat_model,
+            "chat_preset": config.chat_preset,
+            "chat_configured": !config.chat_upstream.trim().is_empty(),
         }))
     }
 
@@ -1952,7 +2090,51 @@ impl Library {
             .and_then(Value::as_bool)
             .or_else(|| current.as_ref().map(|config| config.chat_thinking))
             .unwrap_or_else(|| self.chat_thinking());
-        Ok(GatewayConfig { upstream: engine::normalize_upstream(&upstream)?, model, api_key, qps, babeldoc, preset, chat_thinking })
+        // G8 Part B: optional Q&A route.  Unlike the required translation
+        // fields, a *present but empty* value clears the override, so the
+        // settings UI can switch back to the single-upstream 1-Key mode.
+        let chat_field = |key: &str| params.get(key).and_then(Value::as_str).map(|value| value.trim().to_string());
+        let explicit_chat_upstream = chat_field("chat_upstream")
+            .or_else(|| chat_field("chat_base_url"))
+            .filter(|value| !value.is_empty());
+        let chat_upstream_raw = explicit_chat_upstream
+            .clone()
+            .or_else(|| chat_field("chat_upstream"))
+            .or_else(|| chat_field("chat_base_url"))
+            .or_else(|| current.as_ref().map(|config| config.chat_upstream.clone()))
+            .unwrap_or_default();
+        let chat_upstream = if chat_upstream_raw.trim().is_empty() {
+            String::new()
+        } else {
+            engine::normalize_upstream(&chat_upstream_raw)?
+        };
+        let chat_model = chat_field("chat_model")
+            .or_else(|| current.as_ref().map(|config| config.chat_model.clone()))
+            .unwrap_or_default();
+        let chat_api_key = chat_field("chat_api_key")
+            .or_else(|| chat_field("chat_key"))
+            .or_else(|| current.as_ref().map(|config| config.chat_api_key.clone()))
+            .unwrap_or_default();
+        let chat_preset = chat_field("chat_preset")
+            .or_else(|| chat_field("chat_provider_preset"))
+            .or_else(|| explicit_chat_upstream.as_deref().map(engine::infer_preset).map(str::to_string))
+            .or_else(|| current.as_ref().map(|config| config.chat_preset.clone()))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        Ok(GatewayConfig {
+            upstream: engine::normalize_upstream(&upstream)?,
+            model,
+            api_key,
+            qps,
+            babeldoc,
+            preset,
+            chat_thinking,
+            chat_upstream,
+            chat_model,
+            chat_api_key,
+            chat_preset,
+        })
     }
 
     /// Minimal chat/completions probe with the current or supplied configuration.
@@ -1961,12 +2143,24 @@ impl Library {
     /// settings dialog can render it directly.
     pub fn translation_probe(&self, params: &Value) -> Result<Value> {
         let timeout = probe_timeout(params);
-        let overrides = ["base_url", "upstream", "model", "api_key"]
+        // G8 Part B: `role:"chat"` probes the Q&A route through the live
+        // gateway (or the unsaved chat_* overrides), so the advanced settings
+        // block can test exactly what the AI panel will hit.
+        let chat = params
+            .get("role")
+            .and_then(Value::as_str)
+            .map(|role| role.eq_ignore_ascii_case("chat"))
+            .unwrap_or(false);
+        let overrides = ["base_url", "upstream", "model", "api_key", "chat_upstream", "chat_base_url", "chat_model"]
             .iter()
             .any(|key| params.get(key).and_then(Value::as_str).map_or(false, |value| !value.trim().is_empty()));
         if !overrides {
             if let Some(gateway) = self.gateway() {
-                return Ok(engine::probe_gateway(&gateway, timeout));
+                return Ok(if chat {
+                    engine::probe_chat(&gateway, timeout)
+                } else {
+                    engine::probe_gateway(&gateway, timeout)
+                });
             }
         }
         let config = match self.resolve_gateway_config(params) {
@@ -1975,7 +2169,14 @@ impl Library {
         };
         // An unsaved edit in the settings dialog is probed directly: testing a
         // connection must never replace the live gateway.
-        Ok(engine::probe_url(&config.upstream, &config.api_key, &config.model, Some(&config.preset), timeout))
+        let role = if chat { Some("chat") } else { None };
+        if chat {
+            if let Some(route) = config.chat_route() {
+                let model = if route.model.is_empty() { config.model.clone() } else { route.model };
+                return Ok(engine::probe_url(&route.upstream, &route.api_key, &model, Some(&route.preset), role, timeout));
+            }
+        }
+        Ok(engine::probe_url(&config.upstream, &config.api_key, &config.model, Some(&config.preset), role, timeout))
     }
 
     /// Locate BabelDOC: saved path first, then MOONLIGHT_BABELDOC_BIN, then PATH.

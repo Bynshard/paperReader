@@ -18,6 +18,7 @@ mod backup;
 mod engine;
 mod library;
 mod pdfmeta;
+mod pdf_export;
 mod zotero;
 mod zotero_local;
 mod sync;
@@ -388,7 +389,7 @@ fn executor_for(method: &str) -> Option<Executor> {
         "explain" | "translate_text" | "ai_digest" | "claim_verify" | "organize_plan" | "synthesis_matrix" | "translation_probe" | "refresh_citations"
         | "refresh_metadata" | "check_babeldoc" | "fetch_models" => Some(Executor::Network),
         // 会批量写库或搬运大文件的本地重任务，必须串行。
-        "import_pdfs" | "zotero_import" | "zotero_api_import" | "export"
+        "import_pdfs" | "zotero_import" | "zotero_api_import" | "export" | "export_annotated_pdf"
         | "backup_create" | "backup_restore" => Some(Executor::LocalWrite),
         // FEAT-UX-02/03/04: merging rewrites many rows, bibliography import
         // writes a batch of papers and saving the glossary replaces a table —
@@ -611,6 +612,20 @@ fn dispatch(lib: &Arc<Library>, method: &str, params: &Value) -> Result<Value> {
             let ids = params.get("paper_ids").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
             let format = params.get("format").and_then(|v| v.as_str()).unwrap_or("bibtex");
             Ok(json!({"text": lib.export(ids, format)?}))
+        }
+        // Batch G8 · C10: write every annotation into a standard /Annots array
+        // and save a NEW PDF.  The library copy is never touched.
+        "export_annotated_pdf" => {
+            let version_id = param_str(params, "version_id")?;
+            let dest = std::path::PathBuf::from(param_str(params, "dest_path")?);
+            anyhow::ensure!(dest.is_absolute(), "导出路径必须是绝对路径");
+            let (paper_id, _kind, source, page_map) = lib.version_source_path_for_export(&version_id)?;
+            if let Some(requested) = params.get("paper_id").and_then(Value::as_str) {
+                anyhow::ensure!(requested == paper_id, "论文与版本不匹配，已拒绝导出");
+            }
+            let rows = lib.annotations_for_export(&version_id)?;
+            let count = pdf_export::export_annotated_pdf(&source, &dest, &rows, page_map.as_deref())?;
+            Ok(json!({"ok": true, "count": count, "path": dest.to_string_lossy()}))
         }
         "start_translate" => lib.start_translation(
             &param_str(params, "paper_id")?,

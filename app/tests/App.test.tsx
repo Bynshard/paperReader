@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
@@ -6,6 +6,7 @@ import App from '../src/App';
 const mocks = vi.hoisted(() => ({paperPage:vi.fn(),taxonomy:vi.fn(),appInfo:vi.fn(),getPaper:vi.fn(),zoteroProbe:vi.fn(),zoteroImport:vi.fn(),pickDirectory:vi.fn(),saveText:vi.fn(),syncStatus:vi.fn(),listJobs:vi.fn(),onEvent:vi.fn(()=>()=>{})}));
 vi.mock('../src/api', () => ({api:mocks}));
 vi.mock('../src/Reader', () => ({default:({paper,active}:any) => <div data-active={active !== false}><span>Reading {paper.title}</span><span data-versions={paper.versions?.length ?? 0} /></div>}));
+vi.mock('../src/SettingsModal', () => ({default:(props:any) => <div data-testid="settings-modal" data-tab={props.initialTab}>settings:{props.initialTab}</div>}));
 const paper = (id:string) => ({id,title:`Paper ${id}`,authors:'Author',imported_at:0,updated_at:0,favorite:false,read_status:'unread',deleted:false,categories:[],tags:[],has_translation:false});
 function deferred<T>() {
   let resolve!: (value:T)=>void;
@@ -56,7 +57,8 @@ describe('library asynchronous requests',()=>{
     await act(async()=>{old.resolve({items:[paper('older')],total:1,offset:0,limit:100});});
     expect(screen.queryByText('Paper older')).toBeNull();
     expect(screen.getByText('Paper newer')).toBeTruthy();
-    fireEvent.click(screen.getByText('星标'));
+    // Batch G5 added a 星标 quick-filter pill, so scope the sidebar click.
+    fireEvent.click(within(screen.getByRole('complementary',{name:'论文库导航'})).getByText('星标'));
     await waitFor(()=>expect(mocks.paperPage).toHaveBeenCalledWith(expect.objectContaining({favorite:true,limit:100,offset:0})));
   });
   it('opens the most recently selected paper when detail requests resolve out of order',async()=>{
@@ -110,5 +112,60 @@ describe('library asynchronous requests',()=>{
     aVersions=1;
     await act(async()=>{listener({event:'job',jobId:'j1',status:'completed'});});
     await waitFor(()=>expect(screen.getByText('Reading Paper A').closest('.workspace-pane')?.querySelector('[data-versions="1"]')).toBeTruthy());
+  });
+});
+
+describe('Batch G5 quick filters + onboarding (library-ui)', () => {
+  it('sends has_translation and reading-status filters to the backend', async () => {
+    mocks.paperPage.mockResolvedValue({items:[paper('A')],total:1,offset:0,limit:100});
+    mount();
+    await screen.findByText('Paper A');
+    const pills = () => screen.getByRole('group',{name:'快捷筛选'});
+    fireEvent.click(within(pills()).getByRole('button',{name:'已有译文'}));
+    await waitFor(()=>expect(mocks.paperPage).toHaveBeenCalledWith(expect.objectContaining({has_translation:true,limit:100,offset:0})));
+    fireEvent.click(within(pills()).getByRole('button',{name:'在读'}));
+    await waitFor(()=>expect(mocks.paperPage).toHaveBeenCalledWith(expect.objectContaining({status:'reading'})));
+    fireEvent.click(within(pills()).getByRole('button',{name:'已读'}));
+    await waitFor(()=>expect(mocks.paperPage).toHaveBeenCalledWith(expect.objectContaining({status:'read'})));
+    expect(within(pills()).getByRole('button',{name:'已读'}).getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('routes the onboarding API-key CTA to the translation settings pane', async () => {
+    mocks.paperPage.mockResolvedValue({items:[],total:0,offset:0,limit:100});
+    mocks.appInfo.mockResolvedValue({version:'0.1.0',library:'/tmp/lib',headless:false,model:'deepseek-flash',credentialConfigured:false});
+    mount();
+    await screen.findByLabelText('新手引导');
+    fireEvent.click(screen.getByRole('button',{name:'立即配置'}));
+    expect((await screen.findByTestId('settings-modal')).getAttribute('data-tab')).toBe('translation');
+  });
+});
+
+describe('Batch G6 job progress badges (library-ui)', () => {
+  it('shows list-row capsules and workspace-tab percentage badges from list_jobs', async () => {
+    mocks.paperPage.mockResolvedValue({items:[paper('A')],total:1,offset:0,limit:100});
+    mocks.getPaper.mockResolvedValue({...paper('A'),versions:[]});
+    mocks.listJobs.mockResolvedValue([{id:'j1',paper_id:'A',status:'running',progress:42,created_at:1}]);
+    mount();
+    // Row capsule in the library table.
+    expect((await screen.findByLabelText('翻译进度 42%')).textContent).toContain('42%');
+    fireEvent.doubleClick(await screen.findByText('Paper A'));
+    await screen.findByText('Reading Paper A');
+    const badge = await screen.findByLabelText('Paper A 翻译进度 42%');
+    expect(badge.textContent).toBe('42%');
+    expect(document.querySelector('.workspace-tab-progress-line')).toBeTruthy();
+  });
+
+  it('applies finer progress from job events to the same paper', async () => {
+    let listener:(event:any)=>void = () => undefined;
+    mocks.onEvent.mockImplementation((callback:any)=>{listener=callback;return ()=>undefined;});
+    mocks.paperPage.mockResolvedValue({items:[paper('A')],total:1,offset:0,limit:100});
+    mocks.listJobs.mockResolvedValue([{id:'j1',paper_id:'A',status:'running',created_at:1}]);
+    mount();
+    await screen.findByLabelText('翻译状态 翻译中');
+    await act(async()=>{listener({event:'job',jobId:'j1',status:'running',progress:57});});
+    await screen.findByLabelText('翻译进度 57%');
+    // A terminal event clears the badge again.
+    await act(async()=>{listener({event:'job',jobId:'j1',status:'completed'});});
+    await waitFor(()=>expect(screen.queryByLabelText('翻译进度 57%')).toBeNull());
   });
 });

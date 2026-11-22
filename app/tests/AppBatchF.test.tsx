@@ -44,11 +44,14 @@ describe('Batch F library batch bar wiring', () => {
     fireEvent.click(await screen.findByLabelText('选择当前页论文'));
 
     const bar = await screen.findByRole('toolbar', { name: '批量操作' });
-    expect(within(bar).getByRole('button', { name: '💬 跨论文提问' })).toBeTruthy();
-    expect(within(bar).getByRole('button', { name: '📊 生成对比矩阵' })).toBeTruthy();
-    expect(within(bar).getByRole('button', { name: '🤖 整理 Agent' })).toBeTruthy();
+    // Batch G5 collapses the bar: cross-paper AI lives in the ⋯ 更多 menu.
+    fireEvent.click(within(bar).getByRole('button', { name: '更多批量操作' }));
+    const more = await screen.findByRole('dialog', { name: '更多批量操作' });
+    expect(within(more).getByRole('button', { name: '💬 跨论文提问' })).toBeTruthy();
+    expect(within(more).getByRole('button', { name: '📊 生成对比矩阵' })).toBeTruthy();
+    expect(within(more).getByRole('button', { name: '🤖 整理 Agent' })).toBeTruthy();
 
-    fireEvent.click(within(bar).getByRole('button', { name: '📊 生成对比矩阵' }));
+    fireEvent.click(within(more).getByRole('button', { name: '📊 生成对比矩阵' }));
     const modal = await screen.findByRole('dialog', { name: '生成对比矩阵' });
     fireEvent.click(within(modal).getByRole('button', { name: '生成矩阵' }));
     await waitFor(() => expect(mocks.synthesisMatrix).toHaveBeenCalledWith(['A', 'B'], undefined));
@@ -64,7 +67,9 @@ describe('Batch F library batch bar wiring', () => {
     mount();
     fireEvent.click(await screen.findByLabelText('选择当前页论文'));
     const bar = await screen.findByRole('toolbar', { name: '批量操作' });
-    fireEvent.click(within(bar).getByRole('button', { name: '🤖 整理 Agent' }));
+    fireEvent.click(within(bar).getByRole('button', { name: '更多批量操作' }));
+    const more = await screen.findByRole('dialog', { name: '更多批量操作' });
+    fireEvent.click(within(more).getByRole('button', { name: '🤖 整理 Agent' }));
     const modal = await screen.findByRole('dialog', { name: '整理 Agent' });
     expect(within(modal).getByRole('button', { name: '自动归类到现有目录' })).toBeTruthy();
     expect(within(modal).getByRole('button', { name: '生成整理计划' })).toBeTruthy();

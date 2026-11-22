@@ -306,6 +306,12 @@ pub fn list_page(conn: &Connection, p: &Value) -> Result<Value> {
     } else { "p.deleted_at IS NULL".to_string() }];
     let mut filter_args: Vec<SqlValue> = vec![];
     if p["favorite"].as_bool().unwrap_or(false) { filters.push("p.favorite=1".into()); }
+    // G5 quick-filter capsule `已有译文`: only papers that own at least one
+    // translated version.  Correlated EXISTS uses `idx_versions_kind`, and the
+    // predicate is applied before pagination just like the other filters.
+    if p["has_translation"].as_bool().unwrap_or(false) {
+        filters.push("EXISTS(SELECT 1 FROM versions v WHERE v.paper_id=p.id AND v.kind='translated')".into());
+    }
     for (key, predicate) in [
         ("status", "p.read_status=?"),
         ("category", "p.id IN (WITH RECURSIVE descendants(id) AS (SELECT id FROM categories WHERE id=? UNION SELECT c.id FROM categories c JOIN descendants d ON c.parent_id=d.id) SELECT pc.paper_id FROM paper_categories pc JOIN descendants d ON pc.category_id=d.id)"),
@@ -339,7 +345,7 @@ pub fn list_page(conn: &Connection, p: &Value) -> Result<Value> {
         "citations" => "p.citation_count DESC,p.imported_at DESC,p.id DESC",
         _ => "p.imported_at DESC,p.id DESC",
     };
-    let sql = format!("SELECT p.id,p.title,p.authors,p.year,p.venue,p.doi,p.arxiv,p.imported_at,p.updated_at,p.favorite,p.read_status,p.deleted_at IS NOT NULL,EXISTS(SELECT 1 FROM versions v WHERE v.paper_id=p.id AND v.kind='translated'),p.short_note,p.citation_count,p.citation_source,p.citation_updated_at,p.citation_url FROM {from} WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?");
+    let sql = format!("SELECT p.id,p.title,p.authors,p.year,p.venue,p.doi,p.arxiv,p.imported_at,p.updated_at,p.favorite,p.read_status,p.deleted_at IS NOT NULL,EXISTS(SELECT 1 FROM versions v WHERE v.paper_id=p.id AND v.kind='translated'),p.short_note,p.citation_count,p.citation_source,p.citation_updated_at,p.citation_url,p.last_read_page,(SELECT v.pages FROM versions v WHERE v.paper_id=p.id AND v.kind='source' ORDER BY v.created_at,v.id LIMIT 1) AS total_pages FROM {from} WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?");
     let mut args = filter_args;
     args.extend([SqlValue::Integer(limit), SqlValue::Integer(offset)]);
     let mut stmt = conn.prepare(&sql)?;
@@ -351,6 +357,10 @@ pub fn list_page(conn: &Connection, p: &Value) -> Result<Value> {
         "favorite":r.get::<_,bool>(9)?,"read_status":r.get::<_,String>(10)?,
         "deleted":r.get::<_,bool>(11)?,"has_translation":r.get::<_,bool>(12)?,
         "short_note":r.get::<_,String>(13)?,"citation_count":r.get::<_,Option<i64>>(14)?,"citation_source":r.get::<_,Option<String>>(15)?,"citation_updated_at":r.get::<_,Option<i64>>(16)?,"citation_url":r.get::<_,Option<String>>(17)?,
+        // G5 reading-progress column.  `last_read_page` is 0-based in the DB;
+        // the renderer adds 1 before showing `在读 p.x/y`.
+        "last_read_page":r.get::<_,Option<i64>>(18)?,
+        "total_pages":r.get::<_,Option<i64>>(19)?,
         "categories":[],"tags":[]
     })))?.collect::<rusqlite::Result<Vec<_>>>()?;
     if !items.is_empty() {
@@ -675,6 +685,42 @@ mod tests {
         assert_eq!(snippet["page"],9);
         let text=snippet["text"].as_str().unwrap();
         assert!(text.contains("新片段")&&!text.contains("旧片段"),"{text}");
+    }
+    #[test]
+    fn has_translation_filter_uses_the_versions_table() {
+        let f=Fixture::new(4);
+        // Seed only creates `source` versions, so the capsule starts empty.
+        assert_eq!(f.page(json!({"has_translation":true}))["total"],0);
+        assert_eq!(f.page(json!({}))["total"],4,"without the flag every paper is listed");
+        f.lib().conn().execute(
+            "INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,created_at) VALUES('t1','p000001','translated','h','derived/t1.pdf',2,1,10)",
+            [],
+        ).unwrap();
+        let page=f.page(json!({"has_translation":true}));
+        assert_eq!(page["total"],1,"only the paper with a translated version matches");
+        let item=&page["items"][0];
+        assert_eq!(item["id"],"p000001");
+        assert_eq!(item["has_translation"],json!(true),"the badge also reports the filtered state");
+        // The filter composes with the ordinary status filter and pagination.
+        assert_eq!(f.page(json!({"has_translation":true,"status":"unread"}))["total"],1);
+        assert_eq!(f.page(json!({"has_translation":true,"status":"read"}))["total"],0);
+    }
+    #[test]
+    fn list_page_reports_reading_progress_and_total_source_pages() {
+        let f=Fixture::new(2);
+        // Seed versions carry `pages=2`; `last_read_page` starts NULL.
+        let page=f.page(json!({"sort":"title"}));
+        let item=&page["items"][0];
+        assert_eq!(item["total_pages"],json!(2),"total_pages comes from the primary source version");
+        assert!(item["last_read_page"].is_null(),"a never-opened paper has no resume page");
+        f.lib().conn().execute("UPDATE papers SET last_read_page=1 WHERE id='p000000'",[]).unwrap();
+        let page=f.page(json!({"sort":"title"}));
+        assert_eq!(page["items"][0]["last_read_page"],json!(1));
+        // A paper with no source version at all still pages cleanly with NULLs.
+        f.lib().conn().execute("INSERT INTO papers(id,title,authors,imported_at,updated_at) VALUES('no-source','No Source','',0,0)",[]).unwrap();
+        let page=f.page(json!({"sort":"title","query":"No Source"}));
+        let bare=page["items"].as_array().unwrap().iter().find(|item|item["id"]=="no-source").unwrap();
+        assert!(bare["total_pages"].is_null(),"no source version means no page count");
     }
     #[test]
     fn sort_and_filters_execute_before_pagination() {

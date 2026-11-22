@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import DuplicateFinder from '../src/DuplicateFinder';
@@ -29,7 +29,6 @@ const oneGroup = { count: 1, groups: [{ kind: 'doi', key: '10.1000/attention', p
 
 beforeEach(() => {
   vi.clearAllMocks();
-  vi.spyOn(window, 'confirm').mockReturnValue(true);
   mocks.getPaper.mockImplementation(async (id: string) => paper(id, id === 'b' ? 2 : 1, id === 'b' ? 'secondary notes' : ''));
 });
 
@@ -47,19 +46,31 @@ describe('Batch E duplicate merge (FEAT-UX-02)', () => {
     expect(screen.getByText(/将合入 1 条（1 个 PDF 版本）/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '合并为一条' }));
 
+    // Batch G4: the destructive confirmation is now an in-app dialog.
+    const dialog = await waitFor(() => {
+      const card = document.querySelector('.confirm-card');
+      expect(card).not.toBeNull();
+      return card as HTMLElement;
+    });
+    expect(dialog.textContent).toContain('将 1 条重复记录合并到「Paper B」');
+    fireEvent.click(within(dialog).getByRole('button', { name: '合并重复记录' }));
     await waitFor(() => expect(mocks.mergePapers).toHaveBeenCalledWith('b', ['a']));
-    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining('将 1 条重复记录合并到「Paper B」'));
     expect(await screen.findByText(/已合并 1 条重复记录/)).toBeTruthy();
     expect(onChanged).toHaveBeenCalled();
     expect(await screen.findByText('没有发现重复论文。')).toBeTruthy();
   });
 
   it('does not call the backend when the user cancels the confirmation', async () => {
-    (window.confirm as unknown as ReturnType<typeof vi.fn>).mockReturnValue(false);
     mocks.listDuplicates.mockResolvedValue(oneGroup);
     mount();
     expect(await screen.findByText('Paper A')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '合并为一条' }));
+    const dialog = await waitFor(() => {
+      const card = document.querySelector('.confirm-card');
+      expect(card).not.toBeNull();
+      return card as HTMLElement;
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消' }));
     expect(mocks.mergePapers).not.toHaveBeenCalled();
   });
 
@@ -85,6 +96,12 @@ describe('Batch E duplicate merge (FEAT-UX-02)', () => {
     mount();
     expect(await screen.findByText('Paper A')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '合并为一条' }));
+    const dialog = await waitFor(() => {
+      const card = document.querySelector('.confirm-card');
+      expect(card).not.toBeNull();
+      return card as HTMLElement;
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: '合并重复记录' }));
     expect(await screen.findByText(/合并失败：foreign key constraint/)).toBeTruthy();
     expect(screen.getByText('Paper A')).toBeTruthy();
   });

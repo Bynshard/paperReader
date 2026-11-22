@@ -1,0 +1,60 @@
+/* Batch G6 — AI sidebar polish (loaded after styles.css). */
+
+/* Inline citations rendered by MarkdownAnswer: `[1]` source jumps and `[p.3]`
+   page jumps.  Buttons are used instead of anchors so they never navigate the
+   reader away from the paper; keep them visually inline with the prose. */
+.markdown-answer .source-ref,
+.markdown-answer .page-ref {
+  display: inline-flex;
+  align-items: baseline;
+  margin: 0 1px;
+  padding: 0 4px;
+  border: 1px solid var(--accent-line);
+  border-radius: 5px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 0.9em;
+  line-height: 1.55;
+  cursor: pointer;
+  vertical-align: baseline;
+}
+.markdown-answer .source-ref:hover,
+.markdown-answer .page-ref:hover { background: var(--accent-line); color: var(--accent-strong); }
+.markdown-answer .source-ref:focus-visible,
+.markdown-answer .page-ref:focus-visible { outline: 2px solid rgba(37, 99, 83, 0.55); outline-offset: 1px; }
+.markdown-answer span.source-ref,
+.markdown-answer span.page-ref { cursor: default; }
+.markdown-answer span.source-ref:hover,
+.markdown-answer span.page-ref:hover { background: var(--accent-soft); color: var(--accent); }
+
+/* Task center: phase progress badge + bar while a translation is running. */
+.task-progress-badge {
+  border-radius: 999px;
+  padding: 1px 7px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+.task-phase { color: var(--accent); }
+.task-progress { height: 3px; border-radius: 3px; background: rgba(37, 99, 83, 0.14); overflow: hidden; }
+.task-progress > span { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width 0.25s ease; }
+.task-live-detail { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Task center: humanised failure card, with the raw log folded underneath. */
+.task-human-error {
+  border: 1px solid #eccbc6;
+  border-radius: 8px;
+  background: var(--danger-soft);
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.task-human-head { display: flex; align-items: center; gap: 6px; color: var(--danger); font-size: 12.5px; }
+.task-human-hint { margin: 0; color: #6d4a46; font-size: 11.5px; line-height: 1.55; }
+.task-human-error .human-action { align-self: flex-start; background: var(--panel); border-color: #eccbc6; color: var(--danger); }
+.task-human-error .human-action:hover { background: #fff4f2; border-color: var(--danger); }
+.task-human-error .task-error { margin-top: 2px; }
+.task-human-error .task-error summary { color: #8a5a54; }
+.task-human-error .task-error pre { background: rgba(255, 255, 255, 0.65); color: #5b3f3b; }

@@ -6,6 +6,7 @@ import CloudSync from "./CloudSync";
 import DuplicateFinder from "./DuplicateFinder";
 import LanPairing from "./LanPairing";
 import TranslationSettings from "./TranslationSettings";
+import { THEME_CYCLE, THEME_MODE_HINTS, THEME_MODE_LABELS, useTheme } from "./theme";
 import { api } from "./api";
 import type { AppInfo, Paper, ProviderPreset } from "./types";
 
@@ -77,6 +78,7 @@ export default function SettingsModal({ info, onClose, onChanged, onOpenPaper, i
     api.appInfo().then(setLiveInfo).catch(() => undefined);
   };
   const shown = liveInfo ?? info;
+  const theme = useTheme();
   const mcpJson = mcpConfigText(info?.library);
   const copyMcp = async () => {
     try { await copyText(mcpJson); setCopyState("copied"); }
@@ -111,6 +113,20 @@ export default function SettingsModal({ info, onClose, onChanged, onOpenPaper, i
                   <dt>离线能力</dt><dd>导入、分类、检索、原文阅读、批注与导出不依赖网络</dd>
                   <dt>升级快照</dt><dd className="mono small">{shown?.library ? `${shown.library}/backups` : "—"}（结构升级前自动生成，保留最近 5 份）</dd>
                 </dl>
+                <section className="settings-section" aria-label="外观主题">
+                  <h3>外观主题</h3>
+                  <div className="pill-list" role="group" aria-label="配色主题">
+                    {THEME_CYCLE.map((mode) => <button key={mode} type="button"
+                      className={`pill ${theme.mode === mode ? "on" : ""}`}
+                      aria-pressed={theme.mode === mode}
+                      title={THEME_MODE_HINTS[mode]}
+                      onClick={() => theme.setMode(mode)}>{THEME_MODE_LABELS[mode]}</button>)}
+                  </div>
+                  <label style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 8 }} title="Zotero 7 同款 PDF 柔光反色，只在深色主题下生效；高亮颜色不受影响">
+                    <input type="checkbox" aria-label="PDF 夜间反色" checked={theme.pdfNight} onChange={(event) => theme.setPdfNight(event.target.checked)} />
+                    <span>PDF 夜间柔光反色（深色主题下仅反转纸面，保留高亮颜色）</span>
+                  </label>
+                </section>
                 <section className="settings-section">
                   <h3>论文库维护</h3>
                   <p className="muted small">检查同一篇论文的重复下载（按 DOI、arXiv ID 与归一化标题）。</p>

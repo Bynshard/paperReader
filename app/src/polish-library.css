@@ -1,0 +1,163 @@
+/* ============================================================
+   Batch G5/G6 — literature library polish (loaded after styles.css).
+   Owns: quick-filter pills, compact responsive table, sticky action
+   column, reading/translation progress, collapsed batch bar, onboarding.
+   ============================================================ */
+
+/* ---------- quick filter pills (Zotero 7 / 小绿鲸) ---------- */
+.quick-filters {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  margin: -4px 0 12px;
+}
+.filter-pill {
+  display: inline-flex; align-items: center; height: 26px; padding: 0 12px;
+  border-radius: 999px; border: 1px solid var(--line); background: var(--panel);
+  color: var(--muted); font-size: 12px; line-height: 1; white-space: nowrap;
+  transition: border-color 0.12s ease, color 0.12s ease, background 0.12s ease;
+}
+.filter-pill:hover { border-color: var(--accent-line); color: var(--ink); }
+.filter-pill[aria-pressed="true"] {
+  background: var(--accent-soft); border-color: var(--accent-line);
+  color: var(--accent); font-weight: 600;
+}
+
+/* ---------- 3-step onboarding (only when the library is truly empty) ---------- */
+.onboarding {
+  margin: 10px auto 18px; width: min(880px, 100%);
+  padding: 22px 24px 20px; background: var(--panel);
+  border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow-sm);
+}
+.onboarding-head h2 { margin: 0 0 6px; font-size: 18px; letter-spacing: 0.01em; }
+.onboarding-head p { margin: 0 0 18px; color: var(--muted); font-size: 12.5px; line-height: 1.7; max-width: 620px; }
+.onboarding-steps {
+  list-style: none; margin: 0; padding: 0;
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px;
+}
+.onboarding-step {
+  display: flex; gap: 10px; padding: 14px 14px 12px;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--bg);
+  min-width: 0;
+}
+.step-num {
+  display: grid; place-items: center; flex-shrink: 0;
+  width: 22px; height: 22px; border-radius: 50%;
+  background: var(--accent); color: #fff; font-size: 11.5px; font-weight: 700;
+}
+.step-body { min-width: 0; display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.step-body h3 { margin: 0; font-size: 13px; }
+.step-body p { margin: 0; color: var(--muted); font-size: 11.5px; line-height: 1.65; }
+.step-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.step-done {
+  display: inline-flex; align-items: center; gap: 4px;
+  color: var(--accent); font-size: 12px; font-weight: 600;
+}
+.onboarding-tips { width: 100%; font-size: 11.5px; color: var(--muted); }
+.onboarding-tips summary { cursor: pointer; color: var(--accent); }
+.onboarding-tips ul { margin: 6px 0 0; padding-left: 16px; line-height: 1.8; }
+.onboarding-tips kbd {
+  display: inline-block; padding: 0 4px; border: 1px solid var(--line);
+  border-radius: 4px; background: var(--panel); color: var(--ink);
+  font-family: inherit; font-size: 10.5px;
+}
+.onboarding-cta { margin-top: 18px; }
+@media (max-width: 920px) { .onboarding-steps { grid-template-columns: 1fr; } }
+
+/* ---------- compact responsive table ---------- */
+/* The 操作 column never disappears: sticky right with a soft edge shadow. */
+.paper-table-header { background: inherit; }
+.paper-table-th.col-actions,
+.paper-table-cell.col-actions {
+  position: sticky; right: 0; z-index: 3; background: inherit;
+  box-shadow: -8px 0 12px -8px rgba(0, 0, 0, 0.12);
+  border-left: 1px solid var(--line);
+}
+.paper-table-th.col-actions { z-index: 4; }
+.paper-table-row.deleted .paper-table-cell.col-actions { opacity: 0.72; }
+.table-actions { flex-wrap: nowrap; }
+
+/* Title subtitle: authors + 译 badge + at most two category/tag chips. */
+.table-title-sub {
+  display: flex; align-items: center; gap: 5px; min-width: 0;
+  overflow: hidden; white-space: nowrap; font-size: 11px;
+}
+.table-title-sub .table-authors { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.title-translated {
+  flex-shrink: 0; padding: 0 4px; border-radius: 4px;
+  background: var(--accent-soft); border: 1px solid var(--accent-line);
+  color: var(--accent); font-size: 9.5px; font-weight: 700; line-height: 15px;
+}
+.title-chip {
+  flex-shrink: 0; max-width: 88px; padding: 0 5px; border-radius: 999px;
+  background: #f1efe9; border: 1px solid #e7e4da; color: #6a675f;
+  font-size: 10px; line-height: 15px; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap;
+}
+.title-chip.tag { cursor: pointer; }
+.title-chip.tag:hover { color: var(--accent); border-color: var(--accent-line); }
+
+/* Reading status + mini 3px progress bar (p.${last_read_page + 1}/${total}). */
+.reading-status-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; min-width: 0; width: 100%; }
+.reading-progress { display: flex; flex-direction: column; gap: 2px; width: 100%; min-width: 0; }
+.reading-progress-text {
+  color: var(--muted); font-size: 9.5px; line-height: 1.2;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.reading-progress-bar { display: block; width: 100%; height: 3px; border-radius: 999px; background: var(--line); overflow: hidden; }
+.reading-progress-fill { display: block; height: 100%; border-radius: 999px; background: var(--accent); transition: width 0.3s ease; }
+
+/* Citations: one compact line; the refresh icon appears on hover/focus only. */
+.table-citations.single-line {
+  flex-direction: row; align-items: center; gap: 3px;
+  white-space: nowrap; font-size: 12px; min-width: 0;
+}
+.citation-value { font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; }
+.citation-refresh {
+  display: inline-grid; place-items: center; flex-shrink: 0;
+  width: 18px; height: 18px; padding: 0; border-radius: 5px;
+  color: var(--muted); opacity: 0; transition: opacity 0.12s ease, background 0.12s ease;
+}
+.paper-table-row:hover .citation-refresh,
+.paper-table-row.inspected .citation-refresh,
+.citation-refresh:focus-visible { opacity: 0.75; }
+.citation-refresh:hover { opacity: 1; background: var(--accent-soft); color: var(--accent); }
+
+/* ---------- G6 inline translation progress capsule ---------- */
+.job-progress-capsule {
+  position: relative; flex-shrink: 0; display: inline-flex; align-items: center;
+  gap: 4px; height: 16px; padding: 0 6px; border-radius: 999px;
+  background: var(--accent-soft); color: var(--accent);
+  font-size: 9.5px; font-weight: 600; line-height: 1;
+  overflow: hidden; font-variant-numeric: tabular-nums;
+}
+.job-progress-capsule .job-progress-fill {
+  position: absolute; inset: 0 auto 0 0; width: 0;
+  background: var(--accent-line); opacity: 0.55; transition: width 0.4s ease;
+}
+.job-progress-capsule .job-progress-text { position: relative; z-index: 1; }
+.job-progress-capsule::before {
+  content: ""; position: relative; z-index: 1; flex-shrink: 0;
+  width: 4px; height: 4px; border-radius: 50%; background: currentColor;
+  animation: pulse 1.2s ease-in-out infinite;
+}
+.job-progress-capsule.queued::before, .job-progress-capsule.pending::before { animation-duration: 2.4s; }
+.card-row .job-progress-capsule { height: 17px; font-size: 10px; }
+
+/* ---------- collapsed batch bar (4 primaries + ⋯ 更多) ---------- */
+.batch-bar .btn.icon-text { display: inline-flex; align-items: center; gap: 3px; }
+.batch-menu { min-width: 176px; }
+.batch-menu .menu-sep { margin: 4px 2px; }
+
+/* ---------- G6 workspace tab translation badge + 2px progress line ---------- */
+.workspace-tab { position: relative; }
+.workspace-tab-label .workspace-tab-progress {
+  display: inline-flex; align-items: center; justify-content: center;
+  max-width: none; flex-shrink: 0; height: 15px; margin-left: 3px; padding: 0 5px;
+  border-radius: 999px; background: var(--accent-soft); color: var(--accent);
+  font-size: 9.5px; font-weight: 700; line-height: 1;
+  overflow: visible; text-overflow: clip; font-variant-numeric: tabular-nums;
+}
+.workspace-tab-progress-line {
+  position: absolute; left: 0; bottom: 0; height: 2px; width: 0;
+  background: var(--accent); border-radius: 0 2px 0 0;
+  transition: width 0.4s ease; pointer-events: none;
+}

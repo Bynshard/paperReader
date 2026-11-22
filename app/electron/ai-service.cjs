@@ -23,7 +23,14 @@ function createAiService({directory,call,openExternal,emit,client,codexBinary}){
     if(typeof payload.answer!=='string')payload.answer=typeof payload.text==='string'?payload.text:'';
     return payload;
   };
-  codex.on('delta',p=>{lastDelta=normalizeDelta(p);if(!deltaTimer)deltaTimer=setTimeout(flushDelta,50);});
+  codex.on('delta',p=>{
+    const next=normalizeDelta(p);
+    // Coalesce inside the 50 ms window without dropping the other stream: an
+    // answer-only delta must not erase the reasoning buffered just before it
+    // (and vice versa).  A missing field means "unchanged" for this window.
+    lastDelta=lastDelta?{...lastDelta,...next,answer:next.answer||lastDelta.answer||''}:next;
+    if(!deltaTimer)deltaTimer=setTimeout(flushDelta,50);
+  });
   codex.on('status',p=>emit({event:'ai_status',...p}));
   codex.on('account',p=>{
     if(p.method==='account/login/completed'){
