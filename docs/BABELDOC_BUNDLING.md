@@ -20,7 +20,7 @@ tools/windows/babeldoc/
   runtime/
     python.exe                CPython 3.13.5 embeddable
     python313._pth            指向 Lib\site-packages
-    Lib/site-packages/         BabelDOC 0.6.2 的 Windows/Python 3.13 依赖闭包
+    Lib/site-packages/         BabelDOC 0.6.2 的精简 Windows/Python 3.13 运行时闭包
     *.dll                     VC++ 运行库（app-local）
   THIRD_PARTY_NOTICES.txt
   MANIFEST.json               tree_sha256 / 文件数 / 版本
@@ -35,7 +35,8 @@ tools/windows/babeldoc/
 - 依赖闭包固定为官方 PDFMathTranslate-next v2.9.0（BabelDOC 0.6.2）Windows 便携版
   使用的版本，见 `scripts/babeldoc/requirements-win-py313.txt`；由 `uv` 以
   `--python-platform windows --python-version 3.13 --only-binary=:all:` 安装，确保
-  全部是 cp313-win_amd64 wheel。
+  全部是 cp313-win_amd64 wheel。可选的 `hf-xet` 下载加速包不随包分发。
+- 安装完成后删除测试、示例、Python 缓存和字节码，保留运行所需的类型存根与包元数据。
 
 ### 运行时查找顺序
 
@@ -63,7 +64,7 @@ BabelDOC 官方推荐终端用户用 `uv tool install --python 3.12 BabelDOC`，
 翻译时能访问 PyPI/GitHub、耗时几分钟，并在用户目录多占约 700MB。
 
 Moonlight 选择**内置运行时**，是为了“下载即用、别人电脑没有 Python 也不出现
-`program not found`”。代价是 ZIP 增加约 215MB。若以后更在意安装包体积，可以改为
+`program not found`”。它会显著增大 ZIP，最终体积以构建清单为准。若以后更在意安装包体积，可以改为
 “内置 uv + 首次自动配置”，或做成“内置优先，缺失时 uv 兜底”的混合模式；引擎的
 查找顺序已经预留了这两种扩展点。
 
@@ -74,10 +75,8 @@ CI（`.github/workflows/validate.yml`）：
 1. `Download verified Windows runtimes`（rclone/Codex）
 2. `Prepare bundled BabelDOC runtime` → `python scripts/prepare_babeldoc.py`
 3. 打包：`app/electron/package.mjs` 复制 `tools/windows/babeldoc` 到 `resources/bin/babeldoc`
-4. `scripts/verify_windows_package.py` 检查必需文件并实际执行
-   `resources/bin/babeldoc/babeldoc.exe --version`，必须输出 `babeldoc 0.6.2`
-5. `app/e2e/windows.mjs` 在真实打包应用里调用 `check_babeldoc`，验证
-   `ok:true`、路径位于 `resources/bin/babeldoc`、版本为 `0.6.2`
+4. 上传便携 ZIP、SHA-256 和 manifest。CI 不运行单元、集成或桌面测试，下载后由使用者在
+   Windows 10/11 x64 上启动验收。
 
 本地不打包时可单独跑：
 
@@ -89,8 +88,8 @@ python scripts/prepare_babeldoc.py
 
 ## 体积
 
-- 内置运行时：约 646MB 解压 / 约 215MB 压缩进 ZIP。
-- Windows 便携 ZIP 因此从约 325MB 增至约 540MB。
+内置运行时的最终文件数、字节数和 ZIP SHA-256 写入 `release/manifest-windows.json`。
+流水线只上传一个便携 ZIP，不再把 MSI、APK 或其他测试产物重复放入同一个 artifact。
 
 ## 许可证
 

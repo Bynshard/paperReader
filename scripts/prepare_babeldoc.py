@@ -145,6 +145,27 @@ def write_notices() -> None:
     )
 
 
+def prune_runtime(site: Path) -> None:
+    """Remove package tests, examples, caches, and bytecode from the bundle.
+
+    These files are never imported by BabelDOC. Type stubs and package metadata
+    stay in place because lazy-loaded scientific packages and version checks use
+    them at runtime.
+    """
+    removed_files = 0
+    removed_dirs = 0
+    for path in sorted(site.rglob('*'), reverse=True):
+        if path.is_dir() and path.name.lower() in {
+            'test', 'tests', 'examples', 'benchmarks', '__pycache__',
+        }:
+            shutil.rmtree(path)
+            removed_dirs += 1
+        elif path.is_file() and path.suffix.lower() in {'.pyc', '.pyo'}:
+            path.unlink()
+            removed_files += 1
+    print(f'清理 BabelDOC 开发文件：{removed_dirs} 个目录，{removed_files} 个缓存文件')
+
+
 def write_manifest() -> None:
     digest = hashlib.sha256()
     count = 0
@@ -209,6 +230,7 @@ def main() -> int:
     subprocess.check_call([
         sys.executable, str(PATCH_SCRIPT), '--site-packages', str(site),
     ])
+    prune_runtime(site)
     shutil.copy2(CLI_SRC, DEST / 'babeldoc_cli.py')
     compile_launcher()
     write_notices()

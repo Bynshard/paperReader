@@ -4,7 +4,7 @@
 
 当前是 Windows 预发布项目，已有 Rust/SQLite 核心、Electron/React 桌面端、真实译文和万篇库测试。2026-11-01 的 [Windows CI #6](https://github.com/Bynshard/paperReader/actions/runs/41306172222) 已通过实际 ZIP 启动、PDF 渲染和离线 OCR；全文搜索性能、翻译安装/质量、真实账号、旧库与云端验收仍有缺口。
 
-CI 现在同时产出 **Windows ZIP + MSI 安装包**和 **Android 平板 APK（连接桌面 LAN PWA 的 WebView 外壳）**，见 [Windows 测试与 CI](docs/WINDOWS_TESTING.md) 与 [`android/README.md`](android/README.md)。签名、上架与独立 Android 客户端路线见 [签名与 Android 分发](docs/SIGNING_AND_ANDROID_DISTRIBUTION.md)。
+CI 现在只构建 **Windows x64 便携 ZIP**，见 [Windows 测试与 CI](docs/WINDOWS_TESTING.md)。Android 工程仍保留在源码中，但不再随 Windows 构建流水线生成包。
 
 当前开发入口：[从预发布到日常可用的剩余工作与交付标准](docs/PRODUCT_READINESS.md)。包含优先级、代码入口、完成标准与推荐执行顺序。
 
@@ -19,7 +19,7 @@ CI 现在同时产出 **Windows ZIP + MSI 安装包**和 **Android 平板 APK（
 - [修复与性能验证](docs/PERFORMANCE.md)：本轮实现、十万条记录查询数据、回归命令与验证边界。
 - [万篇库与阅读器验收](docs/SCALE_TESTING.md)：10,000 份 PDF 实际导入、40 万块全文索引、竞争负载和真实浏览器测试；包含失败门槛与复现入口。
 - [万篇实测结果](docs/SCALE_RESULTS.md)：修复前后延迟、浏览器和内存数据，以及仍未达标的高命中率搜索。
-- [Windows CI 与测试包](docs/WINDOWS_TESTING.md)：每次提交只在 GitHub Windows runner 构建，自动上传 ZIP、校验文件与检查报告。
+- [Windows CI 与测试包](docs/WINDOWS_TESTING.md)：每次提交只在 GitHub Windows runner 构建并上传一个便携 ZIP 和校验文件。
 - [可靠性与真实发布验收](docs/RELEASE_VALIDATION.md)：故障修复、资料编辑、备份恢复、任务中心、Linux 预发布包和万篇复测。
 - [Codex 账号与 AI 对话](docs/CODEX.md)：浏览器认证、账号额度、流式问答、历史与验证边界。
 - [云同步](docs/CLOUD_SYNC.md)：七牛、阿里云 OSS、坚果云/WebDAV 配置、增量同步和冲突处理。

@@ -1,4 +1,4 @@
-name: Installers (MSI + APK)
+name: Portable Windows ZIP
 
 on:
   push:
@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: installers-${{ github.workflow }}-${{ github.ref }}
+  group: portable-windows-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -31,7 +31,7 @@ env:
 
 jobs:
   windows:
-    name: Windows x64 (ZIP + MSI)
+    name: Windows x64 portable ZIP
     runs-on: windows-2025
     timeout-minutes: 60
     steps:
@@ -77,7 +77,7 @@ jobs:
           SIGN_PFX_B64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
         run: |
           if (-not $env:SIGN_PFX_B64) {
-            Write-Host "No WINDOWS_SIGN_PFX_BASE64 secret; producing unsigned test installers."
+            Write-Host "No WINDOWS_SIGN_PFX_BASE64 secret; producing an unsigned portable ZIP."
             exit 0
           }
           $pfx = Join-Path $env:RUNNER_TEMP "moonlight-sign.pfx"
@@ -90,43 +90,20 @@ jobs:
           "MOONLIGHT_SIGN_PFX=$pfx" >> $env:GITHUB_ENV
           "MOONLIGHT_SIGNTOOL=$signtoolPath" >> $env:GITHUB_ENV
           "MOONLIGHT_SIGN_TIMESTAMP_URL=http://timestamp.digicert.com" >> $env:GITHUB_ENV
-      - name: Package Windows ZIP
+      - name: Build Windows portable ZIP
         env:
           MOONLIGHT_PYTHON: python
           MOONLIGHT_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
           MOONLIGHT_BUILD_SHA: ${{ github.sha }}
         run: npm --prefix app run package:windows
-      - name: Install WiX toolset for MSI
-        run: |
-          if (-not (Get-Command candle.exe -ErrorAction SilentlyContinue)) {
-            choco install wixtoolset --no-progress -y
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $wix = Get-ChildItem "C:\Program Files (x86)\WiX Toolset*" -Directory -ErrorAction SilentlyContinue |
-              Sort-Object Name -Descending | Select-Object -First 1
-            if ($wix) {
-              $wixBin = Join-Path $wix.FullName "bin"
-              $env:Path = $wixBin + ";" + $env:Path
-              $wixBin >> $env:GITHUB_PATH
-            }
-          }
-          if (-not (Get-Command candle.exe -ErrorAction SilentlyContinue)) { throw "WiX candle.exe not found" }
-          Write-Host "Using $((Get-Command candle.exe).Source)"
-      - name: Build MSI installer
-        env:
-          MOONLIGHT_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
-        run: |
-          npm --prefix app run package:msi
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Upload Windows installers
+      - name: Upload Windows portable ZIP
         id: upload
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: Moonlight-windows-x64-${{ github.run_number }}
+          name: Moonlight-windows-portable-${{ github.run_number }}
           path: |
             release/Moonlight-*-windows-x64.zip
             release/Moonlight-*-windows-x64.zip.sha256
-            release/Moonlight-*-windows-x64.msi
-            release/Moonlight-*-windows-x64.msi.sha256
             release/manifest-windows.json
           if-no-files-found: error
           retention-days: 14
@@ -136,157 +113,9 @@ jobs:
           ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
         run: |
           @"
-          ## Windows x64 测试包 + MSI
-          [下载本次构建的测试包]($env:ARTIFACT_URL)
-          包含 ZIP 便携版与可直接安装的 `Moonlight-*-windows-x64.msi`。未配置签名证书时，SmartScreen 可能提示。
-          ZIP 解压后运行 Moonlight-win32-x64/moonlight.exe。
-          已打包原生核心、PDF 阅读器、rclone、官方 Codex 登录组件及 BabelDOC 运行时。
+          ## Windows x64 便携版
+          [下载本次构建的 Windows 便携 ZIP]($env:ARTIFACT_URL)
+          解压后运行 `Moonlight-win32-x64/moonlight.exe`，请保留整个目录。
+          包内包含 Electron、PDF 阅读器、OCR、Windows Rust 核心、rclone、官方 Codex App Server 和 BabelDOC 运行时。
           使用全文 PDF 翻译前请在设置中配置模型。
           "@ >> $env:GITHUB_STEP_SUMMARY
-
-  android:
-    name: Android Pad APK
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - name: Install Android SDK 35
-        run: |
-          set -euo pipefail
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)
-          if [ -z "$SDKMANAGER" ]; then
-            echo "sdkmanager not found under $SDK_ROOT" >&2
-            exit 1
-          fi
-          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platforms;android-35" "build-tools;35.0.0" "platform-tools"
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
-      - name: Build installable APK (release if keystore configured)
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          VERSION=$(node -p "require('./app/package.json').version")
-          VERSION_CODE=${GITHUB_RUN_NUMBER:-1}
-          mkdir -p release
-          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
-            if [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ]; then
-              echo "ANDROID_KEYSTORE_BASE64 is set but password/alias is missing" >&2
-              exit 1
-            fi
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/moonlight.jks"
-            export MOONLIGHT_ANDROID_KEYSTORE="$RUNNER_TEMP/moonlight.jks"
-            export MOONLIGHT_ANDROID_KEYSTORE_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
-            export MOONLIGHT_ANDROID_KEY_ALIAS="$ANDROID_KEY_ALIAS"
-            export MOONLIGHT_ANDROID_KEY_PASSWORD="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
-            gradle -p android :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace \
-              -PmoonlightVersion="$VERSION" -PmoonlightVersionCode="$VERSION_CODE"
-            cp android/app/build/outputs/apk/release/app-release.apk "release/Moonlight-$VERSION-pad.apk"
-            cp android/app/build/outputs/bundle/release/app-release.aab "release/Moonlight-$VERSION-pad.aab"
-          else
-            echo "No ANDROID_KEYSTORE_BASE64 secret; building a debug-signed APK."
-            gradle -p android :app:assembleDebug --no-daemon --stacktrace \
-              -PmoonlightVersion="$VERSION" -PmoonlightVersionCode="$VERSION_CODE"
-            cp android/app/build/outputs/apk/debug/app-debug.apk "release/Moonlight-$VERSION-pad-debug.apk"
-          fi
-          for file in release/Moonlight-*.apk release/Moonlight-*.aab; do
-            [ -e "$file" ] || continue
-            (cd release && sha256sum "${file##*/}") > "$file.sha256"
-            ls -lh "$file"
-          done
-      - name: Upload APK
-        id: upload-apk
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: Moonlight-android-pad-${{ github.run_number }}
-          path: |
-            release/Moonlight-*.apk
-            release/Moonlight-*.apk.sha256
-            release/Moonlight-*.aab
-            release/Moonlight-*.aab.sha256
-          if-no-files-found: error
-          retention-days: 14
-          compression-level: 0
-      - name: APK instructions
-        env:
-          APK_ARTIFACT_URL: ${{ steps.upload-apk.outputs.artifact-url }}
-        run: |
-          {
-            echo "## Android 平板 APK"
-            echo "[下载本次构建的 Android 产物]($APK_ARTIFACT_URL)"
-            echo "APK 是连接桌面 LAN/PWA 服务的 WebView 外壳：首次打开粘贴桌面端「设置 → 平板伴读」的配对链接。"
-            echo "配置 ANDROID_KEYSTORE_BASE64 等 secrets 时产出 release 签名 APK + AAB；否则为 debug 签名测试包，需允许安装未知来源应用。"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  release:
-    name: Publish Release (MSI + APK)
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, android]
-    runs-on: windows-2025
-    permissions:
-      contents: write
-      actions: read
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      RELEASE_TAG: ${{ github.ref_name }}
-      RUN_ID: ${{ github.run_id }}
-      ARTIFACT_NAME: Moonlight-windows-x64-${{ github.run_number }}
-      ANDROID_ARTIFACT_NAME: Moonlight-android-pad-${{ github.run_number }}
-    steps:
-      - name: Download Windows installers
-        run: |
-          gh run download $env:RUN_ID --name $env:ARTIFACT_NAME --dir release-assets
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Download Android APK
-        run: |
-          gh run download $env:RUN_ID --name $env:ANDROID_ARTIFACT_NAME --dir release-assets/android
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Publish preview Release
-        run: |
-          $manifest = Get-Content release-assets/manifest-windows.json -Raw | ConvertFrom-Json
-          if ($env:RELEASE_TAG -cne "v$($manifest.version)") { throw "Tag and package version differ" }
-          $zip = "release-assets/Moonlight-$($manifest.version)-windows-x64.zip"
-          $msi = "release-assets/Moonlight-$($manifest.version)-windows-x64.msi"
-          $apkFile = Get-ChildItem "release-assets/android/Moonlight-*.apk" | Select-Object -First 1
-          if (-not $apkFile) { throw "Missing APK asset" }
-          $apk = $apkFile.FullName
-          $aabFile = Get-ChildItem "release-assets/android/Moonlight-*.aab" -ErrorAction SilentlyContinue | Select-Object -First 1
-          $assets = @($zip, "$zip.sha256", $msi, "$msi.sha256", $apk, "$apk.sha256")
-          if ($aabFile) { $aab = $aabFile.FullName; $assets += @($aab, "$aab.sha256") }
-          $assets += "release-assets/manifest-windows.json"
-          foreach ($file in $assets) {
-            if (-not (Test-Path $file)) { throw "Missing release asset: $file" }
-          }
-          $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actual -ne $manifest.sha256) { throw "Package checksum mismatch" }
-          $apkKind = if ($apkFile.Name -match "debug") { "debug 签名测试包，需允许安装未知来源应用" } else { "release 签名 APK（如已配置 Android keystore）" }
-          @"
-          Moonlight $($manifest.version) 预览版，包含 Windows 安装包与 Android 平板伴侣。
-
-          **Windows 10/11 x64**：运行 Moonlight-*-windows-x64.msi 安装；若 CI 配置了代码签名证书则为已签名安装包，否则 SmartScreen 可能提示。ZIP 便携版同时提供。
-          **Android 平板**：安装 $($apkFile.Name)（$apkKind），首次打开粘贴桌面端「设置 → 平板伴读」的配对链接；它连接桌面局域网 PWA，不在平板本地保存论文库。
-
-          包含论文库、PDF 阅读器、rclone 与官方 Codex 登录组件；全文 PDF 版式翻译仍需配置 BabelDOC 和模型。
-          Windows 原生测试、打包校验、打包后桌面测试与 Android 构建均已通过。
-          Build commit: $($manifest.commit)
-          "@ | Set-Content release-notes.md -Encoding utf8
-          gh release create $env:RELEASE_TAG @assets --verify-tag --title "Moonlight $env:RELEASE_TAG · Windows MSI + Android APK" --prerelease --notes-file release-notes.md
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

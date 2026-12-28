@@ -1,8 +1,8 @@
 # 签名、分发与独立 Android 客户端路线
 
-本文回答三个遗留问题：**MSI/EXE 未签名**、**APK 是 debug 签名 WebView 外壳**、以及**是否需要/如何做完全独立的 Android 客户端**。CI 已为前两项预留好密钥注入与签名流程；第三项是独立产品工程，不能靠 CI 配置完成。
+当前 CI 只生成 Windows x64 便携 ZIP，并可在压缩前签名其中的 Windows 可执行文件。Android 工程和下文的分发方案仍作为后续产品选项保留，但不属于当前打包流水线。
 
-## 1. Windows：让 MSI/EXE 变成可信签名包
+## 1. Windows：让便携 ZIP 中的 EXE 变成可信签名包
 
 ### 1.1 证书怎么选
 
@@ -27,30 +27,28 @@
 
 `windows` job 在打包前把 PFX 解码到 runner 临时目录，并设置 `MOONLIGHT_SIGN_PFX` / `MOONLIGHT_SIGN_PFX_PASSWORD` / `MOONLIGHT_SIGNTOOL`：
 
-- `electron/package.mjs` 在生成 ZIP 之前调用 `sign-windows.mjs`，签名 `moonlight.exe` 和 `resources/bin/moonlight-core.exe`（设置 `MOONLIGHT_SIGN_ALL=1` 可递归签名全部 `.exe/.dll`，耗时更长）；
-- `electron/msi.mjs` 在 WiX 生成 MSI 后签名 MSI，再计算 SHA-256；
-- 未配置 secret 时自动跳过并打印 `unsigned test installers`，CI 不会失败。
+- `electron/package.mjs` 在生成 ZIP 之前调用 `sign-windows.mjs`，签名 `moonlight.exe`、Rust 核心、rclone 和 BabelDOC 启动器（设置 `MOONLIGHT_SIGN_ALL=1` 可递归签名全部 `.exe/.dll`，耗时更长）；
+- 未配置 secret 时自动跳过并产出未签名便携 ZIP。
 
 验证：
 
 ```powershell
-Get-AuthenticodeSignature .\Moonlight-0.1.0-windows-x64.msi
 Get-AuthenticodeSignature .\Moonlight-win32-x64\moonlight.exe
 ```
 
-EV 证书可立即改善 SmartScreen；OV 仍需信誉积累。签名不会改变 MSI 功能，只是安装/运行时的发布者与完整性校验。
+EV 证书可立即改善 SmartScreen；OV 仍需信誉积累。签名不会改变便携包功能，只是运行时的发布者与完整性校验。
 
 ### 1.3 如果使用云签名（推荐公网发布）
 
-- **SignPath**：在 SignPath 创建 project/signing policy，GitHub Action 上传构建产物、下载签名后的 ZIP/MSI；私钥不离开 HSM。
-- **Azure Trusted Signing**：创建 Trusted Signing Account + Certificate Profile，用 `azure/trusted-signing-action` 在 CI 中签名 EXE/MSI。
+- **SignPath**：在 SignPath 创建 project/signing policy，GitHub Action 上传构建产物、下载签名后的 ZIP；私钥不离开 HSM。
+- **Azure Trusted Signing**：创建 Trusted Signing Account + Certificate Profile，用 `azure/trusted-signing-action` 在 CI 中签名 ZIP 中的 EXE。
 - **DigiCert KeyLocker**：CI 通过 KeyLocker 客户端/API 签名，证书私钥在云 HSM。
 
-这些方案需要账号/证书与额外 secrets，本仓库没有预置；接入时只需替换 CI 的“Stage Windows code-signing certificate”步骤，`package.mjs`/`msi.mjs` 的产物路径不变。
+这些方案需要账号/证书与额外 secrets，本仓库没有预置；接入时只需替换 CI 的“Stage Windows code-signing certificate”步骤，`package.mjs` 的便携包路径保持不变。
 
-## 2. Android：从 debug 侧载到正式分发
+## 2. Android：后续重新启用 CI 时的分发方案
 
-### 2.1 CI 已支持的 release 签名
+### 2.1 release 签名方案
 
 生成一个长期保存的 keystore（**丢失后无法给已安装用户升级**）：
 
@@ -71,7 +69,7 @@ base64 -w0 moonlight-release.jks > moonlight-release.jks.b64
 | `ANDROID_KEY_ALIAS` | `moonlight` |
 | `ANDROID_KEY_PASSWORD` | key password（可留空则复用 store password） |
 
-配置后 `android` job 自动构建 **release 签名 APK + AAB**：
+如果未来重新启用 Android job，配置后可构建 **release 签名 APK + AAB**：
 
 - `release/Moonlight-<version>-pad.apk`
 - `release/Moonlight-<version>-pad.aab`（Google Play 用）

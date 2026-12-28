@@ -1,4 +1,4 @@
-// Optional Authenticode signing for the packaged Windows app and MSI.
+// Optional Authenticode signing for the packaged Windows app.
 //
 // Enabled only when MOONLIGHT_SIGN_PFX (+ password) is present. CI decodes the
 // base64 PFX secret into a runner-temp file and exports these variables; a local
@@ -77,13 +77,4 @@ export async function signWindowsApp(appDirectory) {
   if (!targets.length) throw new Error("没有找到可签名的 Windows 可执行文件");
   for (const file of targets) await signOne(config, file);
   return { signed: targets.length, skipped: false };
-}
-
-/** Sign the MSI after WiX produced it (must run before hashing). */
-export async function signWindowsFile(file) {
-  const config = signingConfig();
-  if (!config) return false;
-  await fs.access(config.pfx);
-  await signOne(config, file);
-  return true;
 }

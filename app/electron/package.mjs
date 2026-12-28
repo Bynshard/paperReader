@@ -43,13 +43,13 @@ try{
  const electronVersion=JSON.parse(await fs.readFile(path.join(root,'app/node_modules/electron/package.json'),'utf8')).version;
  const results=await packager({dir:stage,name:'Moonlight',executableName:'moonlight',appBundleId:'io.moonlight.desktop',platform:target,arch:'x64',electronVersion,electronZipDir:process.env.MOONLIGHT_ELECTRON_ZIP_DIR,asar:{unpackDir:'dist'},prune:false,out:output,overwrite:true,extraResource:[bin],ignore:[/^[/\\]bin($|[/\\])/]});
  const dir=results[0];
- // Sign the real executables before zipping/MSI so both installers carry a
+ // Sign the real executables before zipping so the portable package carries a
  // valid Authenticode signature when CI provides a certificate secret.
  await signWindowsApp(dir);
  await fs.copyFile(path.join(root,windows?'docs/WINDOWS_TESTING.md':'docs/RELEASE.md'),path.join(dir,'README.md'));
  const archive=path.join(output,`Moonlight-${pkg.version}-${windows?'windows':'linux'}-x64.${windows?'zip':'tar.gz'}`);
  if(windows){
-   execFileSync(process.env.MOONLIGHT_PYTHON||(process.platform==='win32'?'python':'python3'),['-c','import pathlib,sys,zipfile; root=pathlib.Path(sys.argv[1]); out=zipfile.ZipFile(sys.argv[2],"w",zipfile.ZIP_DEFLATED,compresslevel=6); [out.write(p,p.relative_to(root.parent).as_posix()) for p in sorted(root.rglob("*")) if p.is_file()]; out.close()',dir,archive]);
+   execFileSync(process.env.MOONLIGHT_PYTHON||(process.platform==='win32'?'python':'python3'),['-c','import pathlib,sys,zipfile; root=pathlib.Path(sys.argv[1]); out=zipfile.ZipFile(sys.argv[2],"w",zipfile.ZIP_DEFLATED,compresslevel=9); [out.write(p,p.relative_to(root.parent).as_posix()) for p in sorted(root.rglob("*")) if p.is_file()]; out.close()',dir,archive]);
  }else execFileSync('tar',['-czf',archive,'-C',output,path.basename(dir)]);
  const digest=createHash('sha256').update(await fs.readFile(archive)).digest('hex');
  await fs.writeFile(archive+'.sha256',`${digest}  ${path.basename(archive)}\n`);
