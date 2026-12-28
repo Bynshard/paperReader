@@ -25,6 +25,9 @@ type Props = {
   onChange: (id: string) => void;
   onManage?: () => void;
   disabled?: boolean;
+  provider?: string;
+  codexModel?: string;
+  onSelectCodex?: () => void;
 };
 
 const PROVIDER_LABEL: Record<string, string> = {
@@ -33,7 +36,7 @@ const PROVIDER_LABEL: Record<string, string> = {
   custom: "自定义",
 };
 
-export default function ModelPresetPicker({ presets, value, onChange, onManage, disabled = false }: Props) {
+export default function ModelPresetPicker({ presets, value, onChange, onManage, disabled = false, provider, codexModel, onSelectCodex }: Props) {
   const [open, setOpen] = useState(false);
   const [anchor, setAnchor] = useState({ x: 0, y: 0 });
   const button = useRef<HTMLButtonElement>(null);
@@ -62,8 +65,8 @@ export default function ModelPresetPicker({ presets, value, onChange, onManage, 
         onClick={toggle}
       >
         <Sparkles size={12} />
-        <span className="model-pill-name">{current ? current.name : "默认模型"}</span>
-        {current && <span className="model-pill-id">{current.model}</span>}
+        <span className="model-pill-name">{provider === "codex" ? "Codex 账号额度" : current ? current.name : "默认模型"}</span>
+        {provider === "codex" && codexModel ? <span className="model-pill-id">{codexModel}</span> : current && <span className="model-pill-id">{current.model}</span>}
         <ChevronDown size={12} />
       </button>
       {open && (
@@ -78,7 +81,26 @@ export default function ModelPresetPicker({ presets, value, onChange, onManage, 
           onClose={() => setOpen(false)}
         >
           <div className="menu-head">AI 问答模型</div>
-          {presets.length === 0 && <p className="muted small model-picker-empty">还没有模型预设，请先在设置里配置 API Key。</p>}
+          {onSelectCodex && (
+            <button
+              type="button"
+              className={provider === "codex" ? "model-option on" : "model-option"}
+              aria-label="Codex 账号额度"
+              aria-pressed={provider === "codex"}
+              title="使用 Codex 账号额度回答论文问题（不改变文档翻译预设）"
+              onClick={() => {
+                setOpen(false);
+                onSelectCodex();
+              }}
+            >
+              <span className="model-option-main">
+                <strong>Codex 账号额度</strong>
+                <span className="muted small">Codex{codexModel ? ` · ${codexModel}` : ""}</span>
+              </span>
+              {provider === "codex" && <Check size={14} />}
+            </button>
+          )}
+          {presets.length === 0 && !onSelectCodex && <p className="muted small model-picker-empty">还没有模型预设，请先在设置里配置 API Key。</p>}
           {presets.map((preset) => (
             <button
               key={preset.id}

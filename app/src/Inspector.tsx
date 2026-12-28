@@ -299,7 +299,9 @@ export default function Inspector({ paper, loading, error, categories = [], onCl
   };
 
   const close = async () => {
-    if (!await flush()) return;
+    // Closing the panel must stay possible even when an optimistic-lock
+    // conflict blocks saving; the local draft is retained for recovery.
+    await flush().catch(() => false);
     onClose();
   };
   const open = async (version?: Version) => {

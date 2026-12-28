@@ -75,7 +75,8 @@ class Reliability(unittest.TestCase):
   manifest['files'].append({'path':'../outside','sha256':'x'});(backup/'manifest.json').write_text(json.dumps(manifest))
   reply=self.core.send('backup_restore',source=str(backup),parent=str(self.base/'restore')).get(timeout=10);self.assertFalse(reply['ok']);self.assertFalse((self.base/'outside').exists())
  def fake_engine(self,delay):
-  script=self.base/'fake-babeldoc'
+  # 可执行文件名需包含 babeldoc（启动前的可达性校验），夹具同样遵守。
+  script=self.base/'babeldoc-fixture'
   script.write_text(f'#!{sys.executable}\n'+f"import pathlib,sys,time,shutil\na=sys.argv;out=pathlib.Path(a[a.index('--output')+1]);out.mkdir(parents=True,exist_ok=True)\nprint('Translating',flush=True);time.sleep({delay})\nshutil.copyfile(a[a.index('--files')+1],out/'fixture.zh-CN.mono.pdf')\n")
   script.chmod(0o755);self.core.close();self.core=Core(self.root,env_overrides={'MOONLIGHT_UPSTREAM_KEY':'fixture-only','MOONLIGHT_UPSTREAM':'http://127.0.0.1:9/v1','MOONLIGHT_BABELDOC_BIN':str(script)})
  def wait_job(self,job):
@@ -99,9 +100,26 @@ class Reliability(unittest.TestCase):
   self.core.call('cancel_job',job_id=first_job);self.assertEqual(self.wait_job(first_job)['status'],'cancelled')
  def test_completion_database_failure_does_not_publish_a_version(self):
   self.fake_engine(.3)
+  before=self.core.call('get_paper',paper_id=self.pid)
   with sqlite3.connect(self.root/'library.db') as db:db.executescript("CREATE TRIGGER fail_completion BEFORE UPDATE ON jobs WHEN NEW.status='completed' BEGIN SELECT RAISE(ABORT,'injected completion failure'); END;")
   job=self.core.call('start_translate',paper_id=self.pid)['job_id'];self.assertEqual(self.wait_job(job)['status'],'failed')
-  self.assertFalse(any(v['kind']=='translated' for v in self.core.call('get_paper',paper_id=self.pid)['versions']))
+  after=self.core.call('get_paper',paper_id=self.pid)
+  self.assertFalse(any(v['kind']=='translated' for v in after['versions']))
+  self.assertEqual(after['updated_at'],before['updated_at'],'failed completion must roll back paper.updated_at too')
+ def test_same_paper_cannot_queue_two_active_jobs_and_late_cancel_keeps_terminal(self):
+  self.fake_engine(10)
+  job=self.core.call('start_translate',paper_id=self.pid)['job_id']
+  duplicate=self.core.send('start_translate',paper_id=self.pid).get(timeout=10)
+  self.assertFalse(duplicate['ok'])
+  self.core.call('cancel_job',job_id=job);self.assertEqual(self.wait_job(job)['status'],'cancelled')
+  # Re-cancel is harmless and cannot flip a terminal job back to cancelling.
+  self.core.call('cancel_job',job_id=job);self.assertEqual(self.core.call('get_job',job_id=job)['status'],'cancelled')
+  # A retry creates a new job id; the old cancelled job remains terminal and
+  # cannot be revived by later status updates (enforced by the job state SQL).
+  retry=self.core.call('start_translate',paper_id=self.pid)['job_id']
+  self.assertNotEqual(retry,job)
+  self.assertEqual(self.core.call('get_job',job_id=job)['status'],'cancelled')
+  self.core.call('cancel_job',job_id=retry);self.assertEqual(self.wait_job(retry)['status'],'cancelled')
  def test_purge_requires_trash_and_keeps_shared_source(self):
   reply=self.core.send('purge_paper',paper_id=self.pid).get(timeout=10);self.assertFalse(reply['ok'])
   with external_sqlite(self.root/'library.db') as db:

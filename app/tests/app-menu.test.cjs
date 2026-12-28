@@ -2,7 +2,7 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const {createMenuTemplate}=require('../electron/app-menu.cjs');
 
-const COMMANDS=['openLibrary','quit','undo','redo','cut','copy','paste','delete','selectAll','reload','forceReload','resetZoom','zoomIn','zoomOut','toggleFullScreen','toggleDevTools','minimize','close','about'];
+const COMMANDS=['openLibrary','quit','undo','redo','cut','copy','paste','delete','selectAll','reload','forceReload','resetZoom','zoomIn','zoomOut','toggleFullScreen','toggleDevTools','minimize','close','saveDiagnostics','saveErrors','openDiagnostics','about'];
 const plain=(label)=>label.replace(/\s*\(&[A-Z]\)$/,'');
 const menus=(commands={})=>createMenuTemplate(commands);
 const entries=(template)=>template.flatMap(menu=>menu.submenu.filter(entry=>entry.type!=='separator'));

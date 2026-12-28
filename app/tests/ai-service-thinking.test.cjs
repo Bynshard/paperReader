@@ -21,6 +21,26 @@ async function fixture(run){
   finally{await fs.rm(directory,{recursive:true,force:true});}
 }
 
+test('Codex questions and text translations use their own routes',()=>fixture(async(directory)=>{
+  const calls=[];
+  const service=createAiService({directory,openExternal:async()=>{},emit:()=>{},client:new FakeCodex(),call:async(method,params)=>{
+    calls.push([method,params]);
+    if(method==='translate_text')return {text:'译文'};
+    if(method==='ai_prepare')return {prompt:'paper context',sources:[]};
+    if(method==='ai_history')return [];
+    return {};
+  }});
+  await service.load();
+  await service.configure({provider:'codex',model:'codex-mini'});
+  const translation=await service.run({paper_id:'p',question:'selected text',kind:'translate',request_id:'translation'});
+  const question=await service.run({paper_id:'p',question:'question',kind:'ask',request_id:'question'});
+  assert.equal(translation.answer,'译文');
+  assert.equal(question.answer,'codex answer');
+  assert.deepEqual(calls.find(([method])=>method==='translate_text'),['translate_text',{text:'selected text',request_id:'translation'}]);
+  assert.equal(calls.some(([method])=>method==='explain'),false);
+  service.stop();
+}));
+
 test('thinking is forwarded to the sidecar even when a chat-only model is set',()=>fixture(async(directory)=>{
   const calls=[];
   const call=async(method,params)=>{
@@ -80,4 +100,15 @@ test('coalesced answer deltas do not drop the buffered reasoning field',()=>fixt
   assert.equal(delta.answer,'结论');
   assert.equal(delta.reasoning,'先想一步','合并节流不能丢掉思考字段');
   service.stop();
+}));
+
+test('cancels sidecar-owned lookups even while chat is configured for Codex', () => fixture(async (directory) => {
+  const methods = [];
+  const call = async (method, params) => { methods.push([method, params]); return {}; };
+  const client = new FakeCodex();
+  const service = createAiService({directory, call, client, emit: () => {}, openExternal: async () => {}});
+  await service.configure({provider:'codex',model:''});
+  await service.cancel({request_id:'claim-lookup'});
+  assert.deepEqual(methods.at(-1), ['ai_cancel', {request_id:'claim-lookup'}]);
+  assert.deepEqual(client.cancelled, []);
 }));

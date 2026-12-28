@@ -818,6 +818,7 @@ export default function App() {
                 onSynthesize={(ids, mode) => { setSynthesisHidden(false); setSynthesis({ ids, mode }); }}
                 onAgent={(ids) => setAgentIds(ids)}
                 onShortNote={async (paper, text) => { await api.setShortNote(paper.id, text, paper.updated_at); await reload(); }}
+                onLoadShortNote={async (id) => { const latest = await api.getPaper(id); return { short_note: latest.short_note ?? "", updated_at: latest.updated_at }; }}
                 onRefreshCitations={desktopClient ? async (id, force) => { const result = await api.refreshCitations(id, force); await client.invalidateQueries({ queryKey: ["papers"] }); return result.cached; } : undefined}
                 onTag={(name) => changeFilter({ kind: "tag", name })}
                 onCycleStatus={cycleStatus}

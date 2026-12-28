@@ -95,4 +95,15 @@ describe('inspector autosave',()=>{
     })));
     expect(localStorage.getItem('moonlight-inspector-draft:p1')).toBeNull();
   });
+  it('keeps the detail panel closable after an optimistic lock conflict',async()=>{
+    const onClose=vi.fn();
+    savePaper.mockRejectedValue(new Error('资料已在其他位置修改，请重新打开编辑窗口'));
+    getPaper.mockResolvedValue({...paper,updated_at:9});
+    render(<Inspector paper={paper} loading={false} categories={categories} onClose={onClose} onOpen={vi.fn()} onSaved={vi.fn()} onToast={vi.fn()}/>);
+    fireEvent.change(screen.getByLabelText('详情一句话速记'),{target:{value:'冲突中的修改'}});
+    await waitFor(()=>expect(savePaper).toHaveBeenCalled(),{timeout:4000});
+    expect(await screen.findByText(/资料已在其他位置修改/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button',{name:'关闭论文详情'}));
+    await waitFor(()=>expect(onClose).toHaveBeenCalled());
+  });
 });

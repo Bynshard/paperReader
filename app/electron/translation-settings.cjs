@@ -14,10 +14,11 @@ const FETCH_MODELS_TIMEOUT_MS = 15_000;
 // DeepSeek is the product's out-of-the-box provider: a fresh install only needs
 // one API Key (Base URL + model are pre-filled).  The other two presets are
 // conveniences, not requirements — every field stays editable.
-const PROVIDER_PRESETS = ['deepseek', 'openai', 'custom'];
+const PROVIDER_PRESETS = ['deepseek', 'openai', 'opencode_go', 'custom'];
 const PROVIDER_DEFAULTS = {
   deepseek: {base_url: 'https://api.deepseek.com/v1', model: 'deepseek-flash'},
   openai: {base_url: 'https://api.openai.com/v1', model: 'gpt-4.1-mini'},
+  opencode_go: {base_url: 'https://opencode.ai/inference/go/openai/v1', model: 'gpt-5-mini'},
 };
 const DEFAULT_PROVIDER_PRESET = 'deepseek';
 
@@ -46,7 +47,10 @@ const MAX_NAME_LENGTH = 80;
  */
 function inferPreset(preset, base_url) {
   if (PROVIDER_PRESETS.includes(preset)) return preset;
-  return /deepseek\.com/i.test(String(base_url || '')) ? 'deepseek' : 'custom';
+  const url = String(base_url || '');
+  if (/deepseek\.com/i.test(url)) return 'deepseek';
+  if (/opencode\.ai/i.test(url)) return 'opencode_go';
+  return 'custom';
 }
 
 /**
@@ -131,6 +135,65 @@ function resolvedPresetKey(preset, cfg) {
   return String((preset.base_url || '') === String(cfg.base_url || '') ? cfg.api_key || '' : '');
 }
 
+/** A hidden credential profile per provider preset (never exposed verbatim). */
+function normalizeProfileMap(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const profiles = {};
+  for (const [rawId, entry] of Object.entries(raw)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const id = String(rawId || entry.provider_preset || '').trim();
+    if (!id) continue;
+    let base_url;
+    try {
+      base_url = validateHttpUrl(entry.base_url, '模型预设');
+    } catch {
+      continue;
+    }
+    const model = String(entry.model || '').trim();
+    if (!model) continue;
+    const qpsValue = Number(entry.qps);
+    const qps = Number.isInteger(qpsValue) && qpsValue >= 1 && qpsValue <= 20 ? qpsValue : 6;
+    const api_key = String(entry.api_key || '').trim();
+    profiles[id] = {
+      base_url,
+      model,
+      qps,
+      ...(api_key ? {api_key} : {}),
+    };
+  }
+  return profiles;
+}
+
+function profilesView(cfg) {
+  const view = {};
+  for (const [id, entry] of Object.entries(cfg && cfg.profiles && typeof cfg.profiles === 'object' ? cfg.profiles : {})) {
+    if (!entry || typeof entry !== 'object') continue;
+    view[id] = {
+      base_url: entry.base_url,
+      model: entry.model,
+      qps: entry.qps,
+      key_configured: !!String(entry.api_key || '').trim(),
+    };
+  }
+  return view;
+}
+
+function settingsHasSecrets(cfg) {
+  if (!cfg || typeof cfg !== 'object') return false;
+  if (String(cfg.api_key || '').trim()) return true;
+  for (const preset of Array.isArray(cfg.presets) ? cfg.presets : []) {
+    if (preset && String(preset.api_key || '').trim()) return true;
+  }
+  for (const profile of Object.values(cfg.profiles && typeof cfg.profiles === 'object' ? cfg.profiles : {})) {
+    if (profile && String(profile.api_key || '').trim()) return true;
+  }
+  return false;
+}
+
+function normalizeEndpoint(url) {
+  return String(url == null ? '' : url).trim().replace(/\/+$/, '');
+}
+
 /** Renderer-facing preset list: ids/models/booleans only, never a credential. */
 function presetsView(cfg) {
   return (Array.isArray(cfg.presets) ? cfg.presets : []).map((preset) => ({
@@ -156,6 +219,13 @@ function initialSettings(env) {
     babeldoc: env.MOONLIGHT_BABELDOC_BIN || '',
     qps: Number(env.MOONLIGHT_QPS) || 6,
     chat_thinking: true,
+    profiles: {},
+  };
+  settings.profiles[settings.provider_preset] = {
+    base_url: settings.base_url,
+    model: settings.model,
+    qps: settings.qps,
+    ...(settings.api_key ? {api_key: settings.api_key} : {}),
   };
   return withDefaultPresets(settings);
 }
@@ -225,6 +295,7 @@ function normalizeLoaded(parsed) {
     babeldoc: parsed.babeldoc,
     qps: parsed.qps,
     chat_thinking: typeof parsed.chat_thinking === 'boolean' ? parsed.chat_thinking : true,
+    profiles: normalizeProfileMap(parsed.profiles),
   };
   // Batch G2 files carry no `presets`; synthesize the two defaults from the
   // saved endpoint/model so translation keeps using exactly what the user
@@ -235,7 +306,37 @@ function normalizeLoaded(parsed) {
   const first = cfg.presets.length ? cfg.presets[0].id : '';
   cfg.translation_preset_id = pickRoleId(parsed.translation_preset_id, ids, DEFAULT_TRANSLATION_PRESET_ID, first);
   cfg.qa_preset_id = pickRoleId(parsed.qa_preset_id, ids, DEFAULT_QA_PRESET_ID, cfg.translation_preset_id);
+  if (!Object.keys(cfg.profiles).length) {
+    cfg.profiles[cfg.provider_preset] = {
+      base_url: cfg.base_url,
+      model: cfg.model,
+      qps: cfg.qps,
+      ...(cfg.api_key ? {api_key: cfg.api_key} : {}),
+    };
+  }
   return cfg;
+}
+
+/** Migrate the company v2 `{version, provider, profiles}` credential file. */
+function migrateLegacySettings(parsed) {
+  if (!parsed || typeof parsed !== 'object') return null;
+  const profiles = normalizeProfileMap(parsed.profiles);
+  if (!Object.keys(profiles).length) return null;
+  const provider = String(parsed.provider || '').trim();
+  const active = profiles[provider] || profiles[Object.keys(profiles)[0]];
+  const provider_preset = PROVIDER_PRESETS.includes(provider)
+    ? provider
+    : inferPreset(provider, active.base_url);
+  return normalizeLoaded({
+    provider_preset,
+    base_url: active.base_url,
+    model: active.model,
+    api_key: active.api_key || '',
+    babeldoc: typeof parsed.babeldoc === 'string' ? parsed.babeldoc : '',
+    qps: active.qps,
+    chat_thinking: typeof parsed.chat_thinking === 'boolean' ? parsed.chat_thinking : true,
+    profiles,
+  });
 }
 
 /** Never let a credential reach a log line, an error box or a stack trace. */
@@ -261,19 +362,19 @@ function appInfoSummary(summary, env = process.env) {
   return {
     model: (live && live.model) || env.MOONLIGHT_MODEL || DEEPSEEK_DEFAULTS.model,
     credentialConfigured: live ? !!live.key_configured : !!env.MOONLIGHT_UPSTREAM_KEY,
-    providerPreset: (live && live.provider_preset) || (base_url ? (/deepseek\.com/i.test(base_url) ? 'deepseek' : 'custom') : DEFAULT_PROVIDER_PRESET),
+    providerPreset: (live && live.provider_preset) || (base_url ? inferPreset(undefined, base_url) : DEFAULT_PROVIDER_PRESET),
     chatThinking: live ? live.chat_thinking !== false : true,
   };
 }
 
 function createTranslationSettings({file, safeStorage, env = process.env, call}) {
   let current = initialSettings(env);
-  let pendingRestart=false, loadError='';
+  let pendingRestart=false, loadError='', protectedOnDisk=false;
   async function available() {
     if(process.platform==='linux' && !['gnome_libsecret','kwallet','kwallet5','kwallet6'].includes(safeStorage.getSelectedStorageBackend?.())) return false;
     return safeStorage.isAsyncEncryptionAvailable ? safeStorage.isAsyncEncryptionAvailable() : safeStorage.isEncryptionAvailable();
   }
-  function summary(){const {api_key,presets,...visible}=current;return {...visible,presets:presetsView(current),key_configured:!!api_key || isLoopback(visible.base_url),pending_restart:pendingRestart,error:loadError};}
+  function summary(){const {api_key,presets,profiles,...visible}=current;return {...visible,presets:presetsView(current),profiles:profilesView(current),key_configured:!!api_key || isLoopback(visible.base_url),pending_restart:pendingRestart,error:loadError};}
   /**
    * Exact `reload_gateway` payload (Batch G8): the QA preset is resolved into
    * `chat_upstream` / `chat_model` / `chat_api_key` / `chat_preset` so a single
@@ -339,10 +440,22 @@ function createTranslationSettings({file, safeStorage, env = process.env, call})
    * never leave a half-written credential file behind.
    */
   async function persist(next) {
-    if (!await available()) throw new Error('系统凭据存储不可用，未保存 API Key');
-    const bytes = safeStorage.encryptStringAsync ? await safeStorage.encryptStringAsync(JSON.stringify(next)) : safeStorage.encryptString(JSON.stringify(next));
+    const canEncrypt = await available();
+    const hasSecrets = settingsHasSecrets(next);
+    if (hasSecrets || protectedOnDisk) {
+      if (!canEncrypt) throw new Error('系统凭据存储不可用，未保存 API Key');
+      const bytes = safeStorage.encryptStringAsync ? await safeStorage.encryptStringAsync(JSON.stringify(next)) : safeStorage.encryptString(JSON.stringify(next));
+      await fs.mkdir(path.dirname(file), {recursive: true});
+      await fs.writeFile(file+'.tmp', JSON.stringify({encrypted: bytes.toString('base64')}), {mode: 0o600});
+      await fs.rename(file+'.tmp', file);
+      protectedOnDisk = false;
+      return;
+    }
+    // Keyless local endpoints (e.g. Ollama on localhost) may still be saved
+    // when the OS keyring is unavailable; no credential is ever written in
+    // plaintext.
     await fs.mkdir(path.dirname(file), {recursive: true});
-    await fs.writeFile(file+'.tmp', JSON.stringify({encrypted: bytes.toString('base64')}), {mode: 0o600});
+    await fs.writeFile(file+'.tmp', JSON.stringify({plaintext: next}), {mode: 0o600});
     await fs.rename(file+'.tmp', file);
   }
   async function persistAndReload(next) {
@@ -427,11 +540,33 @@ function createTranslationSettings({file, safeStorage, env = process.env, call})
       qa_preset_id: pick(PRESET_ROLES.qa, DEFAULT_QA_PRESET_ID),
     };
   }
+  function storedKeyFor(baseUrl) {
+    const endpoint = normalizeEndpoint(baseUrl);
+    if (!endpoint) return '';
+    const match = (url, key) => (normalizeEndpoint(url) === endpoint && String(key || '').trim() ? String(key).trim() : '');
+    const direct = match(current.base_url, current.api_key);
+    if (direct) return direct;
+    for (const profile of Object.values(current.profiles && typeof current.profiles === 'object' ? current.profiles : {})) {
+      if (!profile) continue;
+      const found = match(profile.base_url, profile.api_key);
+      if (found) return found;
+    }
+    for (const preset of Array.isArray(current.presets) ? current.presets : []) {
+      if (!preset) continue;
+      const found = match(preset.base_url, preset.api_key);
+      if (found) return found;
+    }
+    return '';
+  }
   function probeCredential(input, baseUrl) {
     const explicit = String(input?.api_key || '').trim();
     if (explicit) return explicit;
-    const preset = current.presets?.find((entry) => entry.id === input?.preset_id && entry.base_url === baseUrl);
-    return (preset && resolvedPresetKey(preset, current)) || (baseUrl === current.base_url ? current.api_key : '') || '';
+    const preset = current.presets?.find((entry) => entry.id === input?.preset_id && normalizeEndpoint(entry.base_url) === normalizeEndpoint(baseUrl));
+    if (preset) {
+      const presetKey = resolvedPresetKey(preset, current);
+      if (presetKey) return presetKey;
+    }
+    return storedKeyFor(baseUrl);
   }
   async function runProbe(input){
     if (typeof call !== 'function') throw new Error('sidecar 未连接，无法测试 API 连接');
@@ -441,7 +576,7 @@ function createTranslationSettings({file, safeStorage, env = process.env, call})
     params.base_url = validateHttpUrl(typed('base_url') || current.base_url);
     params.api_key = probeCredential(input, params.base_url);
     if (!params.api_key && !isLoopback(params.base_url)) {
-      return {ok: false, error: '请填写该 API 地址的 Key'};
+      return {ok: false, error: '更换地址后请重新填写 API Key'};
     }
     if (!params.model && current.model) params.model = current.model;
     // A probe must not inherit the previously saved DeepSeek preset when the
@@ -500,7 +635,7 @@ function createTranslationSettings({file, safeStorage, env = process.env, call})
     const source = input && typeof input === 'object' ? input : {};
     const base_url = validateHttpUrl(source.base_url);
     const model = String(source.model || '').trim(); if (!model) throw new Error('请输入模型 ID');
-    const api_key = String(source.api_key || '').trim() || (base_url === current.base_url ? current.api_key : '');
+    const api_key = String(source.api_key || '').trim() || storedKeyFor(base_url);
     if (!api_key && !isLoopback(base_url)) throw new Error('请输入 API Key；更换地址时需要重新填写');
     const qps = Number(source.qps); if (!Number.isInteger(qps) || qps < 1 || qps > 20) throw new Error('翻译 QPS 应为 1–20 的整数');
     const babeldoc = String(source.babeldoc || '').trim();
@@ -511,10 +646,10 @@ function createTranslationSettings({file, safeStorage, env = process.env, call})
         ? current.provider_preset
         : inferPreset(undefined, base_url));
     const chat_thinking = typeof source.chat_thinking === 'boolean' ? source.chat_thinking : current.chat_thinking;
-    const main = {provider_preset, base_url, model, api_key, babeldoc, qps, chat_thinking};
-    // Assigning the resolved main form before merging keeps generated defaults
-    // in sync with the endpoint that is being saved right now.
     const previous = current;
+    const profiles = normalizeProfileMap(previous.profiles);
+    profiles[provider_preset] = {base_url, model, qps, ...(api_key ? {api_key} : {})};
+    const main = {provider_preset, base_url, model, api_key, babeldoc, qps, chat_thinking, profiles};
     const presets = Array.isArray(source.presets)
       ? normalizePresets(source.presets, main, previous.presets)
       : mergeAutoPresets(previous.presets, main);
@@ -565,14 +700,29 @@ function createTranslationSettings({file, safeStorage, env = process.env, call})
       };
     },
     async load(){
+      loadError='';
       try {
         const saved=JSON.parse(await fs.readFile(file,'utf8'));
-        if(!await available())throw new Error('系统凭据存储不可用，无法读取翻译 API 配置');
-        const bytes=Buffer.from(saved.encrypted,'base64');
-        const text=safeStorage.decryptStringAsync?(await safeStorage.decryptStringAsync(bytes)).result:safeStorage.decryptString(bytes);
-        const parsed=JSON.parse(text);
-        if(!parsed||typeof parsed.base_url!=='string'||typeof parsed.model!=='string'||typeof parsed.api_key!=='string'||typeof parsed.babeldoc!=='string'||!Number.isInteger(parsed.qps))throw new Error('invalid configuration');
-        current=normalizeLoaded(parsed);
+        if(saved&&saved.plaintext!==undefined){
+          if(settingsHasSecrets(saved.plaintext))throw new Error('invalid plaintext credential storage');
+          const parsed=saved.plaintext;
+          if(!parsed||typeof parsed.base_url!=='string'||typeof parsed.model!=='string'||typeof parsed.api_key!=='string'||typeof parsed.babeldoc!=='string'||!Number.isInteger(parsed.qps))throw new Error('invalid configuration');
+          protectedOnDisk=false;
+          current=normalizeLoaded(parsed);
+        }else if(saved&&typeof saved.encrypted==='string'){
+          protectedOnDisk=true;
+          if(!await available())throw new Error('系统凭据存储不可用，无法读取翻译 API 配置');
+          const bytes=Buffer.from(saved.encrypted,'base64');
+          const text=safeStorage.decryptStringAsync?(await safeStorage.decryptStringAsync(bytes)).result:safeStorage.decryptString(bytes);
+          const parsed=JSON.parse(text);
+          const legacy=(parsed&&parsed.profiles&&(parsed.version===2||typeof parsed.base_url!=='string'))?migrateLegacySettings(parsed):null;
+          if(legacy){current=legacy;protectedOnDisk=false;}
+          else {
+            if(!parsed||typeof parsed.base_url!=='string'||typeof parsed.model!=='string'||typeof parsed.api_key!=='string'||typeof parsed.babeldoc!=='string'||!Number.isInteger(parsed.qps))throw new Error('invalid configuration');
+            current=normalizeLoaded(parsed);
+            protectedOnDisk=false;
+          }
+        }else throw new Error('invalid configuration');
       }catch(e){if(e.code!=='ENOENT')loadError='无法读取翻译 API 配置，请重新保存';}
       return summary();
     },

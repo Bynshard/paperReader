@@ -266,6 +266,7 @@ await doc.destroy();
         self.item(100,'WAL00001',title='WAL-only committed paper')
         self.db.commit()
         self.assertTrue((self.source/'zotero.sqlite-wal').exists())
+        self.assertTrue((self.source/'zotero.sqlite-shm').exists())
         self.migrate()
         self.assertEqual(self.call('list_papers_page',query='WAL-only')['total'],1)
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM items WHERE itemID=100').fetchone()[0],1)

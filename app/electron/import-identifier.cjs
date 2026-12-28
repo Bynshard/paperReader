@@ -81,7 +81,7 @@ function firstString(value) {
 
 // ---- transport ----------------------------------------------------------
 
-function timeoutSignal(ms) {
+function timeoutSignal(ms, onTimeout) {
   const controller = new AbortController();
   // Keep the timer ref'd while awaiting: it is always cleared in the caller's
   // finally block, and an unref'd timer would let a test process (or a quiet
@@ -91,6 +91,7 @@ function timeoutSignal(ms) {
   // with their own labelled error.
   const timeout = new Promise((resolve) => {
     timer = setTimeout(() => {
+      try { if (typeof onTimeout === 'function') onTimeout(); } catch { /* tracing is best effort */ }
       controller.abort(new Error('timeout'));
       resolve();
     }, ms);
@@ -136,6 +137,45 @@ function publicAddress(address, family) {
   return family === 6 && globalIpv6.check(address, 'ipv6') && !privateAddresses.check(address, 'ipv6');
 }
 
+function isPrivateHost(host) {
+  const clean = String(host || '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (!clean) return true;
+  if (/(^|\.)(localhost|local|internal)\.?$/i.test(clean)) return true;
+  const family = isIP(clean);
+  if (family) return !publicAddress(clean, family);
+  return false;
+}
+
+/**
+ * Validate one network hop before any request is made: only public HTTPS URLs
+ * without embedded credentials are allowed.  Every redirect target is passed
+ * through this same check by `openResponse`.
+ */
+function validatePublicHttpsUrl(raw, label = '请求') {
+  let target;
+  try {
+    target = new URL(String(raw));
+  } catch {
+    throw new Error(`${label}地址无效`);
+  }
+  if (target.protocol !== 'https:') throw new Error(`${label}只支持 https 地址`);
+  if (target.username || target.password) throw new Error(`${label}地址不能包含账号信息`);
+  if (target.port) throw new Error(`${label}地址端口不受支持`);
+  const host = target.hostname.replace(/^\[|\]$/g, '');
+  if (isPrivateHost(host)) throw new Error(`${label}地址指向本机或内网，已拒绝访问`);
+  return target;
+}
+
+function isSafeDownloadUrl(raw) {
+  if (typeof raw !== 'string' || !/^https:\/\//i.test(raw.trim())) return false;
+  try {
+    validatePublicHttpsUrl(raw.trim(), 'PDF 下载');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function publicHttpsFetch(url, { headers, signal }) {
   return new Promise((resolve, reject) => {
     const client = https.get(url, {
@@ -171,14 +211,13 @@ function publicHttpsFetch(url, { headers, signal }) {
   });
 }
 
-async function openResponse(url, { fetchImpl, label = '请求', headers, signal } = {}) {
-  let target = new URL(url);
+async function openResponse(url, { fetchImpl, label = '请求', headers, signal, trace, traceTarget } = {}) {
+  let target = validatePublicHttpsUrl(url, label);
   for (let redirects = 0; redirects <= 5; redirects++) {
-    const host = target.hostname.replace(/^\[|\]$/g, '');
-    const family = isIP(host);
-    if (target.protocol !== 'https:' || target.username || target.password || target.port ||
-        (family && !publicAddress(host, family)) || /(^|\.)(localhost|local|internal)\.?$/i.test(host)) {
-      throw new Error(`${label}拒绝访问非公网 HTTPS 地址`);
+    if (redirects > 0) target = validatePublicHttpsUrl(target.href, label);
+    if (typeof trace === 'function') {
+      const shown = typeof traceTarget === 'function' ? traceTarget(target) : target.origin;
+      trace(`${label} · GET ${shown}`);
     }
     let response;
     try {
@@ -192,10 +231,17 @@ async function openResponse(url, { fetchImpl, label = '请求', headers, signal 
       throw transportError(label, error, signal);
     }
     const status = Number(response?.status) || 0;
+    if (typeof trace === 'function') trace(`${label} · HTTP ${status}`);
     const location = response?.headers?.get?.('location');
     if ([301, 302, 303, 307, 308].includes(status) && location) {
       await response.body?.cancel?.().catch(() => {});
-      target = new URL(location, target);
+      let next;
+      try {
+        next = new URL(location, target);
+      } catch {
+        throw new Error(`${label}跳转地址无效`);
+      }
+      target = next;
       continue;
     }
     const ok = typeof response?.ok === 'boolean' ? response.ok : status >= 200 && status < 300;
@@ -205,15 +251,18 @@ async function openResponse(url, { fetchImpl, label = '请求', headers, signal 
     }
     return response;
   }
-  throw new Error(`${label}重定向次数过多`);
+  throw new Error(`${label}跳转次数过多`);
 }
 
 /** GET with a hard timeout that also covers a stalled response body. */
-async function request(url, { fetchImpl, timeoutMs = META_TIMEOUT_MS, label = '请求', headers } = {}) {
-  const { signal, timeout, cancel } = timeoutSignal(timeoutMs);
+async function request(url, { fetchImpl, timeoutMs = META_TIMEOUT_MS, label = '请求', headers, trace } = {}) {
+  if (typeof trace === 'function') trace(`${label} · 读取时限 ${timeoutMs} ms`);
+  const { signal, timeout, cancel } = timeoutSignal(timeoutMs, () => {
+    if (typeof trace === 'function') trace(`${label} · 达到读取时限`);
+  });
   try {
     return await Promise.race([
-      openResponse(url, { fetchImpl, label, headers, signal }),
+      openResponse(url, { fetchImpl, label, headers, signal, trace, traceTarget: (target) => target.href }),
       timeout.then(() => { throw timeoutError(label); }),
     ]);
   } finally {
@@ -302,6 +351,23 @@ function arxivIdentifier(parsed) {
   return result;
 }
 
+const ACADEMIC_HOST_SUFFIXES = [
+  'arxiv.org', 'openreview.net', 'pubmed.ncbi.nlm.nih.gov', 'ncbi.nlm.nih.gov',
+  'pmc.ncbi.nlm.nih.gov', 'ieeexplore.ieee.org', 'ieee.org', 'usenix.org',
+  'dl.acm.org', 'acm.org', 'link.springer.com', 'springer.com',
+  'sciencedirect.com', 'elsevier.com', 'nature.com', 'science.org', 'cell.com',
+  'onlinelibrary.wiley.com', 'wiley.com', 'tandfonline.com', 'sagepub.com',
+  'cambridge.org', 'academic.oup.com', 'oxfordacademic.com', 'aclanthology.org',
+  'openaccess.thecvf.com', 'proceedings.mlr.press', 'neurips.cc', 'jmlr.org',
+  'ijcai.org', 'frontiersin.org', 'journals.plos.org', 'plos.org', 'mdpi.com',
+  'biomedcentral.com', 'springeropen.com', 'semanticscholar.org',
+];
+
+function isCommonAcademicHost(host) {
+  const value = String(host || '').toLowerCase();
+  return ACADEMIC_HOST_SUFFIXES.some((suffix) => value === suffix || value.endsWith(`.${suffix}`));
+}
+
 function parseIdentifier(input) {
   const raw = typeof input === 'string' ? input.trim() : '';
   if (!raw) throw new Error('请输入 arXiv ID、arXiv 链接或 DOI');
@@ -323,6 +389,17 @@ function parseIdentifier(input) {
     }
     if (host === 'arxiv.org' || host.endsWith('.arxiv.org')) {
       throw new Error(`无法从该 arXiv 链接中识别编号：${raw}`);
+    }
+    if (host === 'openreview.net' || host.endsWith('.openreview.net')) {
+      const noteId = String(url.searchParams.get('id') || '').trim();
+      const notePath = /^\/(?:forum|pdf)(?:\/|$)/i.test(url.pathname);
+      if (!notePath || !/^[A-Za-z0-9_-]{5,64}$/.test(noteId)) {
+        throw new Error(`无法从该 OpenReview 链接中识别 note id：${raw}`);
+      }
+      return { kind: 'openreview', id: noteId };
+    }
+    if (isCommonAcademicHost(host)) {
+      return { kind: 'web', id: url.href, url: url.href };
     }
     throw new Error(`暂时只支持 arXiv 与 doi.org 链接：${raw}`);
   }
@@ -368,7 +445,7 @@ function arxivEntryId(value) {
   return match ? splitArxiv(match[1]) : null;
 }
 
-async function resolveArxiv(identifier, { fetchImpl, timeoutMs = META_TIMEOUT_MS } = {}) {
+async function resolveArxiv(identifier, { fetchImpl, timeoutMs = META_TIMEOUT_MS, trace } = {}) {
   const parsed = splitArxiv(identifier);
   if (!parsed) throw new Error(`arXiv 编号无效：${identifier}`);
   const requested = parsed.id + (parsed.version || '');
@@ -379,6 +456,7 @@ async function resolveArxiv(identifier, { fetchImpl, timeoutMs = META_TIMEOUT_MS
     fetchImpl,
     timeoutMs,
     label,
+    trace,
     headers: { Accept: 'application/atom+xml, application/xml;q=0.9, */*;q=0.8' },
   });
   const feed = await readText(response, label);
@@ -465,7 +543,7 @@ function crossrefPdfUrls(message) {
   const urls = [];
   const push = (value) => {
     const url = typeof value === 'string' ? value.trim() : '';
-    if (!/^https:\/\//i.test(url)) return;
+    if (!isSafeDownloadUrl(url)) return;
     if (urls.some((existing) => existing.toLowerCase() === url.toLowerCase())) return;
     urls.push(url);
   };
@@ -485,7 +563,7 @@ function crossrefPdfUrl(message) {
   return crossrefPdfUrls(message)[0] || null;
 }
 
-async function resolveDoi(identifier, { fetchImpl, timeoutMs = META_TIMEOUT_MS } = {}) {
+async function resolveDoi(identifier, { fetchImpl, timeoutMs = META_TIMEOUT_MS, trace } = {}) {
   const requested = String(identifier || '').trim();
   if (!isDoi(requested)) throw new Error(`DOI 格式无效：${identifier}`);
   const label = 'Crossref 元数据';
@@ -493,6 +571,7 @@ async function resolveDoi(identifier, { fetchImpl, timeoutMs = META_TIMEOUT_MS }
     fetchImpl,
     timeoutMs,
     label,
+    trace,
     headers: { Accept: 'application/json' },
   });
   const body = await readJson(response, label);
@@ -524,6 +603,170 @@ async function resolveDoi(identifier, { fetchImpl, timeoutMs = META_TIMEOUT_MS }
   return metadata;
 }
 
+// ---- OpenReview metadata -----------------------------------------------
+
+function openReviewValue(content, key) {
+  if (!content || typeof content !== 'object') return undefined;
+  const entry = content[key];
+  if (entry && typeof entry === 'object' && !Array.isArray(entry) && Object.prototype.hasOwnProperty.call(entry, 'value')) {
+    return entry.value;
+  }
+  return entry;
+}
+
+function openReviewPdfUrl(value, noteId) {
+  const canonical = `https://openreview.net/pdf?id=${encodeURIComponent(noteId)}`;
+  if (typeof value === 'string' && value.trim()) {
+    try {
+      const resolved = new URL(value.trim(), 'https://openreview.net/');
+      if (isSafeDownloadUrl(resolved.href)) return resolved.href;
+    } catch { /* fall through to canonical */ }
+  }
+  return canonical;
+}
+
+async function resolveOpenReview(noteId, { fetchImpl, timeoutMs = META_TIMEOUT_MS, trace } = {}) {
+  const id = String(noteId || '').trim();
+  if (!/^[A-Za-z0-9_-]{5,64}$/.test(id)) throw new Error(`OpenReview note id 无效：${noteId}`);
+  const label = 'OpenReview 元数据';
+  const response = await request(`https://api2.openreview.net/notes?id=${encodeURIComponent(id)}`, {
+    fetchImpl,
+    timeoutMs,
+    label,
+    trace,
+    headers: { Accept: 'application/json' },
+  });
+  const body = await readJson(response, label);
+  const notes = Array.isArray(body?.notes) ? body.notes : [];
+  const note = notes.find((entry) => entry && (entry.id === id || !entry.id)) || notes[0];
+  if (!note) throw new Error(`OpenReview 上没有找到 ${id}`);
+  const content = note.content && typeof note.content === 'object' ? note.content : {};
+  const title = collapse(openReviewValue(content, 'title'));
+  if (!title) throw new Error(`OpenReview 没有返回 ${id} 的标题`);
+  const rawAuthors = openReviewValue(content, 'authors');
+  const authors = Array.isArray(rawAuthors)
+    ? rawAuthors.map((entry) => collapse(entry)).filter(Boolean)
+    : (typeof rawAuthors === 'string' && rawAuthors.trim() ? [collapse(rawAuthors)] : []);
+  const yearValue = openReviewValue(content, 'year');
+  const yearNumber = Number(yearValue);
+  const metadata = {
+    title,
+    authors,
+    year: Number.isFinite(yearNumber) && yearNumber > 1800 ? yearNumber : null,
+    venue: collapse(openReviewValue(content, 'venue')),
+    source: 'openreview',
+  };
+  const doi = collapse(openReviewValue(content, 'doi'));
+  if (doi) metadata.doi = doi;
+  const abstract = collapse(openReviewValue(content, 'abstract'));
+  if (abstract) metadata.abstract = abstract.slice(0, 20000);
+  const pdfUrl = openReviewPdfUrl(openReviewValue(content, 'pdf'), id);
+  metadata.pdfUrl = pdfUrl;
+  metadata.pdfUrls = [pdfUrl];
+  return metadata;
+}
+
+// ---- common academic web pages -----------------------------------------
+
+function decodeHtmlEntities(value) {
+  return String(value == null ? '' : value)
+    .replace(/&#x([0-9a-f]+);/gi, (_m, code) => {
+      const n = parseInt(code, 16);
+      try { return Number.isFinite(n) && n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : ''; } catch { return ''; }
+    })
+    .replace(/&#(\d+);/g, (_m, code) => {
+      const n = parseInt(code, 10);
+      try { return Number.isFinite(n) && n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : ''; } catch { return ''; }
+    })
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&');
+}
+
+function parseHtmlAttributes(tag) {
+  const attrs = {};
+  const pattern = /([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+  let match;
+  while ((match = pattern.exec(tag))) {
+    attrs[match[1].toLowerCase()] = decodeHtmlEntities(match[2] ?? match[3] ?? match[4] ?? '');
+  }
+  return attrs;
+}
+
+function extractWebMetadata(html, pageUrl) {
+  const metas = [];
+  const metaPattern = /<meta\b[^>]*>/gi;
+  let tag;
+  while ((tag = metaPattern.exec(html))) metas.push(parseHtmlAttributes(tag[0]));
+  const values = (name) => {
+    const wanted = name.toLowerCase();
+    return metas
+      .filter((attrs) => String(attrs.name || attrs.property || '').toLowerCase() === wanted)
+      .map((attrs) => collapse(attrs.content))
+      .filter(Boolean);
+  };
+  const first = (...names) => {
+    for (const name of names) {
+      const list = values(name);
+      if (list.length) return list[0];
+    }
+    return '';
+  };
+  const title = first('citation_title', 'dc.title', 'og:title', 'twitter:title')
+    || collapse((/<title[^>]*>([\s\S]*?)<\/title>/i.exec(html) || [])[1]);
+  const authors = values('citation_author').length
+    ? values('citation_author')
+    : values('dc.creator');
+  const doi = collapse(first('citation_doi', 'dc.identifier', 'prism.doi'))
+    .replace(/^doi\s*:\s*/i, '')
+    .replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '');
+  const yearText = first('citation_publication_date', 'citation_online_date', 'citation_date', 'citation_year', 'dc.date');
+  const yearMatch = /\b(19|20)\d{2}\b/.exec(yearText);
+  const venue = first('citation_conference_title', 'citation_journal_title', 'citation_venue', 'citation_publisher', 'dc.source');
+  const abstract = first('citation_abstract', 'dc.description', 'og:description');
+  const rawPdf = first('citation_pdf_url', 'og:pdf');
+  let pdfUrl;
+  if (rawPdf) {
+    try {
+      const resolved = new URL(rawPdf, pageUrl);
+      if (isSafeDownloadUrl(resolved.href)) pdfUrl = resolved.href;
+    } catch { /* ignore unsafe link */ }
+  }
+  const metadata = {
+    title,
+    authors,
+    year: yearMatch ? Number(yearMatch[0]) : null,
+    venue,
+    source: 'web',
+  };
+  if (doi) metadata.doi = doi;
+  if (abstract) metadata.abstract = abstract.slice(0, 20000);
+  if (pdfUrl) {
+    metadata.pdfUrl = pdfUrl;
+    metadata.pdfUrls = [pdfUrl];
+  }
+  return metadata;
+}
+
+async function resolveWebPage(url, { fetchImpl, timeoutMs = META_TIMEOUT_MS, trace } = {}) {
+  const label = '网页元数据';
+  const response = await request(String(url), {
+    fetchImpl,
+    timeoutMs,
+    label,
+    trace,
+    headers: { Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8' },
+  });
+  const html = await readText(response, label);
+  const metadata = extractWebMetadata(html, String(url));
+  if (!metadata.title && !metadata.doi) throw new Error(`网页没有找到可用的论文元数据：${url}`);
+  return metadata;
+}
+
 // ---- PDF download -------------------------------------------------------
 
 function sanitizeFileName(value) {
@@ -534,11 +777,14 @@ function sanitizeFileName(value) {
 }
 
 async function downloadPdfUrl(url, destDir, options = {}) {
-  const { fetchImpl, timeoutMs = DOWNLOAD_TIMEOUT_MS, maxBytes = MAX_PDF_BYTES, label = 'PDF 下载', name } = options;
+  const { fetchImpl, timeoutMs = DOWNLOAD_TIMEOUT_MS, maxBytes = MAX_PDF_BYTES, label = 'PDF 下载', name, trace } = options;
   if (!/^https:\/\//i.test(String(url))) throw new Error(`只支持 https 下载地址：${url}`);
+  validatePublicHttpsUrl(String(url), label);
   const directory = destDir || path.join(os.tmpdir(), 'moonlight-import');
   await fsp.mkdir(directory, { recursive: true });
-  const { signal, timeout, cancel } = timeoutSignal(timeoutMs);
+  const { signal, timeout, cancel } = timeoutSignal(timeoutMs, () => {
+    if (typeof trace === 'function') trace(`${label} · 达到读取时限`);
+  });
   let bytes;
   try {
     const body = (async () => {
@@ -546,6 +792,7 @@ async function downloadPdfUrl(url, destDir, options = {}) {
         fetchImpl,
         signal,
         label,
+        trace,
         headers: { Accept: 'application/pdf,*/*;q=0.8' },
       });
       return responseBytes(response, maxBytes, label);
@@ -597,7 +844,10 @@ function localPath(value) {
 }
 
 function sourceOf(kind) {
-  return kind === 'arxiv' ? 'arxiv' : 'doi';
+  if (kind === 'arxiv') return 'arxiv';
+  if (kind === 'openreview') return 'openreview';
+  if (kind === 'web') return 'web';
+  return 'doi';
 }
 
 // ---- identity verification (ID-01) --------------------------------------
@@ -694,7 +944,7 @@ function bibtexEntry(metadata) {
  * PDF contradicts the record: a metadata-only paper is honest, a wrong PDF
  * bound to a real DOI is not.
  */
-async function importMetadataOnly(callSidecar, metadata, source) {
+async function importMetadataOnly(callSidecar, metadata, source, failures = []) {
   const result = await callSidecar('import_bibliography', {format: 'bibtex', text: bibtexEntry(metadata)}, IMPORT_TIMEOUT_MS);
   const imported = Number(result?.imported) || 0;
   const duplicates = Number(result?.duplicates) || 0;
@@ -702,25 +952,34 @@ async function importMetadataOnly(callSidecar, metadata, source) {
     const errors = Array.isArray(result?.errors) ? result.errors.filter(Boolean).join('；') : '';
     throw new Error(`题录导入失败${errors ? `：${errors}` : ''}`);
   }
-  const query = collapse(metadata?.doi) || collapse(metadata?.title);
-  const list = await callSidecar('list_papers', {query}, SAVE_TIMEOUT_MS);
-  const papers = Array.isArray(list) ? list : [];
-  const wantedDoi = normalizeDoi(metadata?.doi);
-  const wantedTitle = normalizedTitle(metadata?.title);
-  const found = papers.find((paper) => (wantedDoi && normalizeDoi(paper?.doi) === wantedDoi))
-    || papers.find((paper) => (wantedTitle && normalizedTitle(paper?.title) === wantedTitle))
-    || papers.find((paper) => (wantedTitle && normalizedTitle(paper?.title).includes(wantedTitle.slice(0, 40))))
-    || (duplicates ? papers[0] : null);
+  let found = null;
+  if (typeof result?.paper_id === 'string' && result.paper_id.trim()) {
+    found = { id: result.paper_id.trim(), title: metadata?.title || '' };
+  } else {
+    const query = collapse(metadata?.doi) || collapse(metadata?.title);
+    const list = await callSidecar('list_papers', {query}, SAVE_TIMEOUT_MS);
+    const papers = Array.isArray(list) ? list : [];
+    const wantedDoi = normalizeDoi(metadata?.doi);
+    const wantedTitle = normalizedTitle(metadata?.title);
+    found = papers.find((paper) => (wantedDoi && normalizeDoi(paper?.doi) === wantedDoi))
+      || papers.find((paper) => (wantedTitle && normalizedTitle(paper?.title) === wantedTitle))
+      || papers.find((paper) => (wantedTitle && normalizedTitle(paper?.title).includes(wantedTitle.slice(0, 40))))
+      || (duplicates ? papers[0] : null);
+  }
   if (!found || typeof found.id !== 'string' || !found.id) throw new Error('题录已建立，但未能取回论文编号');
-  return {
+  const reason = failures.length ? `：${failures.join('；')}` : '';
+  const out = {
     status: imported ? 'imported' : 'duplicate',
     paper_id: found.id,
     title: collapse(found.title) || collapse(metadata?.title),
     source,
     metadata_filled: true,
     metadata_only: true,
-    warning: '没有可安全绑定的开放 PDF（下载到的文件与题录不一致），仅导入了题录；可在浏览器下载 PDF 后拖入导入',
+    warning: `没有可安全绑定的开放 PDF，仅导入了题录${reason}；可在浏览器下载 PDF 后拖入导入`,
   };
+  if (metadata?.doi) out.doi = metadata.doi;
+  if (metadata?.arxiv) out.arxiv = metadata.arxiv;
+  return out;
 }
 
 /**
@@ -772,15 +1031,20 @@ async function completeDuplicateMetadata(callSidecar, paperId, metadata) {
  *   {status:'duplicate', paper_id, title, source, message, doi?, arxiv?}
  * and rejects with a readable Chinese Error otherwise.
  */
-async function importIdentifier({ input, callSidecar, fetchImpl, tmpDir, download = downloadArxivPdf, downloadUrl = downloadPdfUrl } = {}) {
+async function importIdentifier({ input, callSidecar, fetchImpl, tmpDir, download = downloadArxivPdf, downloadUrl = downloadPdfUrl, trace } = {}) {
   if (typeof callSidecar !== 'function') throw new Error('缺少 sidecar 调用函数，无法导入论文');
+  const report = (line) => { if (typeof trace === 'function') { try { trace(String(line)); } catch { /* diagnostics are best-effort */ } } };
   let parsed = parseIdentifier(input);
   const dataCite = parsed.kind === 'doi' && /^10\.48550\/arxiv\.(.+)$/i.exec(parsed.id);
   if (dataCite) parsed = parseIdentifier(dataCite[1]);
   const source = sourceOf(parsed.kind);
-  const metadata = parsed.kind === 'arxiv'
-    ? await resolveArxiv(parsed.version ? parsed.id + parsed.version : parsed.id, { fetchImpl })
-    : await resolveDoi(parsed.id, { fetchImpl });
+  report(`解析标识符：${source}`);
+  let metadata;
+  if (parsed.kind === 'arxiv') metadata = await resolveArxiv(parsed.version ? parsed.id + parsed.version : parsed.id, { fetchImpl, trace: report });
+  else if (parsed.kind === 'openreview') metadata = await resolveOpenReview(parsed.id, { fetchImpl, trace: report });
+  else if (parsed.kind === 'web') metadata = await resolveWebPage(parsed.url, { fetchImpl, trace: report });
+  else metadata = await resolveDoi(parsed.id, { fetchImpl, trace: report });
+  report(`元数据解析完成：${collapse(metadata?.title).slice(0, 120) || source}`);
   const directory = tmpDir || path.join(os.tmpdir(), 'moonlight-import');
   const temporaryFiles = new Set();
   const failures = [];
@@ -788,22 +1052,29 @@ async function importIdentifier({ input, callSidecar, fetchImpl, tmpDir, downloa
     if (parsed.kind === 'arxiv') {
       // arXiv has exactly one canonical PDF; a title mismatch cannot be retried.
       const requested = parsed.version ? parsed.id + parsed.version : parsed.id;
-      const temporary = localPath(await download(requested, directory, { fetchImpl }));
-      temporaryFiles.add(temporary);
+      let temporary = null;
       try {
-        const first = await importCandidate(temporary);
-        if (first.metadata_committed) return committedResult(first);
-        const identity = pdfMatchesMetadata(metadata, first);
-        if (identity.ok === false) {
-          failures.push(`arXiv PDF：${identity.reason}`);
-          if (first.status !== 'duplicate') await detachFreshImport(first);
-        } else if (first.status === 'duplicate') {
-          return await duplicateResult(first, metadata, source, callSidecar);
-        } else {
-          return await completeImported(first, metadata, source, identity);
-        }
+        temporary = localPath(await download(requested, directory, { fetchImpl, trace: report }));
+        temporaryFiles.add(temporary);
       } catch (error) {
-        failures.push(`arXiv PDF：${error?.message || error}`);
+        failures.push(`arXiv PDF 下载失败：${error && error.message ? error.message : error}`);
+      }
+      if (temporary) {
+        try {
+          const first = await importCandidate(temporary);
+          if (first.metadata_committed) return committedResult(first);
+          const identity = pdfMatchesMetadata(metadata, first);
+          if (identity.ok === false) {
+            failures.push(`arXiv PDF：${identity.reason}`);
+            if (first.status !== 'duplicate') await detachFreshImport(first);
+          } else if (first.status === 'duplicate') {
+            return await duplicateResult(first, metadata, source, callSidecar);
+          } else {
+            return await completeImported(first, metadata, source, identity);
+          }
+        } catch (error) {
+          failures.push(`arXiv PDF：${error?.message || error}`);
+        }
       }
     } else {
       const candidates = Array.isArray(metadata.pdfUrls) && metadata.pdfUrls.length
@@ -815,7 +1086,7 @@ async function importIdentifier({ input, callSidecar, fetchImpl, tmpDir, downloa
       for (const [index, url] of candidates.entries()) {
         let temporary;
         try {
-          temporary = localPath(await downloadUrl(url, directory, { fetchImpl }));
+          temporary = localPath(await downloadUrl(url, directory, { fetchImpl, trace: report }));
           temporaryFiles.add(temporary);
         } catch (error) {
           // ID-04: a 403/404 on one publisher link must not abort the others.
@@ -845,7 +1116,7 @@ async function importIdentifier({ input, callSidecar, fetchImpl, tmpDir, downloa
     // binding a wrong PDF (ID-01).  A failure here re-surfaces the original
     // reasons, never a generic "success".
     try {
-      return await importMetadataOnly(callSidecar, metadata, source);
+      return await importMetadataOnly(callSidecar, metadata, source, failures);
     } catch (metadataError) {
       const detail = failures.length ? `${failures.join('；')}；${metadataError && metadataError.message ? metadataError.message : metadataError}` : (metadataError && metadataError.message ? metadataError.message : metadataError);
       throw new Error(`无法导入这篇论文：${detail}`);
@@ -976,6 +1247,8 @@ module.exports = {
   splitArxiv,
   resolveArxiv,
   resolveDoi,
+  resolveOpenReview,
+  resolveWebPage,
   crossrefPdfUrl,
   crossrefPdfUrls,
   downloadArxivPdf,

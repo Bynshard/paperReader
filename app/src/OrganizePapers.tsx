@@ -1,6 +1,7 @@
 import ModalBackdrop from "./ModalBackdrop";
 import { useMemo, useState } from "react";
 import { Check, X } from "lucide-react";
+
 import { api } from "./api";
 import type { Category, Tag } from "./types";
 import { folderRows } from "./folders";
@@ -9,10 +10,15 @@ export default function OrganizePapers({ ids, categories, tags, onSaved, onClose
   const [mode, setMode] = useState<"add" | "remove">("add");
   const [folder, setFolder] = useState("");
   const [text, setText] = useState("");
+  const [tagSearch, setTagSearch] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const rows = useMemo(() => folderRows(categories), [categories]);
   const selectedTags = useMemo(() => [...new Set(text.split(/[,，\n]/).map((tag) => tag.trim()).filter(Boolean))], [text]);
+  const filteredTags = useMemo(() => {
+    const query = tagSearch.trim().replace(/^#+/, "").toLowerCase();
+    return query ? tags.filter((tag) => tag.name.toLowerCase().includes(query)) : tags;
+  }, [tags, tagSearch]);
   const toggle = (name: string) => setText((all) => {
     const current = [...new Set(all.split(/[,，\n]/).map((tag) => tag.trim()).filter(Boolean))];
     return (current.includes(name) ? current.filter((tag) => tag !== name) : [...current, name]).join(", ");
@@ -53,8 +59,18 @@ export default function OrganizePapers({ ids, categories, tags, onSaved, onClose
         {tags.length > 0 && (
           <fieldset className="pill-field" aria-label="已有标签">
             <legend>点选已有标签</legend>
+            <input aria-label="搜索已有标签" value={tagSearch} onChange={(event) => setTagSearch(event.target.value)} placeholder="按名称搜索已有标签（可输入 #）" />
+            {selectedTags.length > 0 && (
+              <div className="pill-list selected-tags" aria-label="已选标签">
+                {selectedTags.map((tag) => (
+                  <button type="button" key={tag} className="pill on" aria-label={`取消选择标签 ${tag}`} onClick={() => toggle(tag)}>
+                    <X size={12} />#{tag}
+                  </button>
+                ))}
+              </div>
+            )}
             <div className="pill-list">
-              {tags.slice(0, 40).map((tag) => (
+              {filteredTags.map((tag) => (
                 <label key={tag.id} className={`pill ${selectedTags.includes(tag.name) ? "on" : ""}`}>
                   <input type="checkbox" checked={selectedTags.includes(tag.name)} onChange={() => toggle(tag.name)} />
                   {selectedTags.includes(tag.name) && <Check size={12} />}

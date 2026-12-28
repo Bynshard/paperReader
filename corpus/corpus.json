@@ -1001,9 +1001,9 @@
               "line_count": 2,
               "median_size": 8.966400146484375,
               "font": "CMSY6",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "footnote",
+              "required": false,
+              "reason": "footnote / small print",
               "text_hash": "01019a6b20d6d43d",
               "chars": 80,
               "cjk": 0
@@ -1051,8 +1051,8 @@
               "cjk": 0
             }
           ],
-          "required_blocks": 4,
-          "body_blocks": 4
+          "required_blocks": 3,
+          "body_blocks": 3
         },
         {
           "page": 1,
@@ -1772,9 +1772,9 @@
               "line_count": 2,
               "median_size": 9.962599754333496,
               "font": "CMR10",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "formula_label",
+              "required": false,
+              "reason": "formula object: preserved, not body prose",
               "text_hash": "55bda218b5b1b7f3",
               "chars": 6,
               "cjk": 0
@@ -1877,9 +1877,9 @@
               "line_count": 2,
               "median_size": 8.952940940856934,
               "font": "NimbusRomNo9L-Regu",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "footnote",
+              "required": false,
+              "reason": "footnote / small print",
               "text_hash": "7e8a9ae0f15a7397",
               "chars": 181,
               "cjk": 0
@@ -1898,9 +1898,9 @@
               "line_count": 1,
               "median_size": 8.952940940856934,
               "font": "CMMI6",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "formula_label",
+              "required": false,
+              "reason": "contained continuation/formula fragment merged with adjacent block",
               "text_hash": "43be6616bc29a71f",
               "chars": 37,
               "cjk": 0
@@ -1927,8 +1927,8 @@
               "cjk": 0
             }
           ],
-          "required_blocks": 14,
-          "body_blocks": 13
+          "required_blocks": 11,
+          "body_blocks": 10
         },
         {
           "page": 6,
@@ -4433,9 +4433,9 @@
               "line_count": 2,
               "median_size": 9.962599754333496,
               "font": "LinLibertineTBI",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "metadata",
+              "required": false,
+              "reason": "front-matter metadata/keywords, not body prose",
               "text_hash": "0735fbfbf60c1304",
               "chars": 95,
               "cjk": 0
@@ -4454,9 +4454,9 @@
               "line_count": 2,
               "median_size": 10.061732292175293,
               "font": "LinLibertineTBI",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "metadata",
+              "required": false,
+              "reason": "front-matter metadata/keywords, not body prose",
               "text_hash": "9e8309598190bd0e",
               "chars": 73,
               "cjk": 0
@@ -4567,8 +4567,8 @@
               "cjk": 0
             }
           ],
-          "required_blocks": 8,
-          "body_blocks": 8
+          "required_blocks": 6,
+          "body_blocks": 6
         },
         {
           "page": 1,
@@ -5619,9 +5619,9 @@
               "line_count": 1,
               "median_size": 5.63325834274292,
               "font": "HelveticaNeue",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "figure_label",
+              "required": false,
+              "reason": "small figure/diagram label (kept as artwork, not body prose)",
               "text_hash": "9edf02822bceb079",
               "chars": 14,
               "cjk": 0
@@ -5640,9 +5640,9 @@
               "line_count": 1,
               "median_size": 5.63325834274292,
               "font": "HelveticaNeue",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "figure_label",
+              "required": false,
+              "reason": "small figure/diagram label (kept as artwork, not body prose)",
               "text_hash": "4eddb7eb0ff1986e",
               "chars": 28,
               "cjk": 0
@@ -5661,9 +5661,9 @@
               "line_count": 1,
               "median_size": 5.007340908050537,
               "font": "HelveticaNeue",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "figure_label",
+              "required": false,
+              "reason": "small figure/diagram label (kept as artwork, not body prose)",
               "text_hash": "420a96f43c363cd5",
               "chars": 17,
               "cjk": 0
@@ -5682,9 +5682,9 @@
               "line_count": 1,
               "median_size": 5.007340908050537,
               "font": "HelveticaNeue",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "figure_label",
+              "required": false,
+              "reason": "small figure/diagram label (kept as artwork, not body prose)",
               "text_hash": "87eba76e7f316453",
               "chars": 6,
               "cjk": 0
@@ -5703,9 +5703,9 @@
               "line_count": 1,
               "median_size": 5.007340908050537,
               "font": "HelveticaNeue",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "formula_label",
+              "required": false,
+              "reason": "contained continuation/formula fragment merged with adjacent block",
               "text_hash": "87eba76e7f316453",
               "chars": 6,
               "cjk": 0
@@ -5724,9 +5724,9 @@
               "line_count": 1,
               "median_size": 5.007340908050537,
               "font": "HelveticaNeue",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "figure_label",
+              "required": false,
+              "reason": "small figure/diagram label (kept as artwork, not body prose)",
               "text_hash": "87eba76e7f316453",
               "chars": 6,
               "cjk": 0
@@ -5745,9 +5745,9 @@
               "line_count": 3,
               "median_size": 5.007340908050537,
               "font": "HelveticaNeue",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "figure_label",
+              "required": false,
+              "reason": "small figure/diagram label (kept as artwork, not body prose)",
               "text_hash": "ca3f8fd906172026",
               "chars": 19,
               "cjk": 0
@@ -5766,9 +5766,9 @@
               "line_count": 1,
               "median_size": 5.007340908050537,
               "font": "HelveticaNeue",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "figure_label",
+              "required": false,
+              "reason": "small figure/diagram label (kept as artwork, not body prose)",
               "text_hash": "87eba76e7f316453",
               "chars": 6,
               "cjk": 0
@@ -5787,9 +5787,9 @@
               "line_count": 2,
               "median_size": 5.007340908050537,
               "font": "HelveticaNeue",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "figure_label",
+              "required": false,
+              "reason": "small figure/diagram label (kept as artwork, not body prose)",
               "text_hash": "ccb13f08ba7dd808",
               "chars": 13,
               "cjk": 0
@@ -5808,9 +5808,9 @@
               "line_count": 6,
               "median_size": 5.007340908050537,
               "font": "HelveticaNeue-Bold",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "figure_label",
+              "required": false,
+              "reason": "small figure/diagram label (kept as artwork, not body prose)",
               "text_hash": "78b1c597aa4f50bf",
               "chars": 93,
               "cjk": 0
@@ -5976,9 +5976,9 @@
               "line_count": 3,
               "median_size": 4.694382190704346,
               "font": "Courier",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "figure_label",
+              "required": false,
+              "reason": "small figure/diagram label (kept as artwork, not body prose)",
               "text_hash": "28b05fd40575a87c",
               "chars": 102,
               "cjk": 0
@@ -5997,9 +5997,9 @@
               "line_count": 1,
               "median_size": 4.694382190704346,
               "font": "HelveticaNeue",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "figure_label",
+              "required": false,
+              "reason": "small figure/diagram label (kept as artwork, not body prose)",
               "text_hash": "aa0696db09cfb0cf",
               "chars": 44,
               "cjk": 0
@@ -6102,9 +6102,9 @@
               "line_count": 6,
               "median_size": 5.007340908050537,
               "font": "HelveticaNeue-Bold",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "figure_label",
+              "required": false,
+              "reason": "small figure/diagram label (kept as artwork, not body prose)",
               "text_hash": "5e384ea595188d77",
               "chars": 94,
               "cjk": 0
@@ -6123,9 +6123,9 @@
               "line_count": 4,
               "median_size": 5.007340908050537,
               "font": "HelveticaNeue",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "figure_label",
+              "required": false,
+              "reason": "small figure/diagram label (kept as artwork, not body prose)",
               "text_hash": "4f0596a85cb6dfec",
               "chars": 26,
               "cjk": 0
@@ -6144,9 +6144,9 @@
               "line_count": 1,
               "median_size": 5.007340908050537,
               "font": "HelveticaNeue",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "figure_label",
+              "required": false,
+              "reason": "small figure/diagram label (kept as artwork, not body prose)",
               "text_hash": "87eba76e7f316453",
               "chars": 6,
               "cjk": 0
@@ -6165,9 +6165,9 @@
               "line_count": 2,
               "median_size": 5.007340908050537,
               "font": "HelveticaNeue",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "figure_label",
+              "required": false,
+              "reason": "small figure/diagram label (kept as artwork, not body prose)",
               "text_hash": "ccb13f08ba7dd808",
               "chars": 13,
               "cjk": 0
@@ -6186,9 +6186,9 @@
               "line_count": 3,
               "median_size": 5.007340908050537,
               "font": "HelveticaNeue",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "formula_label",
+              "required": false,
+              "reason": "contained continuation/formula fragment merged with adjacent block",
               "text_hash": "f138a57a48a89f7d",
               "chars": 21,
               "cjk": 0
@@ -6207,9 +6207,9 @@
               "line_count": 1,
               "median_size": 5.007340908050537,
               "font": "HelveticaNeue",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "formula_label",
+              "required": false,
+              "reason": "contained continuation/formula fragment merged with adjacent block",
               "text_hash": "d6e645b7d2b2da64",
               "chars": 4,
               "cjk": 0
@@ -6228,9 +6228,9 @@
               "line_count": 1,
               "median_size": 5.007340908050537,
               "font": "HelveticaNeue",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "figure_label",
+              "required": false,
+              "reason": "small figure/diagram label (kept as artwork, not body prose)",
               "text_hash": "ac7c949f1211b781",
               "chars": 8,
               "cjk": 0
@@ -6249,9 +6249,9 @@
               "line_count": 8,
               "median_size": 5.007340908050537,
               "font": "HelveticaNeue",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "figure_label",
+              "required": false,
+              "reason": "small figure/diagram label (kept as artwork, not body prose)",
               "text_hash": "539b887435523cdd",
               "chars": 82,
               "cjk": 0
@@ -6270,9 +6270,9 @@
               "line_count": 6,
               "median_size": 5.007340908050537,
               "font": "HelveticaNeue-Bold",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "figure_label",
+              "required": false,
+              "reason": "small figure/diagram label (kept as artwork, not body prose)",
               "text_hash": "e89aa1d912719997",
               "chars": 95,
               "cjk": 0
@@ -6291,9 +6291,9 @@
               "line_count": 6,
               "median_size": 5.007340908050537,
               "font": "HelveticaNeue-Bold",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "figure_label",
+              "required": false,
+              "reason": "small figure/diagram label (kept as artwork, not body prose)",
               "text_hash": "888426a608ba6320",
               "chars": 100,
               "cjk": 0
@@ -6312,9 +6312,9 @@
               "line_count": 2,
               "median_size": 5.3202996253967285,
               "font": "HelveticaNeue",
-              "kind": "body",
-              "required": true,
-              "reason": "",
+              "kind": "figure_label",
+              "required": false,
+              "reason": "small figure/diagram label (kept as artwork, not body prose)",
               "text_hash": "f2e333c300e965fd",
               "chars": 13,
               "cjk": 0
@@ -6383,8 +6383,8 @@
               "cjk": 0
             }
           ],
-          "required_blocks": 33,
-          "body_blocks": 31
+          "required_blocks": 10,
+          "body_blocks": 8
         },
         {
           "page": 4,
@@ -6905,9 +6905,9 @@
               "line_count": 2,
               "median_size": 3.51938796043396,
               "font": "HelveticaNeue",
-              "kind": "footnote_or_small",
-              "required": true,
-              "reason": "small text (footnote/header): separate category",
+              "kind": "figure_label",
+              "required": false,
+              "reason": "small figure/diagram label (kept as artwork, not body prose)",
               "text_hash": "e53745ae0e7876fd",
               "chars": 17,
               "cjk": 0
@@ -6926,9 +6926,9 @@
               "line_count": 1,
               "median_size": 3.51938796043396,
               "font": "HelveticaNeue",
-              "kind": "footnote_or_small",
-              "required": true,
-              "reason": "small text (footnote/header): separate category",
+              "kind": "figure_label",
+              "required": false,
+              "reason": "small figure/diagram label (kept as artwork, not body prose)",
               "text_hash": "2a076200eb7f2760",
               "chars": 6,
               "cjk": 0
@@ -6947,9 +6947,9 @@
               "line_count": 1,
               "median_size": 3.51938796043396,
               "font": "HelveticaNeue",
-              "kind": "footnote_or_small",
-              "required": true,
-              "reason": "small text (footnote/header): separate category",
+              "kind": "figure_label",
+              "required": false,
+              "reason": "small figure/diagram label (kept as artwork, not body prose)",
               "text_hash": "a125d97ab2b19477",
               "chars": 16,
               "cjk": 0
@@ -6968,9 +6968,9 @@
               "line_count": 1,
               "median_size": 3.51938796043396,
               "font": "HelveticaNeue",
-              "kind": "footnote_or_small",
-              "required": true,
-              "reason": "small text (footnote/header): separate category",
+              "kind": "figure_label",
+              "required": false,
+              "reason": "small figure/diagram label (kept as artwork, not body prose)",
               "text_hash": "c96a2558cd77d22e",
               "chars": 12,
               "cjk": 0
@@ -7417,7 +7417,7 @@
               "cjk": 0
             }
           ],
-          "required_blocks": 14,
+          "required_blocks": 10,
           "body_blocks": 8
         },
         {
@@ -9766,7 +9766,7 @@
       "frozen_at": "2026-10-31T09:38:37+00:00"
     }
   ],
-  "annotation_revision": 2,
-  "annotation_rules": "metadata/reference/figure-label/footnote/furniture excluded from required coverage",
-  "reannotated_at": "2026-11-02T04:32:40+00:00"
+  "annotation_revision": 3,
+  "annotation_rules": "metadata/reference/figure-label/footnote/contained-formula-fragment/furniture excluded from required coverage",
+  "reannotated_at": "2026-12-28T11:44:41+00:00"
 }

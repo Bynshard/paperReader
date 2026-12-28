@@ -56,8 +56,83 @@ pub fn register(conn: &Connection) -> rusqlite::Result<()> {
                 Some("register scalar function han_bigrams".into()),
             ));
         }
+        let rc = ffi::sqlite3_create_function_v2(
+            conn.handle(),
+            b"has_token_prefix\0".as_ptr().cast(),
+            2,
+            ffi::SQLITE_UTF8 | ffi::SQLITE_DETERMINISTIC,
+            std::ptr::null_mut(),
+            Some(token_prefix_scalar),
+            None,
+            None,
+            None,
+        );
+        if rc != ffi::SQLITE_OK {
+            return Err(rusqlite::Error::SqliteFailure(
+                ffi::Error::new(rc),
+                Some("register scalar function has_token_prefix".into()),
+            ));
+        }
     }
     Ok(())
+}
+
+/// True when `prefix` starts a word token in `text`.  This mirrors the
+/// unicode61 token-prefix semantics used by `blocks_fts`, but avoids a
+/// per-paper FTS membership lookup for very broad 1–2 character queries.
+pub(crate) fn has_token_prefix(text: &str, prefix: &str) -> bool {
+    let prefix_lower: Vec<char> = prefix.chars().flat_map(char::to_lowercase).collect();
+    if prefix_lower.is_empty() { return false; }
+    let mut at_boundary = true;
+    for (index, character) in text.char_indices() {
+        if !character.is_alphanumeric() {
+            at_boundary = true;
+            continue;
+        }
+        if at_boundary {
+            let candidate = text[index..].chars().flat_map(char::to_lowercase);
+            if candidate.take(prefix_lower.len()).eq(prefix_lower.iter().copied()) {
+                return true;
+            }
+        }
+        at_boundary = false;
+    }
+    false
+}
+
+unsafe extern "C" fn token_prefix_scalar(
+    ctx: *mut ffi::sqlite3_context,
+    argc: i32,
+    argv: *mut *mut ffi::sqlite3_value,
+) {
+    if argc < 2 {
+        ffi::sqlite3_result_int(ctx, 0);
+        return;
+    }
+    let text_value = *argv;
+    let prefix_value = *argv.offset(1);
+    if text_value.is_null() || prefix_value.is_null()
+        || ffi::sqlite3_value_type(text_value) == ffi::SQLITE_NULL
+        || ffi::sqlite3_value_type(prefix_value) == ffi::SQLITE_NULL
+    {
+        ffi::sqlite3_result_int(ctx, 0);
+        return;
+    }
+    let text_ptr = ffi::sqlite3_value_text(text_value);
+    let prefix_ptr = ffi::sqlite3_value_text(prefix_value);
+    if text_ptr.is_null() || prefix_ptr.is_null() {
+        ffi::sqlite3_result_int(ctx, 0);
+        return;
+    }
+    let text_len = ffi::sqlite3_value_bytes(text_value).max(0) as usize;
+    let prefix_len = ffi::sqlite3_value_bytes(prefix_value).max(0) as usize;
+    let text = std::slice::from_raw_parts(text_ptr, text_len);
+    let prefix = std::slice::from_raw_parts(prefix_ptr, prefix_len);
+    let matched = match (std::str::from_utf8(text), std::str::from_utf8(prefix)) {
+        (Ok(text), Ok(prefix)) => has_token_prefix(text, prefix),
+        _ => false,
+    };
+    ffi::sqlite3_result_int(ctx, i32::from(matched));
 }
 
 /// `han_bigrams(text)` 的 C 实现：切分规则与 [`crate::cjk::han_bigrams`] 完全
@@ -108,11 +183,18 @@ pub fn initialize(conn: &Connection) -> Result<()> {
         conn.execute_batch(include_str!("../../moonlight/block_fts.sql"))?;
     }
     // External-content FTS indexes, maintained by triggers for *all* writers
-    // (including Zotero import). Rebuild only when creating an index.
-    for (index, table, fields) in [
-        ("papers_search", "papers", "title,authors,doi,arxiv,abstract"),
-        ("blocks_search", "blocks", "text"),
-        ("short_notes_search", "papers", "short_note"),
+    // (including Zotero import). Rebuild only when creating an index.  Pages,
+    // full notes and annotation quotes/comments are all searchable; the
+    // trigram copy handles >=3-character substrings (including Chinese) and
+    // the unicode61 copy covers 1–2 character Latin prefixes.
+    for (index, table, fields, tokenizer) in [
+        ("papers_search", "papers", "title,authors,doi,arxiv,abstract", "trigram"),
+        ("blocks_search", "blocks", "text", "trigram"),
+        ("short_notes_search", "papers", "short_note", "trigram"),
+        ("notes_search", "papers", "notes", "trigram"),
+        ("annotations_search", "annotations", "quote,comment", "trigram"),
+        ("notes_words_search", "papers", "notes", "unicode61"),
+        ("annotations_words_search", "annotations", "quote,comment", "unicode61"),
     ] {
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?)", [index], |r| r.get(0))?;
@@ -122,7 +204,7 @@ pub fn initialize(conn: &Connection) -> Result<()> {
         let old_values = columns.iter().map(|c| format!("old.{c}")).collect::<Vec<_>>().join(",");
         conn.execute_batch(&format!(r#"
             BEGIN;
-            CREATE VIRTUAL TABLE {index} USING fts5({fields},content='{table}',content_rowid='rowid',tokenize='trigram');
+            CREATE VIRTUAL TABLE {index} USING fts5({fields},content='{table}',content_rowid='rowid',tokenize='{tokenizer}');
             CREATE TRIGGER {index}_insert AFTER INSERT ON {table} BEGIN
                 INSERT INTO {index}(rowid,{fields}) VALUES(new.rowid,{new_values});
             END;
@@ -143,9 +225,15 @@ pub fn initialize(conn: &Connection) -> Result<()> {
 
 fn initialize_bigram(conn: &Connection) -> Result<()> {
     // 正文块：二字词正文命中（“蒸馏/量化/微调”）。
-    ensure_bigram_index(conn, "blocks_bigram", "blocks", "new.text", "b.text", "text")?;
-    // 论文元数据：二字词标题/作者/速记命中，不再整表 LIKE。
-    ensure_bigram_index(conn, "papers_bigram", "papers", PAPER_BIGRAM_NEW, PAPER_BIGRAM_ROW, "title,authors,doi,short_note")?;
+    ensure_bigram_index(conn, "blocks_bigram", "blocks", "new.text", "b.text", "text", None)?;
+    // 论文元数据（含整篇笔记）：二字词标题/作者/速记/笔记命中，不再整表 LIKE。
+    ensure_bigram_index(conn, "papers_bigram", "papers", PAPER_BIGRAM_NEW, PAPER_BIGRAM_ROW,
+        "title,authors,doi,short_note,notes", Some("papers_bigram_notes_v1"))?;
+    // 批注引文与评论：二字词中文命中同样走二元组索引。
+    ensure_bigram_index(conn, "annotations_bigram", "annotations",
+        "new.quote||' '||coalesce(new.comment,'')",
+        "b.quote||' '||coalesce(b.comment,'')",
+        "quote,comment", Some("annotations_bigram_v1"))?;
     Ok(())
 }
 
@@ -168,6 +256,7 @@ fn ensure_bigram_index(
     new_text: &str,
     row_text: &str,
     watched_columns: &str,
+    rebuild_marker: Option<&str>,
 ) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS search_backfills(index_name TEXT PRIMARY KEY)")?;
@@ -175,7 +264,14 @@ fn ensure_bigram_index(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?)", [format!("{index}_src")], |row| row.get(0),
     )?;
     let first_backfill = tx.execute("INSERT OR IGNORE INTO search_backfills VALUES(?)", [index])? != 0;
-    let backfill = first_backfill || !has_content;
+    // A watched-column expression can gain new fields (notes for papers_bigram
+    // and the new annotations_bigram).  A one-time marker recomputes every
+    // existing row once, so upgraded libraries search the new fields too.
+    let expression_changed = match rebuild_marker {
+        Some(name) => tx.execute("INSERT OR IGNORE INTO search_backfills VALUES(?)", [name])? != 0,
+        None => false,
+    };
+    let backfill = first_backfill || !has_content || expression_changed;
     let insert_rows = bigrams_insert_statement(index, new_text);
     tx.execute_batch(&format!(r#"
         CREATE TABLE IF NOT EXISTS {index}_src(rowid INTEGER PRIMARY KEY, bigrams TEXT NOT NULL);
@@ -208,6 +304,7 @@ fn ensure_bigram_index(
         END;
     "#))?;
     if backfill {
+        if expression_changed { tx.execute(&format!("DELETE FROM {index}_src"), [])?; }
         tx.execute_batch(&bigrams_backfill_statement(index, table, row_text))?;
     }
     // 内容表与 FTS 索引必须一一对应。手动改动、异常退出或旧版本残留都会
@@ -243,9 +340,9 @@ fn bigrams_backfill_statement(index: &str, table: &str, row_text: &str) -> Strin
 }
 
 const PAPER_BIGRAM_NEW: &str =
-    "new.title||' '||coalesce(new.authors,'')||' '||coalesce(new.doi,'')||' '||coalesce(new.short_note,'')";
+    "new.title||' '||coalesce(new.authors,'')||' '||coalesce(new.doi,'')||' '||coalesce(new.short_note,'')||' '||coalesce(new.notes,'')";
 const PAPER_BIGRAM_ROW: &str =
-    "b.title||' '||coalesce(b.authors,'')||' '||coalesce(b.doi,'')||' '||coalesce(b.short_note,'')";
+    "b.title||' '||coalesce(b.authors,'')||' '||coalesce(b.doi,'')||' '||coalesce(b.short_note,'')||' '||coalesce(b.notes,'')";
 
 /// 一次检索把若干索引源 UNION 成一个 `papers.rowid` 集合的 CTE 主体。
 ///
@@ -260,6 +357,7 @@ enum BodySearch<'a> {
     Index,
     Frequent,
     DenseText(&'a str, String),
+    TokenPrefix,
 }
 
 // Every original attachment can match. Only the newest translation of each
@@ -288,8 +386,12 @@ fn match_sql_with_body_plan(query: &str, plan: BodySearch<'_>) -> (String, Vec<S
     if query.chars().count() >= 3 {
         // Trigram 子串检索：标题/作者/摘要、正文、速记、标签。
         let (body_sql, body_arg) = match plan {
+            // Dense text searches test the first matching block of each paper.
+            // Joining the searchable-version set as a derived table avoids
+            // re-evaluating the nested newest-translation lookup for every
+            // block; the old IN-subquery plan took ~8s on 10k papers.
             BodySearch::DenseText(text, pattern) => (
-                format!("SELECT p.rowid FROM papers p WHERE EXISTS (SELECT 1 FROM blocks b WHERE b.paper_id=p.id AND {text} LIKE ? ESCAPE '\\' AND b.version_id IN (SELECT v.id FROM versions v WHERE {SEARCHABLE_VERSION}))"),
+                format!("SELECT p.rowid FROM papers p WHERE EXISTS (SELECT 1 FROM blocks b JOIN (SELECT v.id AS id FROM versions v WHERE {SEARCHABLE_VERSION}) sv ON sv.id=b.version_id WHERE b.paper_id=p.id AND {text} LIKE ? ESCAPE '\\')"),
                 pattern,
             ),
             _ => (indexed_body_match("blocks_search", matches!(plan, BodySearch::Frequent)), quoted.clone()),
@@ -298,10 +400,15 @@ fn match_sql_with_body_plan(query: &str, plan: BodySearch<'_>) -> (String, Vec<S
             SELECT rowid FROM papers_search WHERE papers_search MATCH ?
             UNION {body_sql}
             UNION SELECT rowid FROM short_notes_search WHERE short_notes_search MATCH ?
+            UNION SELECT rowid FROM notes_search WHERE notes_search MATCH ?
+            UNION SELECT p.rowid FROM annotations a JOIN papers p ON p.id=a.paper_id
+                  WHERE a.rowid IN (SELECT rowid FROM annotations_search WHERE annotations_search MATCH ?)
             UNION {tag_sql}"#);
         (sql, vec![
             SqlValue::Text(quoted.clone()),
             SqlValue::Text(body_arg),
+            SqlValue::Text(quoted.clone()),
+            SqlValue::Text(quoted.clone()),
             SqlValue::Text(quoted),
             SqlValue::Text(tag_like),
         ])
@@ -315,26 +422,41 @@ fn match_sql_with_body_plan(query: &str, plan: BodySearch<'_>) -> (String, Vec<S
             SELECT rowid FROM papers_bigram WHERE papers_bigram MATCH ?
             UNION {tag_sql}
             UNION {bigrams}
-            UNION {words}"#);
+            UNION {words}
+            UNION SELECT p.rowid FROM annotations a JOIN papers p ON p.id=a.paper_id
+                  WHERE a.rowid IN (SELECT rowid FROM annotations_bigram WHERE annotations_bigram MATCH ?)
+            UNION SELECT p.rowid FROM annotations a JOIN papers p ON p.id=a.paper_id
+                  WHERE a.rowid IN (SELECT rowid FROM annotations_words_search WHERE annotations_words_search MATCH ?)"#);
         let gram = SqlValue::Text(cjk::fts_phrase(pair));
-        (sql, vec![gram.clone(), SqlValue::Text(tag_like), gram, SqlValue::Text(prefix)])
+        (sql, vec![gram.clone(), SqlValue::Text(tag_like.clone()), gram.clone(), SqlValue::Text(prefix.clone()),
+            gram, SqlValue::Text(prefix)])
     } else {
         // 1~2 个拉丁字符（“RL/LM”）或单个汉字：元数据按 LIKE（很少这么查），
         // 正文走 unicode61 词前缀索引。
         let literal = query.replace('!', "!!").replace('%', "!%").replace('_', "!_");
         let like = format!("%{literal}%");
         let prefix = format!("{quoted}*");
-        let body_sql = indexed_body_match("blocks_fts", matches!(plan, BodySearch::Frequent));
+        let (body_sql, body_arg) = if matches!(plan, BodySearch::TokenPrefix) {
+            (format!("SELECT p.rowid FROM papers p WHERE EXISTS (SELECT 1 FROM blocks b JOIN (SELECT v.id AS id FROM versions v WHERE {SEARCHABLE_VERSION}) sv ON sv.id=b.version_id WHERE b.paper_id=p.id AND has_token_prefix(b.text, ?))"), SqlValue::Text(query.to_string()))
+        } else {
+            (indexed_body_match("blocks_fts", matches!(plan, BodySearch::Frequent)), SqlValue::Text(prefix.clone()))
+        };
         let sql = format!(r#"
-            SELECT rowid FROM papers WHERE title LIKE ? ESCAPE '!' OR authors LIKE ? ESCAPE '!' OR doi LIKE ? ESCAPE '!' OR short_note LIKE ? ESCAPE '!'
+            SELECT rowid FROM papers WHERE title LIKE ? ESCAPE '!' OR authors LIKE ? ESCAPE '!' OR doi LIKE ? ESCAPE '!' OR short_note LIKE ? ESCAPE '!' OR notes LIKE ? ESCAPE '!'
             UNION {tag_sql}
-            UNION {body_sql}"#);
+            UNION {body_sql}
+            UNION SELECT rowid FROM notes_words_search WHERE notes_words_search MATCH ?
+            UNION SELECT p.rowid FROM annotations a JOIN papers p ON p.id=a.paper_id
+                  WHERE a.rowid IN (SELECT rowid FROM annotations_words_search WHERE annotations_words_search MATCH ?)"#);
         (sql, vec![
+            SqlValue::Text(like.clone()),
             SqlValue::Text(like.clone()),
             SqlValue::Text(like.clone()),
             SqlValue::Text(like.clone()),
             SqlValue::Text(like),
             SqlValue::Text(tag_like),
+            body_arg,
+            SqlValue::Text(prefix.clone()),
             SqlValue::Text(prefix),
         ])
     }
@@ -426,13 +548,20 @@ fn list_page_in_snapshot(conn: &Connection, p: &Value) -> Result<Value> {
             let (mut body, mut args) = match_sql(&query);
             let trigram = query.chars().count() >= 3;
             if trigram || cjk::han_query(&query).is_none() {
-                let (index, term) = if trigram { ("blocks_search", &args[1]) }
-                    else { ("blocks_fts", args.last().unwrap()) };
+                let quoted = format!("\"{}\"", query.replace('"', "\"\""));
+                let term = if trigram { quoted } else { format!("{quoted}*") };
+                let index = if trigram { "blocks_search" } else { "blocks_fts" };
                 let broad: bool = conn.query_row(
                     &format!("SELECT count(*)=8192 FROM (SELECT rowid FROM {index} WHERE {index} MATCH ? LIMIT 8192)"),
-                    [term], |row| row.get(0))?;
+                    [&term], |row| row.get(0))?;
                 if broad {
-                    let plan = if trigram { dense_ascii_body_match(conn, &query)? } else { None };
+                    let plan = if trigram {
+                        dense_ascii_body_match(conn, &query)?
+                    } else if query.chars().all(char::is_alphanumeric) {
+                        Some(BodySearch::TokenPrefix)
+                    } else {
+                        None
+                    };
                     (body, args) = match_sql_with_body_plan(&query, plan.unwrap_or(BodySearch::Frequent));
                 }
             }
@@ -508,7 +637,7 @@ fn list_page_in_snapshot(conn: &Connection, p: &Value) -> Result<Value> {
             // LIB-02: every attachment/source version participates, so a hit that
             // exists only in a supplementary PDF still returns a snippet + jump
             // target instead of an empty card.
-            let body = format!("SELECT b.page,b.text,b.version_id FROM blocks b JOIN versions v ON v.id=b.version_id WHERE b.paper_id=?1 AND {SEARCHABLE_VERSION}");
+            let body = format!("SELECT b.page,b.text,b.version_id,b.kind FROM blocks b JOIN versions v ON v.id=b.version_id WHERE b.paper_id=?1 AND {SEARCHABLE_VERSION}");
             let order = " ORDER BY CASE v.kind WHEN 'source' THEN 0 ELSE 1 END,b.page,b.block_index LIMIT 1";
             let mut exact_stmt = conn.prepare(&format!("{body} AND b.text LIKE ?2 ESCAPE '\\'{order}"))?;
             let mut token_stmt = if tokens.len() > 1 {
@@ -521,26 +650,96 @@ fn list_page_in_snapshot(conn: &Connection, p: &Value) -> Result<Value> {
             } else {
                 None
             };
+            let mut meta_stmt = conn.prepare("SELECT title,authors,doi,arxiv,abstract,short_note,notes FROM papers WHERE id=?")?;
+            let mut annotation_stmt = conn.prepare("SELECT id,page,quote,comment,version_id FROM annotations WHERE paper_id=? ORDER BY page,created_at LIMIT 500")?;
             for item in items.iter_mut() {
                 let paper_id = item["id"].as_str().unwrap().to_string();
-                let exact = exact_stmt.query_row(params![&paper_id, &pattern], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,Option<String>>(2)?))).optional()?;
+                let exact = exact_stmt.query_row(params![&paper_id, &pattern], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,Option<String>>(2)?, r.get::<_,String>(3)?))).optional()?;
                 let (hit, needle) = match (exact, token_stmt.as_mut()) {
                     (Some(hit), _) => (Some(hit), query.as_str()),
                     (None, Some(stmt)) => {
                         let mut args: Vec<SqlValue> = vec![SqlValue::Text(paper_id.clone())];
                         args.extend(tokens.iter().map(|token| SqlValue::Text(format!("%{}%", like_escape(token)))));
-                        let hit = stmt.query_row(params_from_iter(args.iter()), |r| Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,Option<String>>(2)?))).optional()?;
+                        let hit = stmt.query_row(params_from_iter(args.iter()), |r| Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,Option<String>>(2)?, r.get::<_,String>(3)?))).optional()?;
                         (hit, tokens[0].as_str())
                     }
                     (None, None) => (None, query.as_str()),
                 };
-                if let Some((page,text,version_id)) = hit {
+                if let Some((page,text,version_id,kind)) = hit {
+                    let source = if kind == "ocr" { "ocr" } else { "body" };
+                    item["match_source"] = json!(source);
                     item["match_snippet"] = json!({
                         "page": page,
                         "text": snippet_around(&text, needle, 80),
                         "version_id": version_id,
+                        "source": source,
                     });
+                    continue;
                 }
+                // No body hit (for example a note, annotation, title or tag
+                // match): report exactly where the paper matched instead of
+                // leaving the result looking like an unexplained filter hit.
+                let mut annotation_hit: Option<(i64, String, Option<String>)> = None;
+                if let Ok(rows) = annotation_stmt.query_map([&paper_id], |r| Ok((
+                    r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?,
+                ))) {
+                    for row in rows.flatten() {
+                        let (_id, page, quote, comment, version_id) = row;
+                        let combined = format!("{quote} {comment}");
+                        if text_matches(&combined, &query, &tokens) {
+                            annotation_hit = Some((page, combined, version_id));
+                            break;
+                        }
+                    }
+                }
+                if let Some((page, text, version_id)) = annotation_hit {
+                    item["match_source"] = json!("annotation");
+                    item["match_snippet"] = json!({
+                        "page": page,
+                        "text": snippet_around(&text, &query, 80),
+                        "version_id": version_id,
+                        "source": "annotation",
+                    });
+                    continue;
+                }
+                let meta: Option<(String, String, Option<String>, Option<String>, Option<String>, String, String)> =
+                    meta_stmt.query_row([&paper_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))).optional()?;
+                let mut matched: Option<(&str, String)> = None;
+                if let Some((title, authors, doi, arxiv, abstract_text, short_note, notes)) = &meta {
+                    for (source, value) in [
+                        ("notes", notes.as_str()),
+                        ("title", title.as_str()),
+                        ("metadata", authors.as_str()),
+                        ("metadata", doi.as_deref().unwrap_or("")),
+                        ("metadata", arxiv.as_deref().unwrap_or("")),
+                        ("metadata", abstract_text.as_deref().unwrap_or("")),
+                        ("short_note", short_note.as_str()),
+                    ] {
+                        if !value.is_empty() && text_matches(value, &query, &tokens) {
+                            matched = Some((source, value.to_string()));
+                            break;
+                        }
+                    }
+                }
+                if matched.is_none() {
+                    if let Some(tags) = item["tags"].as_array() {
+                        if let Some(tag) = tags.iter().find_map(|tag| {
+                            let name = tag["name"].as_str().unwrap_or("");
+                            text_matches(name, &query, &tokens).then(|| name.to_string())
+                        }) {
+                            matched = Some(("tag", tag));
+                        }
+                    }
+                }
+                let (source, text) = matched.unwrap_or_else(|| ("metadata", item["title"].as_str().unwrap_or("").to_string()));
+                item["match_source"] = json!(source);
+                item["match_snippet"] = json!({
+                    "page": Value::Null,
+                    "text": snippet_around(&text, &query, 80),
+                    "version_id": Value::Null,
+                    "source": source,
+                });
             }
         }
     }
@@ -550,6 +749,17 @@ fn list_page_in_snapshot(conn: &Connection, p: &Value) -> Result<Value> {
 /// Escape LIKE wildcards so a query containing `%` or `_` stays literal.
 fn like_escape(query: &str) -> String {
     query.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+/// True when the query phrase (or every whitespace/CJK token, mirroring the
+/// body snippet fallback) occurs in a metadata/note/annotation field.
+fn text_matches(text: &str, query: &str, tokens: &[String]) -> bool {
+    let haystack = text.to_lowercase();
+    let needle = query.trim().to_lowercase();
+    if !needle.is_empty() && haystack.contains(&needle) {
+        return true;
+    }
+    tokens.len() > 1 && tokens.iter().all(|token| haystack.contains(&token.to_lowercase()))
 }
 
 /// Split a query for the snippet fallback: whitespace separates words, and a
@@ -930,6 +1140,18 @@ mod tests {
         assert_eq!(f.page(json!({"query":"知识蒸"}))["total"],2);
     }
     #[test]
+    fn token_prefix_helper_requires_a_word_start_and_folds_case() {
+        assert!(has_token_prefix("We train with RL and PPO.", "rl"));
+        assert!(has_token_prefix("attention is all you need", "AT"));
+        assert!(has_token_prefix("x (lm) y", "LM"));
+        assert!(!has_token_prefix("world model", "rl"));
+        assert!(!has_token_prefix("attention", "tt"));
+        assert!(!has_token_prefix("", "a"));
+        assert!(!has_token_prefix("abc", ""));
+        assert!(has_token_prefix("中文注意力", "中"));
+    }
+
+    #[test]
     fn two_letter_acronym_matches_body_text() {
         let f=Fixture::empty();
         {
@@ -1174,6 +1396,94 @@ mod tests {
             assert!(!plan.contains("TEMP B-TREE"),"{plan}");
         }
     }
+    #[test]
+    fn full_notes_and_annotations_are_searchable_with_hit_sources() {
+        let f = Fixture::empty();
+        let conn = f.lib().conn();
+        insert_paper(&conn, "n1", "Ordinary Title");
+        conn.execute("UPDATE papers SET notes='Long note with uniquenoteonly phrase 实验设计细节' WHERE id='n1'", []).unwrap();
+        insert_paper(&conn, "n2", "Annotation Paper");
+        insert_block(&conn, "n2", 2, 0, "Body contains uniquebodyonly phrase");
+        conn.execute("INSERT INTO annotations(id,paper_id,version_kind,version_id,page,rects,quote,color,comment,created_at,updated_at) VALUES('ann1','n2','source','n2-v',2,'[]','quote with uniqueannotationonly phrase and QL','yellow','comment with 量化 analysis',0,0)", []).unwrap();
+        insert_paper(&conn, "n3", "Tag Paper");
+        conn.execute("INSERT INTO tags(id,name) VALUES('tag-unique','uniquetagonly')", []).unwrap();
+        conn.execute("INSERT INTO paper_tags(paper_id,tag_id) VALUES('n3','tag-unique')", []).unwrap();
+        insert_paper(&conn, "n4", "OCR Paper");
+        conn.execute("INSERT INTO blocks(id,paper_id,version_id,page,block_index,kind,bbox,text) VALUES('ocr1','n4','n4-v',0,0,'ocr','[]','Scanned text with uniqueocrneedle')", []).unwrap();
+        insert_paper(&conn, "n5", "Short Note Paper");
+        conn.execute("UPDATE papers SET short_note='uniqueshortnoteonly summary' WHERE id='n5'", []).unwrap();
+        drop(conn);
+
+        let notes = f.page(json!({"query":"uniquenoteonly"}));
+        assert_eq!(notes["total"], 1);
+        assert_eq!(notes["items"][0]["match_source"], "notes");
+        assert_eq!(notes["items"][0]["match_snippet"]["source"], "notes");
+        assert!(notes["items"][0]["match_snippet"]["page"].is_null());
+        assert!(notes["items"][0]["match_snippet"]["text"].as_str().unwrap().contains("uniquenoteonly"));
+
+        // Chinese two-character query in notes uses the bigram index too.
+        let note_cn = f.page(json!({"query":"实验设计"}));
+        assert_eq!(note_cn["total"], 1);
+        assert_eq!(note_cn["items"][0]["match_source"], "notes");
+
+        let annotation = f.page(json!({"query":"uniqueannotationonly"}));
+        assert_eq!(annotation["total"], 1);
+        assert_eq!(annotation["items"][0]["match_source"], "annotation");
+        assert_eq!(annotation["items"][0]["match_snippet"]["page"], 2);
+        assert_eq!(annotation["items"][0]["match_snippet"]["version_id"], "n2-v");
+        let annotation_comment = f.page(json!({"query":"量化"}));
+        assert_eq!(annotation_comment["total"], 1);
+        assert_eq!(annotation_comment["items"][0]["match_source"], "annotation");
+        // Short Latin acronym + short query in an annotation stays indexed.
+        let acronym = f.page(json!({"query":"QL"}));
+        assert_eq!(acronym["total"], 1);
+        assert_eq!(acronym["items"][0]["match_source"], "annotation");
+
+        let body = f.page(json!({"query":"uniquebodyonly"}));
+        assert_eq!(body["items"][0]["match_source"], "body");
+        let ocr = f.page(json!({"query":"uniqueocrneedle"}));
+        assert_eq!(ocr["total"], 1);
+        assert_eq!(ocr["items"][0]["match_source"], "ocr");
+        let tag = f.page(json!({"query":"uniquetagonly"}));
+        assert_eq!(tag["total"], 1);
+        assert_eq!(tag["items"][0]["match_source"], "tag");
+        let short = f.page(json!({"query":"uniqueshortnoteonly"}));
+        assert_eq!(short["total"], 1);
+        assert_eq!(short["items"][0]["match_source"], "short_note");
+        let title = f.page(json!({"query":"Ordinary Title"}));
+        assert_eq!(title["total"], 1);
+        assert_eq!(title["items"][0]["match_source"], "title");
+
+        // Updates and cascades remove stale note/annotation hits.
+        f.lib().update_paper("n1", &json!({"notes":"replacement only"})).unwrap();
+        assert_eq!(f.page(json!({"query":"uniquenoteonly"}))["total"], 0);
+        assert_eq!(f.page(json!({"query":"replacement"}))["total"], 1);
+        let ann = f.lib().list_annotations("n2").unwrap();
+        f.lib().update_annotation(ann[0]["id"].as_str().unwrap(), &json!({"comment":"clean comment"})).unwrap();
+        assert_eq!(f.page(json!({"query":"量化"}))["total"], 0);
+        f.lib().trash("n2").unwrap();
+        f.lib().purge("n2").unwrap();
+        assert_eq!(f.page(json!({"query":"uniqueannotationonly"}))["total"], 0);
+        assert_eq!(f.page(json!({"query":"uniquebodyonly"}))["total"], 0);
+    }
+
+    #[test]
+    fn papers_bigram_backfills_notes_for_existing_libraries() {
+        let f = Fixture::empty();
+        {
+            let conn = f.lib().conn();
+            insert_paper(&conn, "legacy", "Legacy");
+            conn.execute("UPDATE papers SET notes='旧库中的量化实验' WHERE id='legacy'", []).unwrap();
+            // Simulate a library created before notes joined papers_bigram.
+            conn.execute("DELETE FROM papers_bigram_src", []).unwrap();
+            conn.execute("DELETE FROM search_backfills WHERE index_name IN ('papers_bigram','papers_bigram_notes_v1')", []).unwrap();
+            initialize(&conn).unwrap();
+        }
+        let page = f.page(json!({"query":"量化"}));
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["items"][0]["match_source"], "notes");
+    }
+
     #[test]
     fn query_matches_are_joined_inside_sqlite_without_a_temp_id_handoff() {
         let f=Fixture::new(30);

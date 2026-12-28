@@ -102,10 +102,26 @@ BabelDOC 0.6.2 使用 **AGPL-3.0**。包内 `THIRD_PARTY_NOTICES.txt` 与
 CPython（PSF-2.0）、MSVC 运行库与各 Python wheel 的许可证文件均保留在
 `site-packages/*.dist-info/licenses/`。
 
+## 本地补丁：保留公式/引用占位符
+
+BabelDOC 0.6.2 会把行内公式、引用编号等提取成 `{vN}` / `<style id='N'>` 占位符交给模型。
+真实复测中模型静默遗漏了 Attention Is All You Need 第 7 页的引用占位符 `{v7}`（`[18]`），
+而 LLM-only 翻译路径没有校验占位符完整性，导致正文引用丢失。仓库内
+`scripts/babeldoc/apply_placeholder_patch.py` 对固定版本 0.6.2 做最小补丁：
+
+- 在翻译提示中明确要求每个占位符在对应输出中恰好出现一次，数字/标识符中的十进制点和
+  arXiv/DOI 标识符保持 ASCII 原样（不把数字中的 `.` 改成 `。`）；
+- 校验公式与富文本占位符及关键十进制数字/标识符，缺失/重复/被改写时带纠正提示重试；
+- 占位符重试仍失败时做确定性占位符恢复并在日志中告警，而不是静默丢弃。
+
+Linux 复测运行时与 `scripts/prepare_babeldoc.py` 在安装固定依赖闭包后都会应用此补丁；
+补丁幂等（已打补丁的文件不会重复修改）。完整 unified diff 记录在
+`scripts/babeldoc/patches/0001-preserve-placeholders.patch`。
+
 ## 维护
 
 - 升级 BabelDOC：更新 `requirements-win-py313.txt`、`prepare_babeldoc.py` 中的
-  `BABELDOC_VERSION`，重新生成依赖闭包；确认 CLI 参数（`--openai*`、`--no-dual` 等）
+  `BABELDOC_VERSION`，重新生成依赖闭包并确认占位符补丁仍适用（或上游已修复）；确认 CLI 参数（`--openai*`、`--no-dual` 等）
   仍兼容后再发布。
 - 升级 Python：同时更新 `PYTHON_VERSION`、URL 与 SHA-256，并保证依赖轮子有对应
   cp3xx-win_amd64 版本。

@@ -8,6 +8,8 @@ const {
   parseIdentifier,
   resolveArxiv,
   resolveDoi,
+  resolveOpenReview,
+  resolveWebPage,
   pdfMatchesMetadata,
   downloadArxivPdf,
   downloadPdfUrl,
@@ -17,6 +19,31 @@ const {
 
 const ARXIV_TITLE = 'Distilling Long Context Models for Efficient Retrieval';
 const ARXIV_ABSTRACT = 'We study & measure retrieval quality.';
+
+test('traces the arXiv metadata timeout without capturing the response body', async () => {
+  const diagnostics = [];
+  await assert.rejects(resolveArxiv('2505.11329', {
+    timeoutMs: 10,
+    fetchImpl: async () => new Promise(() => {}),
+    trace: line => diagnostics.push(line),
+  }), /arXiv 元数据超时/);
+  assert.deepEqual(diagnostics, [
+    'arXiv 元数据 · 读取时限 10 ms',
+    'arXiv 元数据 · GET https://export.arxiv.org/api/query?id_list=2505.11329',
+    'arXiv 元数据 · 达到读取时限',
+  ]);
+});
+
+test('publisher diagnostics omit signed request paths and query strings', async () => {
+  const diagnostics = [];
+  await assert.rejects(downloadPdfUrl('https://publisher.example/private/token?signature=secret', os.tmpdir(), {
+    fetchImpl: async () => new Response(null, { status: 403 }),
+    trace: line => diagnostics.push(line),
+  }), /HTTP 403/);
+  assert.ok(diagnostics.includes('PDF 下载 · GET https://publisher.example'));
+  assert.ok(diagnostics.includes('PDF 下载 · HTTP 403'));
+  assert.doesNotMatch(diagnostics.join('\n'), /private|token|signature|secret/);
+});
 
 const ATOM = `<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
@@ -199,6 +226,73 @@ test('parseIdentifier accepts DOIs and doi.org links', () => {
     ['https://doi.org/10.1002%2Fadv.202400001', { kind: 'doi', id: '10.1002/adv.202400001' }],
   ];
   for (const [input, expected] of cases) assert.deepEqual(parseIdentifier(input), expected, input);
+});
+
+test('parseIdentifier accepts OpenReview forum and PDF links', () => {
+  const expected = { kind: 'openreview', id: 'LuYFpySWA2' };
+  assert.deepEqual(parseIdentifier('https://openreview.net/forum?id=LuYFpySWA2'), expected);
+  assert.deepEqual(parseIdentifier('https://openreview.net/pdf?id=LuYFpySWA2'), expected);
+  assert.deepEqual(parseIdentifier('openreview.net/forum?id=LuYFpySWA2'), expected);
+  assert.throws(() => parseIdentifier('https://openreview.net/forum?id=bad'), /note id/);
+});
+
+test('resolveOpenReview parses note content and provides the canonical PDF', async () => {
+  const response = { notes: [{ id: 'LuYFpySWA2', content: {
+    title: { value: 'A reviewable paper' }, authors: { value: ['Alice', 'Bob'] },
+    abstract: { value: 'An abstract.' }, venue: { value: 'NeurIPS 2024' }, year: { value: 2024 },
+    pdf: { value: '/pdf?id=LuYFpySWA2' }, doi: { value: '10.1000/example' },
+  } }] };
+  const meta = await resolveOpenReview('LuYFpySWA2', {
+    fetchImpl: async (url) => {
+      assert.equal(url, 'https://api2.openreview.net/notes?id=LuYFpySWA2');
+      return jsonResponse(response);
+    },
+  });
+  assert.equal(meta.title, 'A reviewable paper');
+  assert.deepEqual(meta.authors, ['Alice', 'Bob']);
+  assert.equal(meta.year, 2024);
+  assert.equal(meta.venue, 'NeurIPS 2024');
+  assert.equal(meta.doi, '10.1000/example');
+  assert.equal(meta.pdfUrl, 'https://openreview.net/pdf?id=LuYFpySWA2');
+  assert.equal(meta.source, 'openreview');
+});
+
+test('common academic URLs resolve embedded metadata and an open PDF link', async () => {
+  assert.deepEqual(parseIdentifier('https://pubmed.ncbi.nlm.nih.gov/12345678/'), {
+    kind: 'web', id: 'https://pubmed.ncbi.nlm.nih.gov/12345678/', url: 'https://pubmed.ncbi.nlm.nih.gov/12345678/',
+  });
+  const html = `<!doctype html><html><head>
+    <title>Example article | IEEE Xplore</title>
+    <meta name="citation_title" content="A Robust Paper">
+    <meta name="citation_author" content="Alice Zhang"><meta name="citation_author" content="Bob Martin">
+    <meta name="citation_doi" content="10.1000/example.1"><meta name="citation_publication_date" content="2025-01-01">
+    <meta name="citation_conference_title" content="Example Conference"><meta name="citation_abstract" content="An abstract.">
+    <meta name="citation_pdf_url" content="https://ieeexplore.ieee.org/stamp/stamp.jsp?arnumber=1">
+  </head></html>`;
+  const meta = await resolveWebPage('https://ieeexplore.ieee.org/document/1', {
+    fetchImpl: async () => textResponse(html, { contentType: 'text/html' }),
+  });
+  assert.equal(meta.title, 'A Robust Paper');
+  assert.deepEqual(meta.authors, ['Alice Zhang', 'Bob Martin']);
+  assert.equal(meta.doi, '10.1000/example.1');
+  assert.equal(meta.year, 2025);
+  assert.equal(meta.venue, 'Example Conference');
+  assert.equal(meta.pdfUrl, 'https://ieeexplore.ieee.org/stamp/stamp.jsp?arnumber=1');
+});
+
+test('USENIX conference pages are accepted as common academic URLs', async () => {
+  const page = 'https://www.usenix.org/conference/atc24/presentation/gao-bin-cost';
+  assert.deepEqual(parseIdentifier(page), { kind: 'web', id: page, url: page });
+  const html = `<meta name="citation_title" content="{Cost-Efficient} LLM Serving">
+    <meta name="citation_author" content="Bin Gao"><meta name="citation_author" content="Zhuomin He">
+    <meta name="citation_conference_title" content="2024 USENIX Annual Technical Conference (USENIX ATC 24)">
+    <meta name="citation_publication_date" content="2024">
+    <meta name="citation_pdf_url" content="https://www.usenix.org/system/files/atc24-gao-bin-cost.pdf">`;
+  const meta = await resolveWebPage(page, { fetchImpl: async () => textResponse(html, { contentType: 'text/html' }) });
+  assert.equal(meta.title, '{Cost-Efficient} LLM Serving');
+  assert.deepEqual(meta.authors, ['Bin Gao', 'Zhuomin He']);
+  assert.equal(meta.venue, '2024 USENIX Annual Technical Conference (USENIX ATC 24)');
+  assert.equal(meta.pdfUrl, 'https://www.usenix.org/system/files/atc24-gao-bin-cost.pdf');
 });
 
 test('parseIdentifier rejects empty, unknown and over-long input', () => {
@@ -409,6 +503,123 @@ test('downloadArxivPdf enforces the 80MB size cap and readable HTTP errors', asy
   );
 });
 
+// ---- redirect / SSRF policy ---------------------------------------------
+
+/** Fake fetch that emulates the platform's two redirect modes for one hop. */
+function redirectingFetch(first, location, body) {
+  const hops = [];
+  const fetchImpl = async (url, init = {}) => {
+    const target = String(url);
+    hops.push({ url: target, redirect: init.redirect });
+    if (target !== first && target !== location) throw new Error(`unexpected fetch: ${target}`);
+    if (target === first) {
+      if (init.redirect === 'manual') {
+        return { ok: false, status: 302, headers: headerMap({ location }), async text() { return ''; } };
+      }
+      // `redirect:'follow'` means the platform performs the next request itself.
+      hops.push({ url: location, redirect: init.redirect });
+    }
+    return binaryResponse(body);
+  };
+  return { fetchImpl, hops };
+}
+
+test('PDF download validates every redirect hop instead of letting the platform follow it', async (t) => {
+  const dir = await tempDir(t);
+  const pdf = Buffer.from('%PDF-1.7\n% private hop\n');
+  const first = 'https://publisher.example/paper.pdf';
+  const targets = [
+    ['http://127.0.0.1:8765/x.pdf', /只支持 https/],
+    ['https://127.0.0.1/x.pdf', /本机或内网/],
+    ['http://169.254.169.254/latest/meta-data/x.pdf', /只支持 https/],
+    ['https://169.254.169.254/latest/meta-data/x.pdf', /本机或内网/],
+    ['http://publisher.example/plain.pdf', /只支持 https/],
+    ['https://10.0.0.5/x.pdf', /本机或内网/],
+    ['https://192.168.1.9/x.pdf', /本机或内网/],
+    ['https://172.20.0.1/x.pdf', /本机或内网/],
+    ['https://[::1]/x.pdf', /本机或内网/],
+    ['https://user:pw@publisher.example/paper.pdf', /账号信息/],
+  ];
+  for (const [location, error] of targets) {
+    const { fetchImpl, hops } = redirectingFetch(first, location, pdf);
+    await assert.rejects(downloadPdfUrl(first, dir, { fetchImpl }), error, `跳转到 ${location} 必须被拒绝`);
+    assert.deepEqual(hops.map((hop) => hop.url), [first], `不得向 ${location} 发起请求`);
+    assert.equal(hops[0].redirect, 'manual', '跳转必须由主进程逐跳校验');
+  }
+});
+
+test('PDF download still follows a public https redirect and refuses redirect loops', async (t) => {
+  const dir = await tempDir(t);
+  const pdf = Buffer.from('%PDF-1.7\n% cdn body\n');
+  const first = 'https://publisher.example/paper.pdf';
+  const cdn = 'https://cdn.example/paper.pdf';
+  const redirecting = redirectingFetch(first, cdn, pdf);
+  const file = await downloadPdfUrl(first, dir, { fetchImpl: redirecting.fetchImpl });
+  assert.deepEqual(await fsp.readFile(file), pdf);
+  assert.deepEqual(redirecting.hops.map((hop) => hop.url), [first, cdn]);
+  assert.deepEqual(redirecting.hops.map((hop) => hop.redirect), ['manual', 'manual']);
+
+  const loop = async (url) => ({ ok: false, status: 307, headers: headerMap({ location: String(url) }), async text() { return ''; } });
+  await assert.rejects(downloadPdfUrl(first, dir, { fetchImpl: loop }), /跳转次数过多/);
+  const relative = async (url) => ({ ok: false, status: 302, headers: headerMap({ location: '/moved.pdf' }), async text() { return ''; } });
+  await assert.rejects(downloadPdfUrl(first, dir, { fetchImpl: relative }), /跳转次数过多/);
+});
+
+test('PDF download refuses a loopback or private target outright', async (t) => {
+  const dir = await tempDir(t);
+  const never = async () => { throw new Error('must not fetch'); };
+  for (const url of [
+    'https://127.0.0.1/x.pdf',
+    'https://127.9.9.9/x.pdf',
+    'https://169.254.169.254/latest/meta-data/x.pdf',
+    'https://10.1.2.3/x.pdf',
+    'https://192.168.1.5/x.pdf',
+    'https://172.20.0.1/x.pdf',
+    'https://100.64.0.1/x.pdf',
+    'https://[::1]/x.pdf',
+    'https://[fd00::1]/x.pdf',
+    'https://[::ffff:127.0.0.1]/x.pdf',
+    'https://localhost/x.pdf',
+    'https://metadata.google.internal/x.pdf',
+  ]) {
+    await assert.rejects(downloadPdfUrl(url, dir, { fetchImpl: never }), /本机或内网/, `${url} 必须被拒绝`);
+  }
+  // Public hosts still work, including a bare IPv4 address.
+  const pdf = Buffer.from('%PDF-1.7 ok');
+  const file = await downloadPdfUrl('https://93.184.216.34/paper.pdf', dir, { fetchImpl: fakeFetch([['93.184.216.34', binaryResponse(pdf)]]).fetchImpl });
+  assert.deepEqual(await fsp.readFile(file), pdf);
+});
+
+test('resolveDoi ignores publisher links pointing at local or private addresses', async () => {
+  for (const url of [
+    'https://127.0.0.1/paper.pdf',
+    'https://169.254.169.254/paper.pdf',
+    'https://[::1]/paper.pdf',
+    'https://localhost/paper.pdf',
+    'https://user:pass@example.org/paper.pdf',
+    'http://example.org/paper.pdf',
+  ]) {
+    const record = { message: { DOI, title: [DOI_TITLE], link: [{ URL: url, 'content-type': 'application/pdf' }] } };
+    const { fetchImpl, calls } = fakeFetch([['api.crossref.org', jsonResponse(record)]]);
+    const meta = await resolveDoi(DOI, { fetchImpl });
+    assert.equal(meta.pdfUrl, undefined, `${url} 不应被当作可下载链接`);
+    assert.equal(calls.length, 1, `${url} 不应被提前请求`);
+  }
+  // A safe link in the same record is still picked up.
+  const mixed = {
+    message: {
+      DOI,
+      title: [DOI_TITLE],
+      link: [
+        { URL: 'https://127.0.0.1/internal.pdf', 'content-type': 'application/pdf' },
+        { URL: 'https://example.org/paper.pdf', 'content-type': 'application/pdf' },
+      ],
+    },
+  };
+  const meta = await resolveDoi(DOI, { fetchImpl: fakeFetch([['api.crossref.org', jsonResponse(mixed)]]).fetchImpl });
+  assert.equal(meta.pdfUrl, 'https://example.org/paper.pdf');
+});
+
 // ---- importIdentifier ---------------------------------------------------
 
 test('importIdentifier imports an arXiv paper, completes metadata and cleans the temp PDF', async (t) => {
@@ -586,6 +797,23 @@ test('importIdentifier saves metadata when a DOI has no open PDF', async () => {
   }
 });
 
+test('arXiv metadata remains importable when the PDF has a separate network failure', async () => {
+  const sidecar = fakeSidecar({
+    import_bibliography: () => ({ imported: 1, paper_id: 'metadata-paper' }),
+    get_paper: ({ paper_id }) => ({ id: paper_id, title: ARXIV_TITLE, versions: [] }),
+  });
+  const result = await importIdentifier({
+    input: '2409.19256', callSidecar: sidecar.call,
+    fetchImpl: fakeFetch([['export.arxiv.org', textResponse(ATOM)]]).fetchImpl,
+    download: async () => { throw new Error('net::ERR_CERT_AUTHORITY_INVALID'); },
+  });
+  assert.equal(result.paper_id, 'metadata-paper');
+  assert.equal(result.metadata_only, true);
+  assert.match(result.warning, /ERR_CERT_AUTHORITY_INVALID/);
+  assert.equal(sidecar.calls.some(entry => entry.method === 'list_papers'), false);
+  assert.equal(sidecar.calls.some(entry => entry.method === 'import_pdf_with_metadata'), false);
+});
+
 test('importIdentifier reports sidecar failures readably and cleans up the temp PDF', async (t) => {
   const dir = await tempDir(t);
   const pdfFile = await seedPdf(dir, 'broken.pdf');
@@ -734,7 +962,7 @@ test('ID-01: when every PDF contradicts the record, only metadata is imported', 
   assert.equal(result.paper_id, 'paper-meta');
   assert.equal(result.metadata_only, true);
   assert.equal(result.metadata_filled, true);
-  assert.match(result.warning, /仅导入了题录/);
+  assert.match(result.warning, /与题录.*不一致/);
   const trashed = sidecar.calls.find((entry) => entry.method === 'trash_paper');
   assert.deepEqual(trashed.params, { paper_id: 'paper-wrong' });
 });

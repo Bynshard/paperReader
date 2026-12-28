@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { describe, it, expect, vi } from 'vitest';
 import Library from '../src/Library';
 import type { PaperSummary } from '../src/types';function paper(index: number): PaperSummary {
@@ -110,6 +110,17 @@ describe('Style-inspired table view',()=>{
     expect(await screen.findByText(/attention is all you need/)).toBeTruthy();
     fireEvent.click(screen.getByText('p.5 直达'));
     expect(p.onOpen).toHaveBeenCalledWith(expect.objectContaining({id:'1'}),{page:5,query:'',versionId:'v'});
+  });
+  it('labels the match source and renders note/annotation hits without a page jump',async()=>{
+    const p=props([
+      {...paper(1),title:'Note hit',match_source:'notes',match_snippet:{page:null,text:'…实验笔记命中…',source:'notes'}},
+      {...paper(2),title:'Annotation hit',match_source:'annotation',match_snippet:{page:2,text:'…批注命中…',version_id:'v',source:'annotation'}},
+    ]);
+    render(<Library {...p}/>);
+    expect(await screen.findByText('笔记')).toBeTruthy();
+    expect(screen.getByText('批注')).toBeTruthy();
+    // The note hit has no page to jump to, while the annotation hit does.
+    expect(screen.getAllByText('p.3 直达')).toHaveLength(1);
   });
   it('moves inspection with arrow keys, opens with Enter and shift-selects a range',async()=>{
     const p=props([paper(0),paper(1),paper(2)]);
@@ -270,5 +281,54 @@ describe('Browser/LAN import gating (PAD-02)',()=>{
     render(<Library {...props([paper(1)])}/>);
     await screen.findByRole('table',{name:'论文增强列表'});
     expect(screen.getByRole('button',{name:'导入论文'})).toBeTruthy();
+  });
+});
+
+describe('library editing and batch limits', () => {
+  it('keeps a note across search, reports a concurrent edit and saves with its new revision', async () => {
+    const row = paper(1);
+    const onShortNote = vi.fn().mockRejectedValueOnce(new Error('资料已修改')).mockResolvedValueOnce(undefined);
+    const p = { ...props([row]), onShortNote, onLoadShortNote: vi.fn().mockResolvedValue({ short_note: '远端速记', updated_at: 9 }) };
+    const view = render(<Library {...p} />);
+    fireEvent.click(screen.getByRole('button', { name: '卡片', exact: true }));
+    fireEvent.click(await screen.findByRole('button', { name: '速记', exact: true }));
+    fireEvent.change(screen.getByLabelText('一句话速记 Paper 1'), { target: { value: '草稿' } });
+    view.rerender(<Library {...p} papers={[]} query="other" />);
+    view.rerender(<Library {...p} query="Paper" />);
+    expect((await screen.findByLabelText<HTMLInputElement>('一句话速记 Paper 1')).value).toBe('草稿');
+    fireEvent.click(screen.getByText('保存速记'));
+    await screen.findByText(/当前已保存的速记：远端速记/);
+    expect(onShortNote).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByText('用草稿覆盖当前速记'));
+    await waitFor(() => expect(onShortNote).toHaveBeenLastCalledWith(expect.objectContaining({ updated_at: 9 }), '草稿'));
+  });
+  it('keeps a stop control after clearing the selection during citation refresh', async () => {
+    let done!: () => void;
+    const pending = new Promise<void>((resolve) => { done = resolve; });
+    const onRefreshCitations = vi.fn().mockReturnValue(pending);
+    render(<Library {...props([paper(1), paper(2)])} onRefreshCitations={onRefreshCitations} />);
+    fireEvent.click(await screen.findByLabelText('选择当前页论文'));
+    fireEvent.click(screen.getByLabelText('更多批量操作')); fireEvent.click(await screen.findByText('更新引用量'));
+    fireEvent.click(screen.getByRole('button', { name: '取消选择' }));
+    fireEvent.click(screen.getByText('停止更新'));
+    await act(async () => done());
+    expect(onRefreshCitations).toHaveBeenCalledTimes(1);
+  });
+  it('reports missing identifiers separately from lookup failures and cache hits', async () => {
+    const refresh = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false)
+      .mockRejectedValueOnce(new Error('HTTP 429')).mockRejectedValueOnce(new Error('缺少 DOI/arXiv ID，请先编辑资料'));
+    render(<Library {...props([paper(1), paper(2), paper(3), paper(4)])} onRefreshCitations={refresh} />);
+    fireEvent.click(await screen.findByLabelText('选择当前页论文'));
+    fireEvent.click(screen.getByLabelText('更多批量操作'));
+    fireEvent.click(await screen.findByText('更新引用量'));
+    expect(await screen.findByText('2 篇成功（1 篇使用近期缓存），1 篇缺少 DOI/arXiv ID，1 篇失败：HTTP 429')).toBeTruthy();
+  });
+  it('explains the 50-paper limit before opening the organizing Agent', async () => {
+    const onAgent = vi.fn();
+    render(<Library {...props(Array.from({ length: 51 }, (_, index) => paper(index)))} onAgent={onAgent} />);
+    fireEvent.click(await screen.findByLabelText('选择当前页论文'));
+    fireEvent.click(screen.getByLabelText('更多批量操作'));
+    expect((await screen.findByRole<HTMLButtonElement>('button', { name: /整理 Agent.*最多 50 篇/ })).disabled).toBe(true);
+    expect(onAgent).not.toHaveBeenCalled();
   });
 });

@@ -1,0 +1,306 @@
+--- a/babeldoc/format/pdf/document_il/midend/il_translator.py	2026-12-28 11:44:52.417682321 +0000
++++ b/babeldoc/format/pdf/document_il/midend/il_translator.py	2026-12-28 11:59:47.432481602 +0000
+@@ -57,6 +57,10 @@
+    - Translate human-readable text inside tags.
+    - Do NOT translate text inside <code>…</code>.
+ 3. Do NOT translate or alter placeholders: {v1}, {name}, %s, %d, [[...]], %%...%%.
++   Every placeholder token present in the input must appear exactly once in the
++   output; never omit a placeholder even when it represents a citation or formula.
++   Preserve all numbers and identifiers exactly (digits, decimal points, arXiv/DOI
++   identifiers); never replace '.' inside a number or identifier with '。'.
+ 4. If the entire input is pure code/identifiers, return it unchanged.
+ 5. Translate ALL human-readable content into $lang_out.
+
+@@ -130,6 +134,118 @@
+         }
+
+
++def placeholder_issues(translate_input, output: str) -> list[str]:
++    """Return required placeholder tokens missing or duplicated in output."""
++    issues: list[str] = []
++    if translate_input is None or not output:
++        return issues
++    for placeholder in getattr(translate_input, "placeholders", None) or []:
++        if isinstance(placeholder, FormulaPlaceholder):
++            pattern = placeholder.regex_pattern or re.escape(placeholder.placeholder)
++            count = len(re.findall(pattern, output, flags=re.IGNORECASE))
++            if count != 1:
++                issues.append(f"{placeholder.placeholder} x{count}")
++        elif isinstance(placeholder, RichTextPlaceholder):
++            left_pattern = placeholder.left_regex_pattern or re.escape(placeholder.left_placeholder)
++            right_pattern = placeholder.right_regex_pattern or re.escape(placeholder.right_placeholder)
++            left_count = len(re.findall(left_pattern, output, flags=re.IGNORECASE))
++            right_count = len(re.findall(right_pattern, output, flags=re.IGNORECASE))
++            if left_count != 1 or right_count != 1:
++                issues.append(
++                    f"{placeholder.left_placeholder}..{placeholder.right_placeholder} x{left_count}/{right_count}"
++                )
++    return issues
++
++
++DECIMAL_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9.])\d+(?:\.\d+)+(?:[eE][+-]?\d+)?")
++UNIT_WORD_TAIL_RE = re.compile(r"(?i)^\s*(?:million|billion|thousand|hundred|trillion|M|B|K)\b")
++
++
++def source_numeric_tokens(source_text: str) -> list[str]:
++    """Decimal numbers/identifiers that must keep their exact ASCII spelling."""
++    tokens: list[str] = []
++    text = source_text or ""
++    for match in DECIMAL_TOKEN_RE.finditer(text):
++        tail = text[match.end() : match.end() + 24]
++        if UNIT_WORD_TAIL_RE.match(tail):
++            continue  # unit localization (4.5 million -> 450万) is allowed
++        token = match.group(0)
++        if token not in tokens:
++            tokens.append(token)
++    return tokens
++
++
++def expand_translated_text(translate_input, output: str) -> str:
++    """Expand formula placeholders to their source chars and strip style tags."""
++    result = output
++    for placeholder in getattr(translate_input, "placeholders", None) or []:
++        if isinstance(placeholder, FormulaPlaceholder):
++            pattern = placeholder.regex_pattern or re.escape(placeholder.placeholder)
++            try:
++                original = get_char_unicode_string(placeholder.formula.pdf_character)
++            except Exception:
++                original = placeholder.placeholder
++            result = re.sub(pattern, lambda _m, original=original: original, result, flags=re.IGNORECASE)
++        elif isinstance(placeholder, RichTextPlaceholder):
++            left_pattern = placeholder.left_regex_pattern or re.escape(placeholder.left_placeholder)
++            right_pattern = placeholder.right_regex_pattern or re.escape(placeholder.right_placeholder)
++            result = re.sub(left_pattern, "", result, flags=re.IGNORECASE)
++            result = re.sub(right_pattern, "", result, flags=re.IGNORECASE)
++    return result
++
++
++def numeric_issues(source_text: str, translate_input, output: str) -> list[str]:
++    """Return source decimal/identifier tokens missing from translated output."""
++    expanded = expand_translated_text(translate_input, output)
++    return [token for token in source_numeric_tokens(source_text) if token not in expanded]
++
++
++def translation_issues(source_text: str, translate_input, output: str) -> list[str]:
++    return placeholder_issues(translate_input, output) + [
++        f"numeric token {token} missing" for token in numeric_issues(source_text, translate_input, output)
++    ]
++
++
++def restore_missing_placeholders(translate_input, output: str) -> str:
++    """Last-resort preservation: keep formula/citation/styled placeholders."""
++    if translate_input is None:
++        return output
++    result = output
++    for placeholder in getattr(translate_input, "placeholders", None) or []:
++        if isinstance(placeholder, FormulaPlaceholder):
++            pattern = placeholder.regex_pattern or re.escape(placeholder.placeholder)
++            matches = list(re.finditer(pattern, result, flags=re.IGNORECASE))
++            if not matches:
++                result += placeholder.placeholder
++            elif len(matches) > 1:
++                parts = []
++                last = 0
++                kept = False
++                for match in matches:
++                    parts.append(result[last : match.start()])
++                    if not kept:
++                        parts.append(match.group(0))
++                        kept = True
++                    last = match.end()
++                parts.append(result[last:])
++                result = "".join(parts)
++        elif isinstance(placeholder, RichTextPlaceholder):
++            left_pattern = placeholder.left_regex_pattern or re.escape(placeholder.left_placeholder)
++            right_pattern = placeholder.right_regex_pattern or re.escape(placeholder.right_placeholder)
++            left_match = re.search(left_pattern, result, flags=re.IGNORECASE)
++            right_match = re.search(right_pattern, result, flags=re.IGNORECASE)
++            if not left_match or not right_match:
++                original = ""
++                try:
++                    original = get_char_unicode_string(placeholder.composition.pdf_character)
++                except Exception:
++                    original = ""
++                result += (
++                    placeholder.left_placeholder + original + placeholder.right_placeholder
++                )
++    return result
++
++
+ class PbarContext:
+     def __init__(self, pbar):
+         self.pbar = pbar
+@@ -1261,6 +1377,49 @@
+                         },
+                     )
+                 translated_text = re.sub(r"[. 。…，]{20,}", ".", translated_text)
++                issues = translation_issues(paragraph.unicode, translate_input, translated_text)
++                if issues:
++                    logger.warning(
++                        f"Translation dropped/changed placeholders or numbers {issues} for "
++                        f"paragraph {paragraph.debug_id}; retrying with explicit preservation reminder."
++                    )
++                    if self.support_llm_translate:
++                        for _attempt in range(2):
++                            correction = (
++                                "\n\nCRITICAL PRESERVATION CHECK: The previous output omitted or "
++                                "altered required tokens: "
++                                + "; ".join(issues)
++                                + ". Every placeholder token in the input (for example {v1}, {v2}, "
++                                "<style id='1'>...</style>) must appear exactly once at the "
++                                "corresponding position. Preserve every numeric value/identifier "
++                                "exactly (including ASCII '.' in decimals and arXiv/DOI identifiers); "
++                                "never replace '.' inside a number with '。'."
++                            )
++                            retry_text = self.translate_engine.llm_translate(
++                                llm_prompt + correction,
++                                rate_limit_params={
++                                    "paragraph_token_count": paragraph_token_count
++                                },
++                            )
++                            retry_text = re.sub(r"[. 。…，]{20,}", ".", retry_text)
++                            llm_translate_tracker.set_output(retry_text)
++                            translated_text = retry_text
++                            retry_issues = translation_issues(
++                                paragraph.unicode, translate_input, retry_text
++                            )
++                            if not retry_issues:
++                                issues = []
++                                break
++                            issues = retry_issues
++                        if issues:
++                            translated_text = restore_missing_placeholders(
++                                translate_input, translated_text
++                            )
++                    else:
++                        translated_text = restore_missing_placeholders(
++                            translate_input, translated_text
++                        )
++                    llm_translate_tracker.set_placeholder_full_match()
+
+                 # Post-translation processing
+                 self.post_translate_paragraph(
+--- a/babeldoc/format/pdf/document_il/midend/il_translator_llm_only.py	2026-12-28 11:44:52.417682321 +0000
++++ b/babeldoc/format/pdf/document_il/midend/il_translator_llm_only.py	2026-12-28 11:59:29.257418502 +0000
+@@ -49,6 +49,13 @@
+    - Do NOT change the meaning.
+    - Do NOT move placeholders, tags, or code outside their paragraph.
+ 4. Translate ALL human-readable content into $lang_out.
++5. Every placeholder token present in an input paragraph (for example `{v1}`,
++   `<style id='1'>...</style>`) MUST appear exactly once in its output at the
++   corresponding position. Never omit placeholders, even when they look like
++   bracketed citations, formulas, or punctuation.
++6. Preserve every number and identifier exactly: digits, decimal points, and
++   arXiv/DOI identifiers. Never replace '.' inside a number or identifier with
++   the Chinese full stop '。'.
+
+ ## Do NOT Modify
+ - Tags (e.g., <style>, <b>, <code>): keep them exactly the same.
+@@ -717,25 +724,77 @@
+                 llm_translate_tracker.set_output(llm_output)
+             llm_output = llm_output.strip()
+
+-            llm_output = self._clean_json_output(llm_output)
+-
+-            parsed_output = json.loads(llm_output)
+-
+-            if isinstance(parsed_output, dict) and parsed_output.get(
+-                "output", parsed_output.get("input", False)
+-            ):
+-                parsed_output = [parsed_output]
++            def _parse_translations(raw_output: str) -> dict:
++                cleaned = self._clean_json_output(raw_output.strip())
++                parsed = json.loads(cleaned)
++                if isinstance(parsed, dict) and parsed.get(
++                    "output", parsed.get("input", False)
++                ):
++                    parsed = [parsed]
++                return {
++                    item["id"]: item.get("output", item.get("input"))
++                    for item in parsed
++                }
+
+-            translation_results = {
+-                item["id"]: item.get("output", item.get("input"))
+-                for item in parsed_output
+-            }
++            translation_results = _parse_translations(llm_output)
+
+             if len(translation_results) != len(inputs):
+                 raise Exception(
+                     f"Translation results length mismatch. Expected: {len(inputs)}, Got: {len(translation_results)}"
+                 )
+
++            bad_placeholders = {}
++            for id_, output in translation_results.items():
++                try:
++                    idx = int(id_)
++                except (TypeError, ValueError):
++                    continue
++                if 0 <= idx < len(inputs) and isinstance(output, str):
++                    issues = il_translator.translation_issues(
++                        inputs[idx][2].unicode, inputs[idx][1], output
++                    )
++                    if issues:
++                        bad_placeholders[id_] = issues
++
++            if bad_placeholders:
++                logger.warning(
++                    f"LLM output missing or altered required placeholders/numbers {bad_placeholders}; retrying batch."
++                )
++                correction = (
++                    "\n\nCRITICAL PRESERVATION CHECK: A previous response omitted or altered "
++                    "required tokens: "
++                    + json.dumps(bad_placeholders, ensure_ascii=False)
++                    + ". Every placeholder token in each input (for example {v1}, {v2}, or "
++                    "<style id='1'>...</style>) MUST appear exactly once in that item's output "
++                    "at the corresponding position. Preserve every numeric value/identifier "
++                    "exactly (including ASCII '.' in decimals and arXiv/DOI identifiers); "
++                    "never replace '.' inside a number with '。'."
++                )
++                try:
++                    retry_raw = self.translate_engine.llm_translate(
++                        final_input + correction,
++                        rate_limit_params={
++                            "paragraph_token_count": paragraph_token_count,
++                            "request_json_mode": True,
++                        },
++                    )
++                    for tracker in llm_translate_trackers:
++                        tracker.set_output(retry_raw)
++                    retry_results = _parse_translations(retry_raw)
++                    if len(retry_results) != len(inputs):
++                        logger.warning(
++                            "Placeholder retry results length mismatch. "
++                            f"Expected: {len(inputs)}, Got: {len(retry_results)}"
++                        )
++                    else:
++                        for id_ in list(bad_placeholders):
++                            if id_ in retry_results and isinstance(
++                                retry_results[id_], str
++                            ):
++                                translation_results[id_] = retry_results[id_]
++                except Exception as retry_exc:
++                    logger.warning(f"Placeholder retry failed: {retry_exc}")
++
+             for id_, output in translation_results.items():
+                 should_fallback = True
+                 try:
+@@ -757,6 +816,18 @@
+                     translate_input = inputs[id_][1]
+                     llm_translate_tracker = inputs[id_][4]
+
++                    placeholder_problems = il_translator.translation_issues(
++                        inputs[id_][2].unicode, translate_input, translated_text
++                    )
++                    if placeholder_problems:
++                        message = (
++                            "Translation result missing or altered required "
++                            f"placeholders/numbers: {placeholder_problems}"
++                        )
++                        llm_translate_tracker.set_error_message(message)
++                        logger.warning(message)
++                        continue
++
+                     input_unicode = inputs[id_][0]
+                     output_unicode = translated_text

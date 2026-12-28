@@ -1,3 +1,4 @@
+import { StrictMode } from 'react';
 import {act,fireEvent,render,screen,waitFor} from '@testing-library/react';
 import {beforeEach,describe,expect,it,vi} from 'vitest';
 import type {JobEvent,LibraryJob} from '../src/types';
@@ -39,6 +40,12 @@ beforeEach(()=>{
 });
 
 describe('TaskCenter humanised failures',()=>{
+  it('applies the initial list after StrictMode replays its effect', async () => {
+    render(<StrictMode><TaskCenter onClose={vi.fn()} onOpen={vi.fn()}/></StrictMode>);
+    expect(await screen.findByText('注意力机制')).toBeTruthy();
+    expect(listJobs).toHaveBeenCalledTimes(1);
+  });
+
   it('shows the human card, the suggested action and a collapsed raw-log details block',async()=>{
     render(<TaskCenter onClose={vi.fn()} onOpen={vi.fn()}/>);
     expect(await screen.findByText('API Key 无效或未配置')).toBeTruthy();

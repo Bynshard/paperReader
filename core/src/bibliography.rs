@@ -34,6 +34,9 @@ pub struct BibEntry {
     pub doi: String,
     pub arxiv: String,
     pub abstract_text: String,
+    pub volume: String,
+    pub issue: String,
+    pub pages: String,
 }
 
 fn author_separator() -> &'static regex::Regex {
@@ -311,6 +314,15 @@ fn entry_from_bib_fields(fields: &[(String, String)]) -> Result<BibEntry, String
             year
         }
     };
+    let volume = get("volume");
+    let issue = {
+        let number = get("number");
+        if number.is_empty() { get("issue") } else { number }
+    };
+    let pages = {
+        let value = get("pages");
+        if value.is_empty() { get("page") } else { value }
+    };
     Ok(BibEntry {
         title,
         authors: join_bibtex_authors(&get("author")),
@@ -319,6 +331,9 @@ fn entry_from_bib_fields(fields: &[(String, String)]) -> Result<BibEntry, String
         doi,
         arxiv,
         abstract_text: get("abstract"),
+        volume,
+        issue,
+        pages,
     })
 }
 
@@ -483,6 +498,17 @@ pub fn parse_ris(text: &str) -> Vec<Result<BibEntry, String>> {
             .unwrap_or("")
             .trim()
             .to_string();
+        let volume = taken.get("volume").cloned().unwrap_or_default().trim().to_string();
+        let issue = taken.get("issue").cloned().unwrap_or_default().trim().to_string();
+        let start_page = taken.get("sp").cloned().unwrap_or_default().trim().to_string();
+        let end_page = taken.get("ep").cloned().unwrap_or_default().trim().to_string();
+        let pages = if start_page.is_empty() {
+            end_page
+        } else if end_page.is_empty() || start_page.contains('-') || start_page.contains('–') {
+            start_page
+        } else {
+            format!("{start_page}-{end_page}")
+        };
         entries.push(Ok(BibEntry {
             title,
             authors: authors.iter().map(|name| name.trim()).filter(|name| !name.is_empty()).collect::<Vec<_>>().join(", "),
@@ -497,6 +523,9 @@ pub fn parse_ris(text: &str) -> Vec<Result<BibEntry, String>> {
                 .unwrap_or_default()
                 .trim()
                 .to_string(),
+            volume,
+            issue,
+            pages,
         }));
     };
     let mut last_tag = String::new();
@@ -554,6 +583,18 @@ pub fn parse_ris(text: &str) -> Vec<Result<BibEntry, String>> {
             }
             "JO" | "JF" | "T2" | "BT" => {
                 fields.entry("venue".into()).or_insert(value);
+            }
+            "VL" => {
+                fields.entry("volume".into()).or_insert(value);
+            }
+            "IS" => {
+                fields.entry("issue".into()).or_insert(value);
+            }
+            "SP" => {
+                fields.entry("sp".into()).or_insert(value);
+            }
+            "EP" => {
+                fields.entry("ep".into()).or_insert(value);
             }
             "DO" => {
                 fields.entry("doi".into()).or_insert(value);
@@ -681,6 +722,12 @@ fn normalize(entry: BibEntry) -> Result<BibEntry, String> {
             crate::citations::arxiv(value)
         }
     };
+    let volume = entry.volume.trim().to_string();
+    let issue = entry.issue.trim().to_string();
+    let pages = entry.pages.trim().to_string();
+    if volume.chars().count() > 100 || issue.chars().count() > 100 || pages.chars().count() > 100 {
+        return Err("卷期页码字段过长".into());
+    }
     Ok(BibEntry {
         title,
         authors,
@@ -689,6 +736,9 @@ fn normalize(entry: BibEntry) -> Result<BibEntry, String> {
         doi,
         arxiv,
         abstract_text,
+        volume,
+        issue,
+        pages,
     })
 }
 
@@ -718,6 +768,7 @@ pub fn import_bibliography(lib: &Library, params: &Value) -> Result<Value> {
     let mut duplicates = 0usize;
     let mut failed = 0usize;
     let mut errors: Vec<String> = Vec::new();
+    let mut paper_ids: Vec<String> = Vec::new();
     for (position, record) in parsed.into_iter().enumerate() {
         let entry = match record.and_then(normalize) {
             Ok(entry) => entry,
@@ -731,13 +782,14 @@ pub fn import_bibliography(lib: &Library, params: &Value) -> Result<Value> {
         };
         let doi = (!entry.doi.is_empty()).then_some(entry.doi.as_str());
         let arxiv = (!entry.arxiv.is_empty()).then_some(entry.arxiv.as_str());
-        if index.duplicate_of(doi, arxiv, &entry.title).is_some() {
+        if let Some(existing) = index.duplicate_of(doi, arxiv, &entry.title) {
             duplicates += 1;
+            if !paper_ids.contains(existing) { paper_ids.push(existing.clone()); }
             continue;
         }
         let id = uuid::Uuid::new_v4().to_string();
         tx.execute(
-            "INSERT INTO papers(id,title,authors,year,venue,doi,arxiv,abstract,imported_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO papers(id,title,authors,year,venue,doi,arxiv,volume,issue,pages,abstract,imported_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 id,
                 entry.title,
@@ -746,24 +798,33 @@ pub fn import_bibliography(lib: &Library, params: &Value) -> Result<Value> {
                 (!entry.venue.is_empty()).then_some(entry.venue.as_str()),
                 doi,
                 arxiv,
+                (!entry.volume.is_empty()).then_some(entry.volume.as_str()),
+                (!entry.issue.is_empty()).then_some(entry.issue.as_str()),
+                (!entry.pages.is_empty()).then_some(entry.pages.as_str()),
                 (!entry.abstract_text.is_empty()).then_some(entry.abstract_text.as_str()),
                 now_ms(),
                 now_ms(),
             ],
         )?;
         index.remember(&id, &entry.title, doi, arxiv);
+        paper_ids.push(id);
         imported += 1;
     }
     tx.commit()?;
     if failed > errors.len() {
         errors.push(format!("另有 {} 条失败记录未展开", failed - errors.len()));
     }
-    Ok(json!({
+    let mut out = json!({
         "imported": imported,
         "duplicates": duplicates,
         "failed": failed,
         "errors": errors,
-    }))
+        "paper_ids": paper_ids,
+    });
+    if let Some(first) = paper_ids.first() {
+        out["paper_id"] = json!(first);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1042,5 +1103,74 @@ ER  -
         drop(lib);
         std::fs::remove_dir_all(root).unwrap();
     }
-}
+    #[test]
+    fn bibtex_and_ris_round_trip_volume_issue_pages_cjk_and_accents() {
+        let (lib, root) = temp_lib();
+        let original = "TY  - JOUR\nTI  - 中文与 Résumé café 的研究\nAU  - 李 雷\nAU  - Zoë Müller\nPY  - 2025\nJO  - 测试期刊\nVL  - 42\nIS  - 3\nSP  - 101\nEP  - 118\nDO  - 10.1234/roundtrip\nER  - \n";
+        let imported = import_bibliography(&lib, &json!({"format":"ris","text":original})).unwrap();
+        assert_eq!(imported["imported"], 1, "{imported}");
+        let pid = imported["paper_id"].as_str().unwrap().to_string();
+        let paper = lib.get_paper(&pid).unwrap();
+        assert_eq!(paper["title"], json!("中文与 Résumé café 的研究"));
+        assert_eq!(paper["authors"], json!("李 雷, Zoë Müller"));
+        assert_eq!(paper["volume"], json!("42"));
+        assert_eq!(paper["issue"], json!("3"));
+        assert_eq!(paper["pages"], json!("101-118"));
+        let ris = lib.export(vec![pid.clone()], "ris").unwrap();
+        assert!(ris.contains("VL  - 42") && ris.contains("IS  - 3") && ris.contains("SP  - 101") && ris.contains("EP  - 118"), "{ris}");
+        assert!(ris.contains("中文与 Résumé café 的研究"), "{ris}");
+        let bib = lib.export(vec![pid.clone()], "bibtex").unwrap();
+        assert!(bib.contains("volume = {42}") && bib.contains("number = {3}") && bib.contains("pages = {101-118}"), "{bib}");
+        assert!(bib.contains("中文与 Résumé café 的研究"), "{bib}");
 
+        // Import the produced files into an empty library: every writing field
+        // survives a full BibTeX/RIS round-trip, including CJK and accents.
+        let (other, other_root) = temp_lib();
+        let from_ris = import_bibliography(&other, &json!({"format":"ris","text":ris})).unwrap();
+        assert_eq!(from_ris["imported"], 1, "{from_ris}");
+        let ris_paper = other.get_paper(from_ris["paper_id"].as_str().unwrap()).unwrap();
+        for (key, expected) in [("title", "中文与 Résumé café 的研究"), ("volume", "42"), ("issue", "3"), ("pages", "101-118")] {
+            assert_eq!(ris_paper[key], json!(expected), "RIS round-trip lost {key}: {ris_paper}");
+        }
+        let from_bib = import_bibliography(&other, &json!({"format":"bibtex","text":bib})).unwrap();
+        assert_eq!(from_bib["duplicates"], 1, "same record re-imported by DOI: {from_bib}");
+        lib.conn().execute("DELETE FROM papers WHERE id=?", params![pid]).unwrap();
+        let bib_only = import_bibliography(&lib, &json!({"format":"bibtex","text":bib})).unwrap();
+        assert_eq!(bib_only["imported"], 1, "{bib_only}");
+        let bib_paper = lib.get_paper(bib_only["paper_id"].as_str().unwrap()).unwrap();
+        for (key, expected) in [("title", "中文与 Résumé café 的研究"), ("volume", "42"), ("issue", "3"), ("pages", "101-118")] {
+            assert_eq!(bib_paper[key], json!(expected), "BibTeX round-trip lost {key}: {bib_paper}");
+        }
+        drop(lib); let _=std::fs::remove_dir_all(root);
+        drop(other); let _=std::fs::remove_dir_all(other_root);
+    }
+
+    #[test]
+    fn schema_upgrade_adds_bibliographic_fields_without_losing_rows() {
+        let root = std::env::temp_dir().join(format!("moonlight-schema-v12-{}", uuid::Uuid::new_v4()));
+        fs_err_create(&root);
+        {
+            let lib = Library::new(&root).unwrap();
+            lib.conn().execute("INSERT INTO papers(id,title,authors,imported_at,updated_at) VALUES('v12','Legacy','',0,0)", []).unwrap();
+            drop(lib);
+            let conn = rusqlite::Connection::open(root.join("library.db")).unwrap();
+            conn.execute_batch("ALTER TABLE papers DROP COLUMN volume; ALTER TABLE papers DROP COLUMN issue; ALTER TABLE papers DROP COLUMN pages; DELETE FROM schema_migrations WHERE version>=13;").unwrap();
+        }
+        let lib = Library::new(&root).unwrap();
+        let paper = lib.get_paper("v12").unwrap();
+        assert_eq!(paper["title"], json!("Legacy"));
+        assert!(paper.get("volume").is_some());
+        assert_eq!(paper["volume"], Value::Null);
+        let version: i64 = lib.conn().query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 13);
+        let snapshots: i64 = std::fs::read_dir(root.join("backups")).unwrap().count() as i64;
+        assert!(snapshots >= 1, "升级前必须保存快照");
+        drop(lib);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn fs_err_create(root: &std::path::Path) {
+        std::fs::create_dir_all(root).unwrap();
+    }
+
+}

@@ -10,9 +10,16 @@ corrected, with the rules written down so a reviewer can re-check them.
 Rules (applied to every selected page, before looking at any new output):
 
 * page 1, between title and the "Abstract" heading -> ``metadata``, not required
+* front-matter metadata (CCS Concepts / Keywords / copyright) -> ``metadata``
 * everything after a "References" heading, or on a page dominated by ``[n]``
   entries -> ``reference_item``, not required
 * block centre inside a large vector drawing and short text -> ``figure_label``
+* a fragment substantially contained in a larger text block -> formula/merged
+  continuation, not an independent required paragraph
+* small print / diagram labels (< 75% body size or < 7.5 pt) -> ``figure_label``
+  (upper page) or ``footnote`` (lower page), not required body prose
+* math-font dominated blocks (including Computer Modern CMR math text) ->
+  ``formula_label``, not required body prose
 * smaller type near the bottom of the page -> ``footnote``
 * arXiv/venue furniture -> ``furniture``
 * everything else keeps its previous kind and ``required`` flag
@@ -43,7 +50,8 @@ def now() -> str:
 
 
 FORMULA_ONLY = re.compile(r"^[\s\d\.\(\)\[\]\{\}\+\-−=×·,;:/|]+$")
-MATH_FONT = re.compile(r"(?i)(cmmi|cmsy|cmex|math|stix|symbol|libertinemath|latinmodern-math)")
+MATH_FONT = re.compile(r"(?i)(cmmi|cmsy|cmex|cmr\d*|cmbx|cmss|math|stix|symbol|libertinemath|latinmodern-math)")
+FRONT_MATTER = re.compile(r"(?i)^\s*(CCS Concepts|Keywords|Additional Key Words|General Terms)\b")
 ALGO_LINE = re.compile(r"(?m)^\s*(\d+:|Input:|Output:|Procedure|return\b|for all\b|if\b|while\b|for\b)")
 ALGO_CAPTION = re.compile(r"(?i)^\s*Algorithm\s+\d+")
 CITATION = re.compile(r"(?i)^(ACM Reference Format|Cite this article|©|Copyright)")
@@ -90,7 +98,17 @@ def _is_formula_block(page: pymupdf.Page, rect: pymupdf.Rect, text: str) -> bool
                 total += n
                 if MATH_FONT.search(span.get("font") or ""):
                     math += n
-    return total > 0 and math / total >= 0.5
+    if total <= 0:
+        return False
+    if math / total >= 0.5:
+        return True
+    # Short equation fragments/equation numbers can mix one body-font token
+    # ("(1)") with math-font letters (")V"); treat them as formula parts.
+    return (
+        len(text) <= 20
+        and math / total >= 0.35
+        and bool(re.search(r"[=+\-−×·√∑∫≈≤≥∈←→∂∇±()]", text))
+    )
 
 
 def _covered(rect: pymupdf.Rect, regions: list[pymupdf.Rect], ratio: float) -> bool:
@@ -166,12 +184,26 @@ def annotate(page: pymupdf.Page, page_index: int, blocks: list[dict[str, Any]]) 
         size = float(b.get("median_size") or 0)
         chars = int(b.get("chars") or len(text))
 
+        contained = None
+        for j, other in enumerate(blocks):
+            if j == i:
+                continue
+            orct = pymupdf.Rect(other["bbox"])
+            area = abs(rect.get_area())
+            if area <= 0:
+                break
+            if (other.get("chars") or 0) > chars and abs(rect & orct) >= area * 0.8:
+                contained = other
+                break
+
         if FURNITURE.search(text[:120]):
             kind, required, reason = "furniture", False, "page header/footer, not body text"
         elif ref_dominated or (ref_start is not None and i >= ref_start):
             kind, required, reason = "reference_item", False, "reference entry: kept in source form"
         elif page_index == 0 and abstract_start is not None and i < abstract_start and i != title_index:
             kind, required, reason = "metadata", False, "author/affiliation metadata, not body prose"
+        elif FRONT_MATTER.match(text):
+            kind, required, reason = "metadata", False, "front-matter metadata/keywords, not body prose"
         elif cells and any(c.contains(pymupdf.Point((rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2)) for c in cells):
             kind, required, reason = "table_cell", False, "table cell: structure preserved, not body prose"
         elif (
@@ -179,6 +211,8 @@ def annotate(page: pymupdf.Page, page_index: int, blocks: list[dict[str, Any]]) 
             and not re.match(r"(?i)^\s*(figure|table|algorithm)\b", text)
         ):
             kind, required, reason = "figure_label", False, "text inside a figure (kept as part of the original artwork)"
+        elif contained is not None and not re.match(r"(?i)^\s*(figure|table|algorithm)\b", text):
+            kind, required, reason = "formula_label", False, "contained continuation/formula fragment merged with adjacent block"
         elif algo_caption and (ALGO_LINE.search(text) or (chars <= 12 and any(ch in text for ch in "𝑈∈←×"))) and chars < 400:
             kind, required, reason = "algorithm_line", False, "algorithm listing: kept as formal structure"
         elif _is_formula_block(page, rect, text):
@@ -189,8 +223,11 @@ def annotate(page: pymupdf.Page, page_index: int, blocks: list[dict[str, Any]]) 
             kind, required, reason = "formula_label", False, "equation number / numeric label"
         elif re.fullmatch(r"(\d+\s*\n?)+", text.strip()) and chars <= 20:
             kind, required, reason = "line_number", False, "algorithm/table line numbers"
-        elif body_size and size < body_size * 0.88 and rect.y0 > height * 0.72 and chars < 400:
-            kind, required, reason = "footnote", False, "footnote / small print"
+        elif body_size and (size < min(7.5, body_size * 0.75) or (size < body_size * 0.92 and rect.y0 > height * 0.72)) and chars < 400:
+            if rect.y0 > height * 0.72:
+                kind, required, reason = "footnote", False, "footnote / small print"
+            else:
+                kind, required, reason = "figure_label", False, "small figure/diagram label (kept as artwork, not body prose)"
         elif kind in ("reference_item",):
             required = False
 
@@ -222,8 +259,8 @@ def main(argv: list[str] | None = None) -> int:
                 ann["body_blocks"] = sum(1 for b in ann["blocks"] if b.get("kind") == "body" and b.get("required"))
         finally:
             doc.close()
-    data["annotation_revision"] = 2
-    data["annotation_rules"] = "metadata/reference/figure-label/footnote/furniture excluded from required coverage"
+    data["annotation_revision"] = 3
+    data["annotation_rules"] = "metadata/reference/figure-label/footnote/contained-formula-fragment/furniture excluded from required coverage"
     data["reannotated_at"] = now()
     out = Path(args.out) if args.out else path
     out.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")

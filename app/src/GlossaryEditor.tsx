@@ -53,6 +53,44 @@ function csvCell(value: string): string {
   return /[",\r\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
 }
 
+/** Parse CSV records across quoted newlines, preserving embedded quotes/newlines. */
+function parseCsvRecords(text: string): string[][] {
+  const records: string[][] = [];
+  let record: string[] = [];
+  let cell = "";
+  let quoted = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (quoted) {
+      if (char === '"') {
+        if (text[index + 1] === '"') { cell += '"'; index += 1; }
+        else quoted = false;
+      } else cell += char;
+      continue;
+    }
+    if (char === '"' && cell.trim() === "") {
+      quoted = true;
+      cell = "";
+    } else if (char === ",") {
+      record.push(cell);
+      cell = "";
+    } else if (char === "\n" || char === "\r") {
+      if (char === "\r" && text[index + 1] === "\n") index += 1;
+      record.push(cell);
+      records.push(record);
+      record = [];
+      cell = "";
+    } else {
+      cell += char;
+    }
+  }
+  if (cell.length || record.length) {
+    record.push(cell);
+    records.push(record);
+  }
+  return records;
+}
+
 /**
  * Trim, validate and deduplicate terms. Rows need a non-empty source *and* target;
  * the first occurrence of a source wins (case-insensitive) so two mappings for the
@@ -81,9 +119,8 @@ export function normalizeGlossaryTerms(terms: GlossaryTerm[]): GlossaryTerm[] {
  */
 export function parseGlossaryCsv(text: string): GlossaryTerm[] {
   const terms: GlossaryTerm[] = [];
-  for (const line of text.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    const cells = splitCsvLine(line);
+  for (const record of parseCsvRecords(text)) {
+    const cells = record.map((value) => value.trim());
     const source = cells[0] ?? "";
     const target = cells[1] ?? "";
     if (!source && !target) continue;

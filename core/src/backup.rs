@@ -122,6 +122,11 @@ pub fn restore(source:&Path,parent:&Path)->Result<Value>{
         // cursors.  Clearing them replayed old commits and manufactured ghost
         // conflicts whose "remote" side was stale content.
         let fk=conn.prepare("PRAGMA foreign_key_check")?.exists([])?;ensure!(!fk,"数据库关系校验失败");
+        // Version lineage: a translated version's source_version_id must point
+        // at a source attachment belonging to the same paper.  This is not a
+        // foreign key, so validate it explicitly before exposing the restore.
+        let broken_lineage:i64=conn.query_row("SELECT EXISTS(SELECT 1 FROM versions v WHERE v.source_version_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM versions s WHERE s.id=v.source_version_id AND s.paper_id=v.paper_id AND s.kind='source'))",[],|r|r.get(0))?;
+        ensure!(broken_lineage==0,"备份中的译文版本关联无效");
         for (rel, sha) in attachment_paths(&conn)? {
             ensure!(safe_path(&rel),"恢复备份附件路径非法：{rel}");
             let target=temp.join(&rel);
@@ -189,6 +194,26 @@ mod tests {
         restored_images.sort();
         images.sort();
         assert_eq!(restored_images, images, "each snapshot keeps its own image");
+        drop(lib);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_rejects_a_broken_translation_source_relation() {
+        let root = temp_dir("lineage");
+        let lib = Library::new(&root.join("library")).unwrap();
+        let pdf = root.join("library/files/x.pdf");
+        fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../samples/generated/narrow-column.pdf"), &pdf).unwrap();
+        let sha = sha256_file(&pdf).unwrap();
+        let len = pdf.metadata().unwrap().len() as i64;
+        lib.conn().execute("INSERT INTO papers(id,title,authors,imported_at,updated_at) VALUES('p','Paper','',0,0)", []).unwrap();
+        lib.conn().execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,lang,created_at) VALUES('s','p','source',?,'files/x.pdf',1,?,'en',0)", params![sha, len]).unwrap();
+        lib.conn().execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,lang,created_at,source_version_id) VALUES('t','p','translated',?,'files/x.pdf',1,?,'zh',1,'missing-source')", params![sha, len]).unwrap();
+        let backup = create(&lib, &root.join("backups")).unwrap();
+        let backup_path = PathBuf::from(backup["path"].as_str().unwrap());
+        let error = restore(&backup_path, &root.join("restored")).unwrap_err().to_string();
+        assert!(error.contains("译文版本关联无效"), "{error}");
+        assert!(!root.join("restored").read_dir().map(|mut d| d.next().is_some()).unwrap_or(false), "failed restore must leave no partial library");
         drop(lib);
         fs::remove_dir_all(root).unwrap();
     }

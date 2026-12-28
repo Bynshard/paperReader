@@ -11,6 +11,8 @@ export type Version = {
   model?: string | null;
   created_at: number;
   source_version_id?: string | null;
+  /** Partial-range request marker; 'legacy' historical translations have no page_map. */
+  task_pages?: string | null;
   historical?: boolean;
   available?: boolean;
   /** Partial translation: 0-based SOURCE page indexes; null/absent = identity. */
@@ -36,6 +38,9 @@ export type Paper = {
   venue?: string | null;
   doi?: string | null;
   arxiv?: string | null;
+  volume?: string | null;
+  issue?: string | null;
+  pages?: string | null;
   abstract?: string | null;
   imported_at: number;
   updated_at: number;
@@ -61,6 +66,8 @@ export type Paper = {
   last_read_version_id?: string | null;
   reading_positions?: { version_id: string; page: number; fraction: number; mode: string; read_at: number }[];
   versions: Version[];
+  /** Web source pages captured by the browser connector / DOI import. */
+  source_urls?: string[];
 };
 
 export type Block = {
@@ -78,8 +85,10 @@ export type PaperSummary = Omit<Paper, "versions" | "abstract" | "notes"> & {
   last_read_page?: number | null;
   /** Page count of the primary source PDF, for the “在读 p.x/y” progress cell. */
   total_pages?: number | null;
-  /** First body match for the active full-text query (0-based page). */
-  match_snippet?: { page: number; text: string; version_id?: string | null } | null;
+  /** Search hit source: body/ocr/notes/annotation/title/metadata/short_note/tag. */
+  match_source?: string | null;
+  /** First search match for the active query (page is null for non-PDF hits). */
+  match_snippet?: { page?: number | null; text: string; version_id?: string | null; source?: string | null } | null;
 };
 export type PaperSort = "recent" | "title" | "year" | "citations";
 export type PaperPageOptions = {
@@ -140,8 +149,8 @@ export type AppInfo = {
   chatThinking?: boolean;
 };
 
-/** 服务商预设：DeepSeek 官方 / OpenAI 兼容 / 自定义中转或本地模型。 */
-export type ProviderPreset = "deepseek" | "openai" | "custom";
+/** 服务商预设：DeepSeek 官方 / OpenCode Go / OpenAI 兼容 / 自定义中转或本地模型。 */
+export type ProviderPreset = "deepseek" | "opencode_go" | "openai" | "custom";
 
 /**
  * 导出/定位版本 PDF 的入参。桌面端走 `pdf:export` / `pdf:reveal` IPC，

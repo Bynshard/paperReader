@@ -106,3 +106,15 @@ describe('Batch E duplicate merge (FEAT-UX-02)', () => {
     expect(screen.getByText('Paper A')).toBeTruthy();
   });
 });
+
+it('retries a failed detail read before enabling merge', async () => {
+  mocks.listDuplicates.mockResolvedValue(oneGroup);
+  mocks.getPaper.mockImplementationOnce(async () => paper('a')).mockRejectedValueOnce(new Error('读取超时')).mockResolvedValueOnce(paper('b'));
+  mount();
+  await screen.findByText(/详情读取失败：读取超时/);
+  const merge = screen.getByRole<HTMLButtonElement>('button', { name: '合并为一条' });
+  expect(merge.disabled).toBe(true);
+  fireEvent.click(screen.getByText('重试读取'));
+  await waitFor(() => expect(merge.disabled).toBe(false));
+  expect(mocks.getPaper).toHaveBeenLastCalledWith('b');
+});

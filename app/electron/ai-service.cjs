@@ -96,8 +96,16 @@ function createAiService({directory,call,openExternal,emit,client,codexBinary}){
     },
     async run(p){
       if(settingsError)throw new Error(settingsError);
+      // Selection translation always goes through the sidecar gateway, even
+      // when chat is configured for Codex.  The sidecar owns the translation
+      // credentials and the request id keeps streaming/cancellation aligned.
+      if(p&&p.kind==='translate'){
+        const params={text:p.question};
+        if(typeof p.request_id==='string')params.request_id=p.request_id;
+        const r=await call('translate_text',params,300000);
+        return {answer:r.text,sources:[]};
+      }
       if(settings.provider!=='codex'){
-        if(p.kind==='translate'){const r=await call('translate_text',{text:p.question},300000);return {answer:r.text,sources:[]};}
         // Optional chat-only model (e.g. a stronger reasoning model while
         // translation stays on a cheap fast model).  `thinking` is an explicit
         // per-turn switch (Batch G2/G6): it must reach the sidecar untouched so
@@ -141,7 +149,9 @@ function createAiService({directory,call,openExternal,emit,client,codexBinary}){
     },
     async cancel(p) {
       const turn = current;
-      if (!turn || turn.id !== p?.request_id) return codex.cancel(p?.request_id);
+      // Lookups (claim lookup etc.) are owned by the sidecar even when chat is
+      // configured for Codex, so there is no Codex turn to cancel.
+      if (!turn || turn.id !== p?.request_id) return call('ai_cancel', { request_id: p?.request_id }, 5000).catch(() => undefined);
       turn.cancelled = true;
       const result = turn.provider === 'codex'
         ? await codex.cancel(turn.id)

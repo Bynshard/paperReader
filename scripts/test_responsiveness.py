@@ -14,11 +14,11 @@ class Responsiveness(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='moonlight-responsive-') as directory:
             base=Path(directory)
             paths=[]
-            for i in range(24):
+            for i in range(100):
                 path=base/f'{i}.pdf'
                 with pymupdf.open() as doc:
                     doc.set_metadata(dict(title=f'Queue test {i}'))
-                    for p in range(12):
+                    for p in range(4):
                         page=doc.new_page()
                         page.insert_textbox((40,40,550,780),
                             f'Document {i} page {p}. '+('Repeatable academic text for actual import. '*100),fontsize=9)
@@ -41,7 +41,7 @@ class Responsiveness(unittest.TestCase):
                 self.assertLess(max(delays),1.,'interactive RPC stalled for over one second')
                 result=core.result(batch)
                 self.assertTrue(all(item['status']=='imported' for item in result))
-                self.assertEqual(core.call('list_papers_page')['total'],24)
+                self.assertEqual(core.call('list_papers_page')['total'],100)
                 rejected=0
                 for waiter in overflow:
                     response=waiter.get(timeout=30)

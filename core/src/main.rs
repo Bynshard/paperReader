@@ -409,7 +409,7 @@ fn executor_for(method: &str) -> Option<Executor> {
         "explain" | "translate_text" | "ai_digest" | "claim_verify" | "organize_plan" | "synthesis_matrix" | "translation_probe" | "refresh_citations"
         | "refresh_metadata" | "check_babeldoc" | "fetch_models" => Some(Executor::Network),
         // 会批量写库或搬运大文件的本地重任务，必须串行。
-        "import_pdfs" | "import_pdf_with_metadata" | "zotero_import" | "zotero_api_import" | "export" | "export_annotated_pdf"
+        "import_pdfs" | "import_pdf_with_metadata" | "capture_web" | "zotero_import" | "zotero_api_import" | "export" | "export_annotated_pdf"
         | "backup_create" | "backup_restore" | "purge_paper" | "empty_trash"
         | "sync_start" | "sync_test" | "sync_resolve" | "zotero_probe" => Some(Executor::LocalWrite),
         // FEAT-UX-02/03/04: merging rewrites many rows, bibliography import
@@ -530,6 +530,7 @@ fn dispatch(lib: &Arc<Library>, method: &str, params: &Value) -> Result<Value> {
             Ok(Value::Array(lib.import_paths(paths)))
         }
         "import_pdf_with_metadata" => lib.import_pdf_with_metadata(params),
+        "capture_web" => lib.capture_web(params),
         "list_papers" => Ok(Value::Array(lib.list_papers(
             params.get("query").and_then(|v| v.as_str()).unwrap_or(""),
             params.get("category").and_then(|v| v.as_str()),
@@ -610,7 +611,7 @@ fn dispatch(lib: &Arc<Library>, method: &str, params: &Value) -> Result<Value> {
         "refresh_metadata" => lib.refresh_metadata(params),
         "add_category" => lib.add_category(&param_str(params, "name")?),
         "list_annotations" => Ok(Value::Array(lib.list_annotations(&param_str(params, "paper_id")?)?)),
-        "add_annotation" => lib.add_annotation_with_style(
+        "add_annotation" => lib.add_annotation_with_slices(
             &param_str(params, "paper_id")?,
             params.get("page").and_then(|v| v.as_i64()).unwrap_or(0),
             params.get("rects").cloned().unwrap_or(json!([])),
@@ -621,6 +622,7 @@ fn dispatch(lib: &Arc<Library>, method: &str, params: &Value) -> Result<Value> {
             params.get("style").and_then(|v| v.as_str()).unwrap_or("highlight"),
             params.get("version_kind").and_then(|v| v.as_str()).unwrap_or("source"),
             params.get("version_id").and_then(|v| v.as_str()),
+            params.get("extra_slices"),
         ),
         "update_annotation" => {
             lib.update_annotation(&param_str(params, "annotation_id")?, params.get("fields").unwrap_or(&json!({})))?;
@@ -697,10 +699,12 @@ fn dispatch(lib: &Arc<Library>, method: &str, params: &Value) -> Result<Value> {
             &param_str(params, "version_id")?,
             params.get("page").and_then(|v| v.as_i64()).unwrap_or(0),
         )?)),
-        "search_blocks" => Ok(Value::Array(lib.search_blocks(
+        "search_blocks" => Ok(Value::Array(lib.search_blocks_scoped(
             &param_str(params, "paper_id")?,
             &param_str(params, "query")?,
             params.get("limit").and_then(|v| v.as_i64()).unwrap_or(20),
+            params.get("version_id").and_then(Value::as_str),
+            params.get("include_all_versions").and_then(Value::as_bool).unwrap_or(false),
         )?)),
         "zotero_probe" => Ok(zotero::probe(params.get("data_dir").and_then(|v| v.as_str()))),
         "zotero_files" => zotero_local::list_files(lib,&param_str(params,"paper_id")?),

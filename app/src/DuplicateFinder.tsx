@@ -25,6 +25,8 @@ export default function DuplicateFinder({ onClose, onOpen, onChanged }: Props) {
   const [error, setError] = useState("");
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState("");
+  const [detailErrors, setDetailErrors] = useState<Record<string, string>>({});
+  const [retrying, setRetrying] = useState("");
 
   /**
    * The merge updates several tables at once, so keep the local duplicate view
@@ -40,19 +42,31 @@ export default function DuplicateFinder({ onClose, onOpen, onChanged }: Props) {
     const result = await api.listDuplicates();
     const next = result.groups || [];
     const ids = [...new Set(next.flatMap((group) => group.paper_ids))];
-    const rows: Array<Paper | null> = [];
+    const rows: Paper[] = [];
+    const errors: Record<string, string> = {};
     for (let i = 0; i < ids.length; i += 16) {
-      rows.push(...await Promise.all(ids.slice(i, i + 16).map((id) => api.getPaper(id).catch(() => null))));
+      const batch = await Promise.all(ids.slice(i, i + 16).map(async (id) => {
+        try {
+          return { id, paper: await api.getPaper(id), error: "" };
+        } catch (e) {
+          return { id, paper: null, error: String((e as Error).message || e) };
+        }
+      }));
+      for (const entry of batch) {
+        if (entry.paper) rows.push(entry.paper);
+        else errors[entry.id] = entry.error;
+      }
     }
-    return { next, rows: rows.filter(Boolean) as Paper[] };
+    return { next, rows, errors };
   };
 
   useEffect(() => {
     let alive = true;
-    load().then(({ next, rows }) => {
+    load().then(({ next, rows, errors }) => {
       if (!alive) return;
       setGroups(next);
       setPapers(Object.fromEntries(rows.map((paper) => [paper.id, paper])));
+      setDetailErrors(errors);
       setPrimary(Object.fromEntries(next.map((group) => [groupKey(group), group.paper_ids[0] ?? ""])));
     }).catch((e) => { if (alive) { setGroups([]); setError((e as Error).message); } });
     return () => { alive = false; };
@@ -60,14 +74,38 @@ export default function DuplicateFinder({ onClose, onOpen, onChanged }: Props) {
   }, []);
 
   const reload = async () => {
-    const { next, rows } = await load();
+    const { next, rows, errors } = await load();
     setGroups(next);
     setPapers((old) => ({ ...old, ...Object.fromEntries(rows.map((paper) => [paper.id, paper])) }));
+    setDetailErrors(errors);
     setPrimary((old) => Object.fromEntries(next.map((group) => {
       const key = groupKey(group);
       const chosen = old[key];
       return [key, chosen && group.paper_ids.includes(chosen) ? chosen : group.paper_ids[0] ?? ""];
     })));
+  };
+
+  const retryDetails = async (group: Group) => {
+    const missing = group.paper_ids.filter((id) => !papers[id]);
+    if (!missing.length || retrying) return;
+    setRetrying(groupKey(group));
+    try {
+      const results = await Promise.all(missing.map(async (id) => {
+        try { return { id, paper: await api.getPaper(id), error: "" }; }
+        catch (e) { return { id, paper: null, error: String((e as Error).message || e) }; }
+      }));
+      setPapers((old) => ({ ...old, ...Object.fromEntries(results.filter((entry) => entry.paper).map((entry) => [entry.id, entry.paper as Paper])) }));
+      setDetailErrors((old) => {
+        const next = { ...old };
+        for (const entry of results) {
+          if (entry.paper) delete next[entry.id];
+          else next[entry.id] = entry.error;
+        }
+        return next;
+      });
+    } finally {
+      setRetrying("");
+    }
   };
 
   const total = useMemo(() => (groups || []).reduce((sum, group) => sum + group.count, 0), [groups]);
@@ -137,6 +175,8 @@ export default function DuplicateFinder({ onClose, onOpen, onChanged }: Props) {
             const key = groupKey(group);
             const { primaryId, others, versions, notes } = impactOf(group);
             const merging = busy === key;
+            const missingIds = group.paper_ids.filter((id) => !papers[id]);
+            const detailError = missingIds.map((id) => detailErrors[id]).find(Boolean) || "";
             return <article className="duplicate-group" key={key} data-group={key}>
               <div className="duplicate-head"><span className={`dup-kind ${group.kind}`}>{kindLabel(group.kind)}</span><span className="dup-key" title={group.key}>{group.key}</span><span className="muted small">{group.count} 条</span></div>
               {group.paper_ids.map((id) => {
@@ -156,11 +196,15 @@ export default function DuplicateFinder({ onClose, onOpen, onChanged }: Props) {
                   </button>
                 </div>;
               })}
+              {detailError && <div className="error-box small duplicate-detail-error" role="alert">
+                详情读取失败：{detailError}
+                <button type="button" className="link" disabled={!!retrying} onClick={() => void retryDetails(group)}>重试读取</button>
+              </div>}
               <div className="duplicate-actions">
                 <span className="dup-impact" role="status">
                   {others.length === 0 ? "已全部选定为主条目" : `将合入 ${others.length} 条（${versions} 个 PDF 版本${notes ? `、${notes} 条笔记` : ""}）+ 批注、标签与目录`}
                 </span>
-                <button className="btn primary tiny" disabled={others.length === 0 || merging} onClick={() => void merge(group)}>
+                <button className="btn primary tiny" disabled={others.length === 0 || merging || missingIds.length > 0} onClick={() => void merge(group)}>
                   {merging ? <><Loader2 className="spin" size={13} />合并中…</> : "合并为一条"}
                 </button>
               </div>

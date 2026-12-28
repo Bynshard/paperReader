@@ -1627,6 +1627,18 @@ fn cleanup_run_dir(run_dir: &Path) {
 /// medium reasoning and stops BabelDOC from sending `temperature: 0`, which
 /// strict reasoning requests reject.  Term extraction always stays `none`:
 /// extracting terms never needs slow reasoning.
+/// Maximum runtime for one translation command.  Overridable for tests and
+/// long local jobs through `MOONLIGHT_TRANSLATION_TIMEOUT_SECS`; the default is
+/// two hours so a hung engine cannot leave a job running forever.
+fn translation_timeout() -> Duration {
+    let seconds = std::env::var("MOONLIGHT_TRANSLATION_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(2 * 60 * 60);
+    Duration::from_secs(seconds)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_translation(library: Arc<Library>, job_id: String, paper_id: String, source_path: PathBuf, pages: Option<String>, source_version_id: Option<String>, thinking: bool) {
     let cancel = library.cancel_flag(&job_id);
@@ -1733,7 +1745,7 @@ pub fn run_translation(library: Arc<Library>, job_id: String, paper_id: String, 
         let mut log_file = log;
         let mut last_phase = String::new();
         let mut progress = ProgressTracker::new(started);
-        let status = wait_for_engine(&mut child, stdout, &cancel, |line| {
+        let status = wait_for_engine(&mut child, stdout, &cancel, Some(translation_timeout()), |line| {
             let _ = writeln!(log_file, "{line}");
             let phase = if line.contains("Translating") || line.contains("Translate paragraph") {
                 "translating"
@@ -1817,6 +1829,7 @@ fn wait_for_engine(
     child: &mut std::process::Child,
     stdout: std::process::ChildStdout,
     cancel: &AtomicBool,
+    timeout: Option<Duration>,
     mut on_line: impl FnMut(String),
 ) -> Result<std::process::ExitStatus> {
     let (send, recv) = std::sync::mpsc::sync_channel(128);
@@ -1828,12 +1841,19 @@ fn wait_for_engine(
             bytes.clear();
         }
     });
+    let started = Instant::now();
     let mut cancelling_since: Option<Instant> = None;
+    let mut timed_out = false;
     let mut exited_at = None;
     let mut status = None;
     let mut eof = false;
     loop {
-        if cancel.load(Ordering::SeqCst) {
+        let deadline_passed = timeout.is_some_and(|limit| started.elapsed() >= limit);
+        if deadline_passed && !timed_out {
+            timed_out = true;
+            cancelling_since = Some(Instant::now());
+        }
+        if cancel.load(Ordering::SeqCst) || timed_out {
             let first = cancelling_since.is_none();
             let since = cancelling_since.get_or_insert_with(Instant::now);
             #[cfg(unix)]
@@ -1848,6 +1868,15 @@ fn wait_for_engine(
             }
             #[cfg(not(any(unix,windows)))]
             {let _=(first,since);let _=child.kill();}
+            if timed_out && since.elapsed() >= Duration::from_secs(3) {
+                // A process that ignores TERM must still not hang the queue.
+                #[cfg(unix)]
+                unsafe { libc::killpg(child.id() as i32, libc::SIGKILL); }
+                let _ = child.kill();
+                let _ = child.wait();
+                let seconds = timeout.map(|value| value.as_secs()).unwrap_or_default();
+                anyhow::bail!("翻译超时（超过 {seconds} 秒），进程已终止，可重试");
+            }
         }
         if eof {
             std::thread::sleep(Duration::from_millis(50));
@@ -1863,6 +1892,10 @@ fn wait_for_engine(
             let exited = exited_at.get_or_insert_with(Instant::now);
             if eof || exited.elapsed() >= Duration::from_secs(1) {
                 while let Ok(line) = recv.try_recv() { on_line(line); }
+                if timed_out {
+                    let seconds = timeout.map(|value| value.as_secs()).unwrap_or_default();
+                    anyhow::bail!("翻译超时（超过 {seconds} 秒），进程已终止，可重试");
+                }
                 return Ok(status);
             }
         }
@@ -1882,8 +1915,38 @@ mod tests {
         let stdout=child.stdout.take().unwrap();
         let cancel=AtomicBool::new(true);
         let started=Instant::now();
-        assert!(!wait_for_engine(&mut child,stdout,&cancel, |_|{}).unwrap().success());
+        assert!(!wait_for_engine(&mut child,stdout,&cancel, None, |_|{}).unwrap().success());
         assert!(started.elapsed()<Duration::from_secs(3));
+    }
+
+    #[test]
+    fn partial_line_then_nonzero_exit_is_delivered_and_fails() {
+        use std::os::unix::process::CommandExt;
+        let mut command=Command::new("sh");
+        command.args(["-c", "printf 'half-line-without-newline'; exit 3"]).stdout(Stdio::piped());
+        unsafe { command.pre_exec(|| { libc::setsid(); Ok(()) }); }
+        let mut child=command.spawn().unwrap();
+        let stdout=child.stdout.take().unwrap();
+        let cancel=AtomicBool::new(false);
+        let mut lines=Vec::new();
+        let status=wait_for_engine(&mut child,stdout,&cancel,None,|line| lines.push(line)).unwrap();
+        assert!(!status.success());
+        assert!(lines.iter().any(|line| line.contains("half-line-without-newline")), "{lines:?}");
+    }
+
+    #[test]
+    fn times_out_a_silent_engine_and_returns_actionable_error() {
+        use std::os::unix::process::CommandExt;
+        let mut command=Command::new("sh");
+        command.args(["-c", "sleep 30"]).stdout(Stdio::piped());
+        unsafe { command.pre_exec(|| { libc::setsid(); Ok(()) }); }
+        let mut child=command.spawn().unwrap();
+        let stdout=child.stdout.take().unwrap();
+        let cancel=AtomicBool::new(false);
+        let started=Instant::now();
+        let error=wait_for_engine(&mut child,stdout,&cancel,Some(Duration::from_millis(150)),|_|{}).unwrap_err().to_string();
+        assert!(error.contains("超时"), "{error}");
+        assert!(started.elapsed()<Duration::from_secs(4));
     }
 }
 

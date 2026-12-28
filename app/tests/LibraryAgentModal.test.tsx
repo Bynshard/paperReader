@@ -194,6 +194,25 @@ describe('LibraryAgentModal plan/apply (FEAT-AI-04)', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it('preserves manual off-page tag edits after preview and offers retry', async () => {
+    mocks.organizePlan.mockResolvedValueOnce({
+      plan: [{ paper_id: 'p2', title: 'Paper 2', before: { tags: ['manual'] }, after: { tags: ['AI-TAG'] }, reason: '主题标签', expected_updated_at: 7 }],
+    });
+    mocks.getPaper.mockResolvedValueOnce({ id: 'p2', title: 'Paper 2', updated_at: 9, tags: [{ id: 't', name: 'manual' }, { id: 'm', name: 'new-manual' }] });
+    const { onApplied, onClose } = mount();
+    fireEvent.click(screen.getByRole('button', { name: '生成规范标签' }));
+    fireEvent.click(screen.getByRole('button', { name: '生成整理计划' }));
+    await screen.findByRole('list', { name: '整理变更预览' });
+    fireEvent.click(screen.getByRole('button', { name: '应用已选变更' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('预览后被更新');
+    expect(alert.textContent).toContain('保留当前的人工修改');
+    expect(mocks.bulkAssign).not.toHaveBeenCalled();
+    expect(onApplied).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: /重试失败分组（1 篇）/ })).toBeTruthy();
+  });
+
   it('WIDE-13: uses the revision returned with the preview for an off-page paper', async () => {
     mocks.organizePlan.mockResolvedValueOnce({
       plan: [{ paper_id: 'p2', title: 'Paper 2', before: { short_note: '' }, after: { short_note: '页外论文的新速记' }, reason: '概括', expected_updated_at: 7 }],

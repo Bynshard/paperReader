@@ -9,6 +9,8 @@ pub fn initialize(conn:&rusqlite::Connection)->Result<()> {
         ("categories","parent_id","TEXT"),("papers","short_note","TEXT NOT NULL DEFAULT ''"),
         ("papers","citation_count","INTEGER"),("papers","citation_source","TEXT"),
         ("papers","citation_updated_at","INTEGER"),("papers","citation_url","TEXT"),
+        ("papers","source_urls","TEXT"),
+        ("papers","volume","TEXT"),("papers","issue","TEXT"),("papers","pages","TEXT"),
     ] {
         let exists=conn.prepare(&format!("PRAGMA table_info({table})"))?.query_map([],|r|r.get::<_,String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?.iter().any(|name|name==column);
         if !exists{conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"))?;}
@@ -293,11 +295,15 @@ struct MergeRow {
     notes: String,
     favorite: i64,
     read_status: String,
+    source_urls: Option<String>,
+    volume: Option<String>,
+    issue: Option<String>,
+    pages: Option<String>,
 }
 
 fn read_merge_row(conn: &rusqlite::Connection, paper_id: &str) -> Result<MergeRow> {
     conn.query_row(
-        "SELECT authors,year,venue,doi,arxiv,abstract,short_note,notes,favorite,read_status FROM papers WHERE id=? AND deleted_at IS NULL",
+        "SELECT authors,year,venue,doi,arxiv,abstract,short_note,notes,favorite,read_status,source_urls,volume,issue,pages FROM papers WHERE id=? AND deleted_at IS NULL",
         [paper_id],
         |row| {
             Ok(MergeRow {
@@ -311,6 +317,10 @@ fn read_merge_row(conn: &rusqlite::Connection, paper_id: &str) -> Result<MergeRo
                 notes: row.get(7)?,
                 favorite: row.get(8)?,
                 read_status: row.get(9)?,
+                source_urls: row.get(10)?,
+                volume: row.get(11)?,
+                issue: row.get(12)?,
+                pages: row.get(13)?,
             })
         },
     )
@@ -364,6 +374,9 @@ pub fn merge_papers(lib: &Library, p: &Value) -> Result<Value> {
             fill_blank(&mut primary.venue, &secondary.venue);
             fill_blank(&mut primary.doi, &secondary.doi);
             fill_blank(&mut primary.arxiv, &secondary.arxiv);
+            fill_blank(&mut primary.volume, &secondary.volume);
+            fill_blank(&mut primary.issue, &secondary.issue);
+            fill_blank(&mut primary.pages, &secondary.pages);
             fill_blank(&mut primary.abstract_text, &secondary.abstract_text);
             if primary.short_note.trim().is_empty() {
                 primary.short_note = secondary.short_note.trim().to_string();
@@ -372,6 +385,13 @@ pub fn merge_papers(lib: &Library, p: &Value) -> Result<Value> {
             primary.favorite = primary.favorite.max(secondary.favorite);
             if status_rank(&secondary.read_status) > status_rank(&primary.read_status) {
                 primary.read_status = secondary.read_status.clone();
+            }
+            let mut merged_urls = crate::library::parse_source_urls(primary.source_urls.as_deref());
+            for url in crate::library::parse_source_urls(secondary.source_urls.as_deref()) {
+                if !merged_urls.iter().any(|existing| existing == &url) { merged_urls.push(url); }
+            }
+            if !merged_urls.is_empty() {
+                primary.source_urls = Some(serde_json::to_string(&merged_urls)?);
             }
 
             // 2. Versions: identical PDFs (same sha256 + kind) already exist on
@@ -488,18 +508,22 @@ pub fn merge_papers(lib: &Library, p: &Value) -> Result<Value> {
             tx.execute("DELETE FROM papers WHERE id=?", [secondary_id])?;
         }
         tx.execute(
-            "UPDATE papers SET authors=?,year=?,venue=?,doi=?,arxiv=?,abstract=?,short_note=?,notes=?,favorite=?,read_status=?,updated_at=max(updated_at+1,?) WHERE id=?",
+            "UPDATE papers SET authors=?,year=?,venue=?,doi=?,arxiv=?,volume=?,issue=?,pages=?,abstract=?,short_note=?,notes=?,favorite=?,read_status=?,source_urls=?,updated_at=max(updated_at+1,?) WHERE id=?",
             params![
                 primary.authors.trim(),
                 primary.year,
                 primary.venue,
                 primary.doi,
                 primary.arxiv,
+                primary.volume,
+                primary.issue,
+                primary.pages,
                 primary.abstract_text,
                 primary.short_note.trim(),
                 primary.notes,
                 primary.favorite,
                 primary.read_status,
+                primary.source_urls,
                 now_ms(),
                 primary_id,
             ],

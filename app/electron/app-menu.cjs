@@ -87,7 +87,13 @@ function createMenuTemplate(commands = {}) {
     },
     {
       label: menuLabel('帮助', 'H'),
-      submenu: [item(commands, 'about', '关于 Moonlight')],
+      submenu: [
+        item(commands, 'saveDiagnostics', '保存诊断日志…'),
+        item(commands, 'saveErrors', '保存错误日志…'),
+        item(commands, 'openDiagnostics', '打开诊断日志目录'),
+        { type: 'separator' },
+        item(commands, 'about', '关于 Moonlight'),
+      ],
     },
   ];
 }

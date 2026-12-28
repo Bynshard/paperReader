@@ -79,6 +79,33 @@ test('a failed hot reload keeps pending_restart and reports a readable reason',(
  assert.equal(restored.environment().MOONLIGHT_MODEL,config.model);
 }));
 
+test('a saved key is only reused for the endpoint it was saved for',()=>fixture(async file=>{
+ const {call,calls}=recorder({translation_probe:params=>({ok:true,model:params.model})});
+ const store=createTranslationSettings({file,safeStorage,env:{},call});await store.load();await store.save(config);calls.length=0;
+ // Same endpoint (a trailing slash is not a new endpoint): the stored key is reused.
+ const same=await store.test({base_url:config.base_url+'/'});
+ assert.equal(same.ok,true);
+ assert.equal(calls[0].method,'translation_probe');
+ assert.equal(calls[0].params.base_url,config.base_url);
+ assert.equal(calls[0].params.api_key,config.api_key,'同一地址留空 Key 时复用已保存的 Key');
+ // A different endpoint never receives the stored credential.
+ const switched=await store.test({base_url:'https://attacker.example/v1'});
+ assert.equal(switched.ok,false);
+ assert.match(switched.error,/重新填写 API Key/);
+ assert.equal(calls.length,1,'换地址且未填写 Key 时不应发起探测');
+ assert(!JSON.stringify(calls).includes(config.api_key)||calls[0].params.api_key===config.api_key);
+ assert(!JSON.stringify(switched).includes(config.api_key));
+ // The renderer-facing handle('test') path is the same one.
+ const viaHandle=await store.handle('test',{base_url:'https://attacker.example/v1'});
+ assert.equal(viaHandle.ok,false);
+ assert.match(viaHandle.error,/重新填写 API Key/);
+ assert.equal(calls.length,1);
+ // An explicitly typed key is forwarded to whatever address was typed.
+ await store.test({base_url:'https://attacker.example/v1',api_key:'typed-key'});
+ assert.equal(calls[1].params.api_key,'typed-key');
+ assert.equal(calls[1].params.base_url,'https://attacker.example/v1');
+}));
+
 test('without a sidecar channel a save still requires a restart',()=>fixture(async file=>{
  const store=createTranslationSettings({file,safeStorage,env:{}});await store.load();
  const saved=await store.save(config);
@@ -562,4 +589,56 @@ test('AI-01: two endpoints — environment carries only the translation endpoint
  assert.equal(restored.gatewayParams().base_url,'https://translate.example/v1');
  assert.equal(restored.gatewayParams().chat_upstream,'https://qa.example/v1');
  assert.equal(restored.gatewayParams().chat_api_key,'qa-key');
+}));
+
+test('keyless local settings survive restart without the OS keyring', () => fixture(async file => {
+  const locked = {getSelectedStorageBackend: () => 'basic_text', isEncryptionAvailable: () => false};
+  const make = () => createTranslationSettings({file, safeStorage: locked, env: {}});
+  const local = {...config, base_url: 'http://localhost:11434/v1', api_key: ''};
+  await make().save(local);
+  const restored = make();
+  assert.equal((await restored.load()).model, local.model);
+  const contents = await fs.readFile(file, 'utf8');
+  await assert.rejects(restored.save({...local, api_key: 'keep-this-secret'}), /凭据存储/);
+  assert.equal(await fs.readFile(file, 'utf8'), contents);
+
+  const encrypted = createTranslationSettings({file, safeStorage, env: {}});
+  await encrypted.save(config);
+  const protectedContents = await fs.readFile(file, 'utf8');
+  const unavailable = make();
+  assert.ok((await unavailable.load()).error);
+  await assert.rejects(unavailable.save(local), /凭据存储/);
+  assert.equal(await fs.readFile(file, 'utf8'), protectedContents);
+}));
+
+test('company v2 provider credentials survive migration, switching services and restart', () => fixture(async file => {
+  const profiles = {
+    deepseek: {base_url:'https://api.deepseek.com', model:'deepseek-flash', qps:3, api_key:'company-deepseek-key'},
+    opencode_go: {base_url:'https://opencode.ai/inference/go/openai/v1', model:'company-go-model', qps:2, api_key:'company-go-key'},
+    custom: {base_url:'https://relay.example/v1', model:'company-relay', qps:5, api_key:'company-relay-key'},
+  };
+  const old = {version:2, provider:'opencode_go', babeldoc:'', profiles};
+  await fs.writeFile(file, JSON.stringify({encrypted:safeStorage.encryptString(JSON.stringify(old)).toString('base64')}));
+  const {call,calls} = recorder();
+  const store = createTranslationSettings({file,safeStorage,env:{},call});
+  const status = await store.load();
+  assert.equal(status.provider_preset, 'opencode_go');
+  assert.equal(store.gatewayParams().chat_model, profiles.opencode_go.model);
+  assert.equal(store.environment().MOONLIGHT_UPSTREAM_KEY, profiles.opencode_go.api_key);
+  for (const p of Object.values(profiles)) assert(!JSON.stringify(status).includes(p.api_key));
+  await store.test({...status.profiles.deepseek, provider_preset:'deepseek'});
+  assert.equal(calls.at(-1).params.api_key, profiles.deepseek.api_key);
+  await store.save({...status.profiles.custom, provider_preset:'custom', babeldoc:''});
+  assert.equal(store.environment().MOONLIGHT_UPSTREAM_KEY, profiles.custom.api_key);
+  const restored = createTranslationSettings({file,safeStorage,env:{},call});
+  await restored.load();
+  await restored.save({...status.profiles.opencode_go, provider_preset:'opencode_go', babeldoc:''});
+  assert.equal(restored.gatewayParams().api_key, profiles.opencode_go.api_key);
+  const changed = {...status.profiles.opencode_go, provider_preset:'opencode_go', base_url:'https://other.example/v1'};
+  await assert.rejects(restored.save(changed), /API Key/);
+  assert.equal((await restored.test(changed)).ok, false);
+  assert.equal((await restored.fetchModels(changed)).ok, false);
+  const locked = createTranslationSettings({file,safeStorage:{...safeStorage, isEncryptionAvailable:()=>false},env:{}});
+  await locked.load();
+  await assert.rejects(locked.save({base_url:'http://localhost:11434/v1',model:'local',qps:1}), /凭据存储/);
 }));

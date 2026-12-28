@@ -52,13 +52,13 @@ const CLASSIFIERS: Classifier[] = [
     hint: '请先用 PDF 工具解除密码或权限保护，另存为普通 PDF 后再重新导入/翻译。',
   },
   {
-    test: /babeldoc|内置翻译引擎|翻译引擎/,
+    test: /babeldoc[^\n]*(?:not found|missing|unavailable)|(?:not found|missing|未安装|未找到|无法执行)[^\n]*babeldoc|babeldoc[^\n]*(?:未安装|未找到|不存在)|内置翻译引擎未就绪|翻译引擎未就绪/,
     title: '内置翻译引擎未就绪',
     hint: '请在「设置 → 模型与 API（DeepSeek）」检查 BabelDOC 路径，或重新安装内置翻译引擎后重试。',
     action: 'pick-babeldoc',
   },
   {
-    test: /timed? ?out|timeout|connection (?:refused|reset|aborted)|econnrefused|econnreset|ehostunreach|proxy|ssl|tls|certificate|dns|getaddrinfo|enotfound|network (?:error|is unreachable)|网络|代理|连接失败|连接超时/,
+    test: /timed? ?out|timeout|connection (?:refused|reset|aborted)|econnrefused|econnreset|ehostunreach|proxy(?:error|\b)|ssl|tls|certificate|dns|getaddrinfo|enotfound|network (?:error|is unreachable)|网络|代理|连接失败|连接超时/,
     title: '网络或代理连接失败',
     hint: '请检查 Base URL 是否正确、系统代理是否可用，或调大超时设置后重试。',
     action: 'retry',
@@ -91,4 +91,17 @@ export function humanizeError(raw: unknown): HumanizedError {
     hint: '请展开下方「查看原始技术日志」获取详细信息；若反复失败，请把日志反馈给开发者。',
     raw: text,
   };
+}
+
+/** Strip Electron IPC framing and stack details from a renderer-visible error. */
+export function cleanIpcError(raw: unknown, fallback = "操作失败，请稍后重试"): string {
+  let text = typeof raw === "string" ? raw : raw == null ? "" : String((raw as Error).message ?? raw);
+  text = text
+    .replace(/^Error invoking remote method '[^']+':\s*/i, "")
+    .replace(/^Error:\s*/i, "")
+    .split(/\r?\n\s*at\s/)[0]
+    .replace(/Bearer\s+[A-Za-z0-9._~+\/=-]+/gi, "Bearer [已隐藏]")
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|[A-Fa-f0-9]{32,})\b/g, "[已隐藏]")
+    .trim();
+  return text || fallback;
 }

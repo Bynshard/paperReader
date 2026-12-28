@@ -20,6 +20,11 @@ beforeEach(() => {
   api.saveGlossary.mockImplementation(async (terms: { length: number }[]) => ({ ok: true, count: terms.length }));
 });
 
+it('round-trips quoted line breaks in an exported translation', () => {
+  const terms = [{source: 'attention', target: '注意力，第一行\n"第二行"', enabled: true}];
+  expect(parseGlossaryCsv(glossaryToCsv(terms))).toEqual(terms);
+});
+
 describe('GlossaryEditor loading', () => {
   it('starts collapsed, loads terms from the bridge on expand and shows the count', async () => {
     render(<GlossaryEditor />);

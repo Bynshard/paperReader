@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Moonlight 论文采集</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main>
+    <h1>采集中</h1>
+    <p id="page-title" class="muted">正在读取当前页面…</p>
+    <label for="token">插件连接码</label>
+    <input id="token" type="password" autocomplete="off" placeholder="在 Moonlight 设置中复制连接码">
+    <label for="port">本地端口</label>
+    <input id="port" type="number" min="1" max="65535" value="23129">
+    <div class="row">
+      <button id="save" type="button">保存连接码</button>
+      <button id="capture" type="button">采集到论文库</button>
+    </div>
+    <p id="status" class="status" role="status"></p>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>

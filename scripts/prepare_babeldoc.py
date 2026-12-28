@@ -32,6 +32,7 @@ SCRIPT_DIR = ROOT / 'scripts/babeldoc'
 REQUIREMENTS = SCRIPT_DIR / 'requirements-win-py313.txt'
 LAUNCHER_SRC = SCRIPT_DIR / 'babeldoc-launcher.rs'
 CLI_SRC = SCRIPT_DIR / 'babeldoc_cli.py'
+PATCH_SCRIPT = SCRIPT_DIR / 'apply_placeholder_patch.py'
 
 PYTHON_VERSION = '3.13.5'
 PYTHON_EMBED_URL = f'https://www.python.org/ftp/python/{PYTHON_VERSION}/python-{PYTHON_VERSION}-embed-amd64.zip'
@@ -204,6 +205,9 @@ def main() -> int:
         '--no-cache',
         '--link-mode=copy',
         '-r', str(REQUIREMENTS),
+    ])
+    subprocess.check_call([
+        sys.executable, str(PATCH_SCRIPT), '--site-packages', str(site),
     ])
     shutil.copy2(CLI_SRC, DEST / 'babeldoc_cli.py')
     compile_launcher()

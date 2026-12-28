@@ -40,6 +40,30 @@ describe('virtual PDF pages',()=>{
     await waitFor(()=>expect(view.container.querySelector('canvas[data-rendered=true]')).not.toBeNull());
     expect(view.queryByRole('alert')).toBeNull();
   });
+  it('renders a readable page when loading its text or cached OCR fails', async () => {
+    const loadPage = pdf.getPage.getMockImplementation()!;
+    pdf.getPage.mockImplementation(async (page) => ({
+      ...await loadPage(page),
+      getTextContent: async () => { throw new Error('unavailable text layer'); },
+    }));
+    const view = render(<PdfPane bytes={new Uint8Array([1])} scale={1} annotations={[]} side="source"
+      loadOcr={async () => { throw new Error('unavailable OCR cache'); }} />);
+    await waitFor(() => expect(view.container.querySelector('canvas[data-rendered=true]')).not.toBeNull());
+    expect(view.queryByRole('alert')).toBeNull();
+  });
+  it('still opens later pages when the first page cannot be read', async () => {
+    const loadPage = pdf.getPage.getMockImplementation()!;
+    pdf.getPage.mockImplementation(async (page) => {
+      if (page === 1) throw new Error('first page unavailable');
+      return loadPage(page);
+    });
+    let api:PaneApi|null = null;
+    const view = render(<PdfPane bytes={new Uint8Array([1])} scale={1} annotations={[]} side="source"
+      registerApi={(value) => { api = value; }} />);
+    await waitFor(() => expect(api).not.toBeNull());
+    act(() => api!.goTo(2, 0));
+    await waitFor(() => expect(view.container.querySelector('[data-page="2"] canvas[data-rendered=true]')).not.toBeNull());
+  });
   it('resolves zero-based and named PDF destinations using the cropped page viewport',async()=>{
     const document={
       numPages:10,
@@ -71,11 +95,12 @@ describe('virtual PDF pages',()=>{
     }
   });
   it('streams a range-capable URL instead of copying the whole file',async()=>{
-    const view=render(<PdfPane url="moonlight-pdf://version/v-1" scale={1} annotations={[]} side="source"/>);
+    const view=render(<PdfPane url="http://localhost/pdf/v-1" scale={1} annotations={[]} side="source"/>);
     try {
       await waitFor(()=>expect(view.container.querySelector('canvas')).not.toBeNull());
       const options=pdf.getDocument.mock.calls[0][0];
-      expect(options).toEqual({url:'moonlight-pdf://version/v-1',rangeChunkSize:65536});
+      expect(options).toEqual(expect.objectContaining({url:'http://localhost/pdf/v-1',rangeChunkSize:65536,
+        cMapUrl:expect.stringContaining('pdfjs/cmaps/'),cMapPacked:true}));
       expect(options.data).toBeUndefined();
     } finally { view.unmount(); }
   });
@@ -294,6 +319,14 @@ describe('in-text reference matching (FEAT-AI-01)',()=>{
     for(const line of prose) expect(matchTextReference(line)).toBeNull();
     expect(matchTextReference('')).toBeNull();
     expect(matchTextReference(undefined as unknown as string)).toBeNull();
+  });
+  it('leaves numeric intervals alone while resolving nearby unlinked citations',()=>{
+    const line = 'Measurement interval of [2, 3] seconds. Reports include: [1, 2].';
+    expect(matchTextReference(line, line.indexOf('[2, 3]') + 2)).toBeNull();
+    expect(matchTextReference(line, line.indexOf('[1, 2]') + 2)).toMatchObject({ kind: 'citation', queries: ['[1]', '[2]'] });
+    expect(matchTextReference('x ∈ [0, 1]')).toBeNull();
+    expect(matchTextReference('4 samples taken [3, 5] minutes apart')).toBeNull();
+    expect(matchTextReference('Prior work [2–4] reports the baseline')).toMatchObject({ kind: 'citation', queries: ['[2]', '[3]', '[4]'] });
   });
   it('resolves a click on a text-layer span into a reference with its click anchor',async()=>{
     const found=vi.fn();

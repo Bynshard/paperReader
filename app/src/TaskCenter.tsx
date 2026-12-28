@@ -88,7 +88,7 @@ export default function TaskCenter({ onClose, onOpen, onOpenSettings, onPickBabe
         }
       }
     });
-    return () => { lastApplied.current = listRequest.current; clearInterval(timer); off(); };
+    return () => { clearInterval(timer); off(); };
   }, [refresh]);
   const act = async (job: JobWithThinking, retry: boolean, thinking?: boolean) => {
     setBusy(true); setActionError("");

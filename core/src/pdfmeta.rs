@@ -26,6 +26,10 @@ pub struct PdfMeta {
     pub arxiv: Option<String>,
     pub abstract_text: Option<String>,
     pub pages: i64,
+    #[serde(default)]
+    pub unextracted_pages: i64,
+    #[serde(default)]
+    pub failed_text_pages: Vec<usize>,
 }
 
 fn info_string(doc: &Document, key: &[u8]) -> Option<String> {
@@ -93,6 +97,12 @@ pub fn inspect(path: &Path) -> Result<(PdfMeta, String)> {
             worker.input.flush()?;
             let mut line = String::new();
             ensure!(worker.output.read_line(&mut line)? != 0, "PDF 元数据进程意外退出");
+            let validation: Value = serde_json::from_str(&line)?;
+            if let Some(error) = validation.get("error").and_then(Value::as_str) {
+                return Err(anyhow!("{error}"));
+            }
+            line.clear();
+            ensure!(worker.output.read_line(&mut line)? != 0, "PDF 元数据进程意外退出");
             let value: Value = serde_json::from_str(&line)?;
             if let Some(error) = value.get("error").and_then(Value::as_str) {
                 return Err(anyhow!("{error}"));
@@ -144,13 +154,30 @@ pub fn worker_main() -> Result<()> {
     use std::io::{BufRead, Write};
     for line in std::io::stdin().lock().lines() {
         let line = line?;
-        let result = serde_json::from_str::<String>(&line)
-            .map_err(anyhow::Error::from).and_then(|path| inspect_local(Path::new(&path)));
+        let parsed = serde_json::from_str::<String>(&line);
+        let mut out = std::io::stdout().lock();
+        let path = match parsed {
+            Ok(path) => path,
+            Err(error) => {
+                writeln!(out, "{}", serde_json::json!({"error": error.to_string()}))?;
+                out.flush()?;
+                continue;
+            }
+        };
+        // Emit a validation line first so callers can distinguish an
+        // unreadable/encrypted file from a slow text extraction.
+        if let Err(error) = validated_document(Path::new(&path)) {
+            writeln!(out, "{}", serde_json::json!({"error": error.to_string()}))?;
+            out.flush()?;
+            continue;
+        }
+        writeln!(out, "{}", serde_json::json!({"ok": true}))?;
+        out.flush()?;
+        let result = inspect_local(Path::new(&path));
         let value = match result {
             Ok(result) => serde_json::json!({"result": result}),
             Err(error) => serde_json::json!({"error": error.to_string()}),
         };
-        let mut out = std::io::stdout().lock();
         writeln!(out, "{value}")?;
         out.flush()?;
     }
@@ -210,23 +237,41 @@ pub fn validate_for_import(path: &Path) -> Result<i64> {
 
 fn inspect_local(path: &Path) -> Result<(PdfMeta, String)> {
     let doc = validated_document(path)?;
-    let pages = doc.get_pages().len() as i64;
+    let page_numbers: Vec<u32> = doc.get_pages().keys().copied().collect();
+    let pages = page_numbers.len() as i64;
     let title_meta = info_string(&doc, b"Title");
     let author_meta = info_string(&doc, b"Author");
     let created = info_string(&doc, b"CreationDate").unwrap_or_default();
-    drop(doc);
     // pdf-extract prints recovery diagnostics to stdout; the JSONL protocol
     // owns stdout, so capture-and-discard them while extracting.
+    let mut failed_text_pages: Vec<usize> = Vec::new();
     let text = {
-        let mut sink = gag::BufferRedirect::stdout().ok();
+        let sink = gag::BufferRedirect::stdout().ok();
         // Preserve real page boundaries. A whole-document string cannot be
         // indexed as page zero without giving the assistant false citations.
-        let pages = std::panic::catch_unwind(|| pdf_extract::extract_text_by_pages(path))
-            .map_err(|_| anyhow!("PDF 文字提取器无法解析此文件"))?;
-        let text = pages.unwrap_or_default().join("\u{000c}");
-        drop(sink.take());
+        // Extract page-by-page: a CID/CJK font or complex form that panics on
+        // one page must not discard text from the other pages. Failed pages
+        // are reported so the desktop PDF.js worker can fill them in.
+        let mut page_texts: Vec<String> = Vec::with_capacity(page_numbers.len());
+        for page_number in page_numbers {
+            let mut page_text = String::new();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut output = pdf_extract::PlainTextOutput::new(&mut page_text);
+                pdf_extract::output_doc_page(&doc, &mut output, page_number)
+            }));
+            match outcome {
+                Ok(Ok(())) => page_texts.push(page_text),
+                _ => {
+                    failed_text_pages.push(page_texts.len());
+                    page_texts.push(String::new());
+                }
+            }
+        }
+        let text = page_texts.join("\u{000c}");
+        drop(sink);
         text
     };
+    drop(doc);
     let head: String = text.chars().take(6000).collect();
     let head_clean = clean(&head);
     // LOCAL-03: only the title-page/header region may identify the paper.  A
@@ -338,6 +383,8 @@ fn inspect_local(path: &Path) -> Result<(PdfMeta, String)> {
             arxiv,
             abstract_text,
             pages,
+            unextracted_pages: failed_text_pages.len() as i64,
+            failed_text_pages,
         },
         text,
     ))

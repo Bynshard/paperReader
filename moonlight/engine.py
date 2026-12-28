@@ -16,6 +16,7 @@ from __future__ import annotations
 import importlib.metadata
 import json
 import os
+import queue
 import re
 import shutil
 import signal
@@ -197,6 +198,42 @@ class BabelDocEngine:
         cmd += self.cfg.extra_args
         return cmd
 
+    @staticmethod
+    def _terminate_process(proc: subprocess.Popen) -> None:
+        if proc.poll() is not None:
+            return
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill.exe", "/PID", str(proc.pid), "/T", "/F"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            else:
+                os.killpg(proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=1)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill.exe", "/PID", str(proc.pid), "/T", "/F"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            else:
+                os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+
     def translate(
         self,
         pdf: str | Path,
@@ -216,7 +253,6 @@ class BabelDocEngine:
             cmd = self.build_command(pdf, out_dir, gw.base_url or "", gw.token or "", pages)
             env = dict(os.environ)
             env["PYTHONUNBUFFERED"] = "1"
-            # Do not leak the upstream key into the child environment.
             env.pop(self.cfg.key_env, None)
             self._emit(progress, {"phase": "preparing", "pdf": str(pdf), "pages": pages})
             with open(log_path, "w", encoding="utf-8") as logfh:
@@ -229,9 +265,43 @@ class BabelDocEngine:
                     start_new_session=os.name != "nt",
                 )
                 assert proc.stdout is not None
+                lines: "queue.Queue[str | None]" = queue.Queue()
+
+                def pump() -> None:
+                    try:
+                        assert proc.stdout is not None
+                        for raw in proc.stdout:
+                            lines.put(raw)
+                    except (OSError, ValueError):
+                        pass
+                    finally:
+                        lines.put(None)
+
+                reader = threading.Thread(target=pump, daemon=True)
+                reader.start()
                 phase = "parsing"
+                last_phase: str | None = None
                 self._emit(progress, {"phase": phase})
-                for line in proc.stdout:
+                last_phase = phase
+                timeout_s = float(self.cfg.timeout_s) if getattr(self.cfg, "timeout_s", 0) else 0
+                deadline = time.monotonic() + timeout_s if timeout_s > 0 else None
+                cancelled = False
+                timed_out = False
+                while True:
+                    if cancel is not None and cancel.is_set():
+                        cancelled = True
+                        break
+                    if deadline is not None and time.monotonic() >= deadline:
+                        timed_out = True
+                        break
+                    try:
+                        line = lines.get(timeout=0.05)
+                    except queue.Empty:
+                        if proc.poll() is not None and not reader.is_alive() and lines.empty():
+                            break
+                        continue
+                    if line is None:
+                        break
                     logfh.write(line)
                     if "Translate Paragraphs" in line:
                         phase = "translating"
@@ -241,30 +311,44 @@ class BabelDocEngine:
                         phase = "validating"
                     elif line.startswith("Parse PDF"):
                         phase = "parsing"
-                    if phase != getattr(self, "_last_phase", None):
-                        self._last_phase = phase
+                    if phase != last_phase:
+                        last_phase = phase
                         self._emit(progress, {"phase": phase})
-                    if cancel is not None and cancel.is_set():
-                        try:
-                            if os.name == "nt":
-                                subprocess.run(["taskkill.exe", "/PID", str(proc.pid), "/T", "/F"],
-                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                            else:
-                                os.killpg(proc.pid, signal.SIGTERM)
-                        except ProcessLookupError:
-                            pass
+                if cancelled or timed_out:
+                    self._terminate_process(proc)
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+                    elapsed = round(time.time() - started, 1)
+                    if cancelled:
+                        self._emit(progress, {"phase": "cancelled"})
+                        return {"status": "cancelled", "returncode": proc.returncode, "elapsed_s": elapsed, "log": str(log_path)}
+                    message = f"翻译引擎超时（超过 {self.cfg.timeout_s} 秒）"
+                    self._emit(progress, {"phase": "failed", "error": message})
+                    return {
+                        "status": "failed",
+                        "returncode": proc.returncode,
+                        "elapsed_s": elapsed,
+                        "log": str(log_path),
+                        "error": message,
+                        "outputs": [],
+                    }
                 code = proc.wait()
+                reader.join(timeout=0.2)
             if cancel is not None and cancel.is_set():
                 self._emit(progress, {"phase": "cancelled"})
                 return {"status": "cancelled", "returncode": code, "elapsed_s": round(time.time() - started, 1), "log": str(log_path)}
             outputs = sorted(str(p) for p in out_dir.glob("*.mono.pdf"))
             if code != 0 or not outputs:
+                error = f"翻译引擎退出（exit code {code}）"
                 self._emit(progress, {"phase": "failed", "returncode": code})
                 return {
                     "status": "failed",
                     "returncode": code,
                     "elapsed_s": round(time.time() - started, 1),
                     "log": str(log_path),
+                    "error": error,
                     "outputs": outputs,
                 }
             self._emit(progress, {"phase": "completed"})

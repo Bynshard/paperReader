@@ -27,7 +27,12 @@ type MoonlightBridge = {
   onEvent: (cb: (msg: JobEvent | { event: string; [k: string]: unknown }) => void) => () => void;
   importPaths?: (paths: string[]) => Promise<unknown[]>;
   getPathForFile?: (file: File) => string;
-  importIdentifier?: (input: string) => Promise<unknown>;
+  importIdentifier?: (input: string, requestId?: string, destinationId?: string) => Promise<unknown>;
+  onIdentifierImportTrace?: (cb: (requestId: string, line: string) => void) => () => void;
+  copyIdentifierDiagnostics?: (text: string) => Promise<void>;
+  attachPdf?: (paperId: string, select: () => Promise<unknown>) => Promise<unknown>;
+  connectorAction?: (action: string, input?: unknown) => Promise<unknown>;
+  writeClipboard?: (text: string) => Promise<void>;
 };
 
 declare global {
@@ -381,7 +386,11 @@ export const api = {
   listDuplicates: () => bridge().call('list_duplicates',{}) as Promise<{count:number;groups:{kind:string;key:string;paper_ids:string[];count:number}[]}>,
   refreshMetadata: (paper_id:string,force=false,arxiv_only=false) => bridge().call('refresh_metadata',{paper_id,force,...(arxiv_only ? { arxiv_only } : {})},90000) as Promise<Paper & {metadata_source?:string;updated_fields?:string[]}>,
   importPaths: (paths:string[]) => { const desktop = bridge(); return desktop.importPaths ? desktop.importPaths(paths) : Promise.reject(new Error('请升级桌面客户端以支持拖拽导入')); },
-  importIdentifier: (input:string) => { const desktop = bridge(); return desktop.importIdentifier ? desktop.importIdentifier(input) : Promise.reject(new Error('请升级桌面客户端以支持 DOI / arXiv 导入')); },
+  importIdentifier: (input:string, requestId?:string, destinationId?:string) => { const desktop = bridge(); return desktop.importIdentifier ? desktop.importIdentifier(input, requestId, destinationId) : Promise.reject(new Error('请升级桌面客户端以支持 DOI / arXiv 导入')); },
+  onIdentifierImportTrace: (cb:(requestId:string,line:string)=>void) => bridge().onIdentifierImportTrace?.(cb) ?? (() => undefined),
+  copyIdentifierDiagnostics: (text:string) => bridge().copyIdentifierDiagnostics?.(text) ?? Promise.resolve(),
+  attachPdf: (paperId:string, select:()=>Promise<unknown>) => { const desktop = bridge(); return desktop.attachPdf ? desktop.attachPdf(paperId, select) : Promise.reject(new Error('请升级桌面客户端以向已有论文添加 PDF')); },
+  connectorAction: (action:string, input?:unknown) => { const desktop = bridge(); return desktop.connectorAction ? desktop.connectorAction(action, input) : Promise.reject(new Error('浏览器采集需要桌面客户端')); },
   setShortNote: (paper_id:string,text:string,expected_updated_at:number) => bridge().call('set_short_note',{paper_id,text,expected_updated_at}),
   refreshCitations: (paper_id:string,force=false) => bridge().call('refresh_citations',{paper_id,force},120000) as Promise<{cached:boolean;citation_count:number;citation_source:string;citation_updated_at:number}>,
   addCategory: (name:string) => bridge().call('add_category',{name}) as Promise<{id:string;name:string}>,
@@ -429,7 +438,7 @@ export const api = {
   setCategories: (id: string, ids: string[]) => bridge().call("set_categories", { paper_id: id, category_ids: ids }),
   setTags: (id: string, tags: string[]) => bridge().call("set_tags", { paper_id: id, tags }),
   annotations: (id: string) => bridge().call("list_annotations", { paper_id: id }) as Promise<Annotation[]>,
-  addAnnotation: (input: { paper_id: string; page: number; rects: Annotation["rects"]; quote: string; color?: string; comment?: string; style?: Annotation["style"]; version_kind?: Annotation["version_kind"]; version_id?: string }) =>
+  addAnnotation: (input: { paper_id: string; page: number; rects: Annotation["rects"]; quote: string; color?: string; comment?: string; style?: Annotation["style"]; version_kind?: Annotation["version_kind"]; version_id?: string; extra_slices?: { page: number; rects: Annotation["rects"] }[] }) =>
     bridge().call("add_annotation", input),
   updateAnnotation: (id: string, fields: Record<string, unknown>) => bridge().call("update_annotation", { annotation_id: id, fields }),
   deleteAnnotation: (id: string) => bridge().call("delete_annotation", { annotation_id: id }),
@@ -444,8 +453,8 @@ export const api = {
   glossary: () => bridge().call("list_glossary", {}) as Promise<{ terms: GlossaryTerm[] }>,
   saveGlossary: (terms: GlossaryTerm[]) => bridge().call("save_glossary", { terms }) as Promise<{ ok: boolean; count: number }>,
   /** Batch F: verify a claim against the paper's evidence. */
-  claimVerify: (paper_id: string, claim: string, version_id?: string) =>
-    bridge().call("claim_verify", { paper_id, claim, version_id }, 300000) as Promise<{ verdict: "supported" | "conditional" | "unsupported"; answer: string; sources: Source[] }>,
+  claimVerify: (paper_id: string, claim: string, version_id?: string, request_id?: string) =>
+    bridge().call("claim_verify", { paper_id, claim, version_id, ...(request_id ? { request_id } : {}) }, 300000) as Promise<{ verdict: "supported" | "conditional" | "unsupported"; answer: string; sources: Source[] }>,
   /** Batch F: cross-paper comparison matrix (backend aggregates evidence + model). */
   synthesisMatrix: (paper_ids: string[], dimensions?: string[]) =>
     bridge().call("synthesis_matrix", { paper_ids, dimensions }, 600000) as Promise<{ dimensions: string[]; rows: { paper_id: string; title: string; cells: Record<string, { text: string; page?: number; version_id?: string }> }[] }>,
@@ -462,7 +471,11 @@ export const api = {
   /** Batch G8：把高亮/下划线/删除线写入标准 PDF 的 /Annots 并另存为新文件。 */
   exportAnnotatedPdf: (input: VersionTarget) => { const desktop = bridge(); return desktop.exportAnnotatedPdf ? desktop.exportAnnotatedPdf(input) : Promise.reject(new Error('请升级桌面客户端以导出带批注 PDF')); },
   textStatus: (paper_id:string,version_id:string) => bridge().call("document_text_status",{paper_id,version_id}) as Promise<{indexed_pages:number;pages:number}>,
-  searchBlocks: (paper_id:string,query:string,limit=20) => bridge().call("search_blocks",{paper_id,query,limit}) as Promise<Block[]>,
+  searchBlocks: (paper_id:string,query:string,limit=20,version_id?:string,includeAllVersions?:boolean) => bridge().call("search_blocks",{
+    paper_id, query, limit,
+    ...(version_id ? { version_id } : {}),
+    ...(typeof includeAllVersions === "boolean" ? { include_all_versions: includeAllVersions } : {}),
+  }) as Promise<Block[]>,
   setBlocks: (paperId: string, versionId: string, page: number, blocks: { bbox: number[]; text: string;kind?:string }[]) =>
     bridge().call("set_blocks", { paper_id: paperId, version_id: versionId, page, blocks }),
   blocks: (paperId: string, versionId: string, page: number) => bridge().call("blocks", { paper_id: paperId, version_id: versionId, page }) as Promise<Block[]>,
@@ -479,7 +492,7 @@ export const api = {
   /** Generate (or read the cached) one-page structured digest. */
   aiDigest: (paper_id: string, version_id?: string, force = false) =>
     bridge().call("ai_digest", { paper_id, version_id, force }, 300000) as Promise<{ markdown: string; generated_at: number; model?: string | null; version_id?: string | null }>,
-  translateText: (text: string) => bridge().call("translate_text", { text }, 300000) as Promise<{ text: string }>,
+  translateText: (text: string, requestId?: string) => bridge().call("translate_text", { text, ...(requestId ? { request_id: requestId } : {}) }, 300000) as Promise<{ text: string }>,
   zoteroProbe: (dataDir?:string) => bridge().call("zotero_probe", {data_dir:dataDir}, 60000) as Promise<any>,
   zoteroFiles: (id:string) => bridge().call("zotero_files", {paper_id:id}) as Promise<ImportedAttachment[]>,
   pickDirectory: () => bridge().pickDirectory(),

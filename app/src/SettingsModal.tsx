@@ -7,6 +7,7 @@ import CloudSync from "./CloudSync";
 import DuplicateFinder from "./DuplicateFinder";
 import LanPairing from "./LanPairing";
 import TranslationSettings from "./TranslationSettings";
+import BrowserConnectorSettings from "./BrowserConnectorSettings";
 import { THEME_CYCLE, THEME_MODE_HINTS, THEME_MODE_LABELS, useTheme } from "./theme";
 import { api } from "./api";
 import type { AppInfo, Paper, ProviderPreset } from "./types";
@@ -57,12 +58,13 @@ const TABS: { key: TabKey; label: string; icon: ReactNode }[] = [
 
 const PRESET_LABELS: Record<ProviderPreset, string> = {
   deepseek: "DeepSeek 官方（推荐）",
+  opencode_go: "OpenCode Go",
   openai: "OpenAI 兼容接口",
   custom: "自定义中转 / 本地模型",
 };
 
 function presetLabel(preset?: string): string {
-  if (preset === "deepseek" || preset === "openai" || preset === "custom") return PRESET_LABELS[preset];
+  if (preset === "deepseek" || preset === "opencode_go" || preset === "openai" || preset === "custom") return PRESET_LABELS[preset];
   return "—";
 }
 
@@ -133,6 +135,9 @@ export default function SettingsModal({ info, onClose, onChanged, onOpenPaper, i
                   <h3>论文库维护</h3>
                   <p className="muted small">检查同一篇论文的重复下载（按 DOI、arXiv ID 与归一化标题）。</p>
                   <div><button className="btn" onClick={() => setDuplicates(true)}><CopyCheck size={14} />查找重复论文</button></div>
+                </section>
+                <section className="settings-section" aria-label="浏览器采集设置">
+                  <BrowserConnectorSettings onChanged={onChanged} />
                 </section>
                 {/* FEAT-AI-03: local MCP server card (backend --mcp is built separately). */}
                 <section className="settings-section mcp-card" aria-label="MCP Server">

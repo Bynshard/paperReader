@@ -26,7 +26,17 @@ contextBridge.exposeInMainWorld("moonlight", {
   call: (method, params, timeoutMs) => ipcRenderer.invoke("api:call", { method, params, timeoutMs }),
   pickPdfs: () => ipcRenderer.invoke("dialog:pick-pdfs"),
   importPaths: (paths) => ipcRenderer.invoke("dialog:import-paths", { paths }),
-  importIdentifier: (input) => ipcRenderer.invoke("dialog:import-identifier", { input }),
+  importIdentifier: (input, requestId, destinationId) => ipcRenderer.invoke("dialog:import-identifier", { input, requestId, destinationId }),
+  onIdentifierImportTrace: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_event, payload) => cb(String(payload?.requestId || ""), String(payload?.line || ""));
+    ipcRenderer.on("identifier-import:trace", handler);
+    return () => ipcRenderer.removeListener("identifier-import:trace", handler);
+  },
+  copyIdentifierDiagnostics: (text) => ipcRenderer.invoke("clipboard:write", { text }),
+  writeClipboard: (text) => ipcRenderer.invoke("clipboard:write", { text }),
+  attachPdf: (paperId) => ipcRenderer.invoke("dialog:attach-pdf", { paperId }),
+  connectorAction: (action, input) => ipcRenderer.invoke("browser-connector:action", { action, input }),
   getPathForFile: (file) => webUtils.getPathForFile(file),
   readPdf: (paperId, kind, versionId) => ipcRenderer.invoke("pdf:bytes", { paperId, kind, versionId }),
   // 导出译文/原文 PDF（另存新路径）与在文件管理器中定位版本文件。

@@ -27,6 +27,19 @@ describe('library organization',()=>{
   await waitFor(()=>expect(bulkUnassign).toHaveBeenCalledWith({paper_ids:['a','b'],category_id:'child',tags:['待读']}));
   expect(bulkAssign).not.toHaveBeenCalled();await waitFor(()=>expect(close).toHaveBeenCalled());
  });
+ it('finds later tags by name and keeps selected tags when the picker search changes', async () => {
+  bulkAssign.mockResolvedValue({ updated: 2 });
+  const tags = Array.from({ length: 45 }, (_, index) => ({ id: String(index), name: `Topic ${index}` }));
+  render(<OrganizePapers ids={['a', 'b']} categories={folders} tags={tags} onSaved={vi.fn()} onClose={vi.fn()} />);
+  const existing = screen.getByLabelText('搜索已有标签');
+  fireEvent.change(existing, { target: { value: '#topic 44' } });
+  fireEvent.click(screen.getByRole('checkbox', { name: '#Topic 44' }));
+  fireEvent.change(existing, { target: { value: 'Topic 99' } });
+  expect(screen.queryByRole('checkbox', { name: '#Topic 44' })).toBeNull();
+  expect(screen.getByRole('button', { name: '取消选择标签 Topic 44' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '保存分类与标签' }));
+  await waitFor(() => expect(bulkAssign).toHaveBeenCalledWith({ paper_ids: ['a', 'b'], category_id: undefined, tags: ['Topic 44'] }));
+ });
  it('deletes a directory through the backend and keeps the papers',async()=>{
   folderDelete.mockResolvedValue({ok:true,deleted:'child',parent_id:'parent',reparented:0,papers_unassigned:3});
   const changed=vi.fn().mockResolvedValue(undefined);render(<FolderManager items={folders} onChanged={changed} onClose={vi.fn()}/>);

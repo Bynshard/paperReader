@@ -166,14 +166,37 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
      * overwrite unseen content).
      */
     const conflicts: ApplyFailure[] = [];
-    const applicable = pending.filter((row) => {
+    // Resolve each row against the newest revision we can see. On-page rows
+    // use the live library prop; off-page rows are re-read so a manual tag or
+    // category edit after the preview cannot be overwritten by an AI plan.
+    const revisions = await Promise.all(pending.map(async (row) => {
       const previewed = row.expected_updated_at;
-      const current = currentRevision(row.paper_id);
+      const known = currentRevision(row.paper_id);
+      if (previewed === undefined || known !== undefined) return known;
+      try {
+        const latest = await api.getPaper(row.paper_id);
+        const value = Number(latest?.updated_at);
+        return Number.isFinite(value) ? value : undefined;
+      } catch {
+        return undefined;
+      }
+    }));
+    const applicable = pending.filter((row, index) => {
+      const previewed = row.expected_updated_at;
+      const current = revisions[index];
       if (previewed !== undefined && current !== undefined && current > previewed) {
         conflicts.push({
           ids: [row.paper_id],
           titles: [row.title],
-          message: `论文在预览后被更新（修订号 ${previewed} → ${current}），存在冲突，为避免覆盖未见内容已跳过`,
+          message: `论文在预览后被更新（修订号 ${previewed} → ${current}），已保留当前的人工修改并跳过；可重新生成计划后应用`,
+        });
+        return false;
+      }
+      if (previewed !== undefined && current === undefined) {
+        conflicts.push({
+          ids: [row.paper_id],
+          titles: [row.title],
+          message: `无法确认论文的最新修订号（计划时为 ${previewed}），为避免覆盖人工修改已跳过，请重试`,
         });
         return false;
       }

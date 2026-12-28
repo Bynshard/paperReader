@@ -7,7 +7,7 @@ import { useConfirm } from "./ConfirmDialog";
 import { PaperMenuItems, type CitationFormat, type PaperMenuActions } from "./PaperMenu";
 import { matchVenueTier } from "./venueTier";
 import { setPaperDragData } from "./drag";
-import Snippet from "./Snippet";
+import Snippet, { matchSourceLabel } from "./Snippet";
 import type { PaperSort, PaperSummary, Tag } from "./types";
 
 /**
@@ -161,8 +161,9 @@ export default function PaperTable(props: Props) {
             </span>}
           </div>
           {paper.match_snippet && <div className="table-match" title={paper.match_snippet.text}>
+            <span className="match-source">{matchSourceLabel(paper.match_snippet.source ?? paper.match_source)}</span>
             <Snippet text={paper.match_snippet.text} query={latest.current.query} />
-            <button className="match-jump" onClick={(event) => { event.stopPropagation(); latest.current.onOpen(paper, { page: paper.match_snippet!.page + 1, query: latest.current.query, versionId: paper.match_snippet!.version_id ?? undefined }); }}>p.{paper.match_snippet.page + 1} 直达</button>
+            {typeof paper.match_snippet.page === "number" && <button className="match-jump" onClick={(event) => { event.stopPropagation(); latest.current.onOpen(paper, { page: paper.match_snippet!.page! + 1, query: latest.current.query, versionId: paper.match_snippet!.version_id ?? undefined }); }}>p.{paper.match_snippet.page + 1} 直达</button>}
           </div>}
         </div>;
       },

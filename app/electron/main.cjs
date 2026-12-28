@@ -9,7 +9,7 @@
  *    environment; the renderer receives only a configured flag;
  *  - external navigation and new windows are denied.
  */
-const { app, BrowserWindow, ipcMain, dialog, shell, session, safeStorage, protocol, net, Menu, screen } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, shell, session, safeStorage, protocol, net, Menu, screen, clipboard } = require("electron");
 const { createMenuTemplate } = require('./app-menu.cjs');
 const { WINDOW_STATE_FILE, defaultBounds, loadWindowState, saveWindowState } = require('./window-state.cjs');
 const { createAiService } = require('./ai-service.cjs');
@@ -19,6 +19,11 @@ const { createSyncSettings } = require('./sync-settings.cjs');
 const { createLanService } = require('./lan-service.cjs');
 const { importBatches, isPdfPath } = require('./import-batches.cjs');
 const { importIdentifier } = require('./import-identifier.cjs');
+const { createBrowserConnector } = require('./browser-connector.cjs');
+const { createDiagnostics, coreNetworkSample, coreDatabaseSample, coreWorkflowSample, consoleSample } = require('./diagnostics.cjs');
+const { createIdentifierFetch } = require('./identifier-proxy.cjs');
+const { isAllowedNavigation } = require('./navigation.cjs');
+const { sanitizeIpcError } = require('./user-errors.cjs');
 const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const path = require("node:path");
@@ -78,6 +83,10 @@ let translationSettingsReady = false;
 let pdfExport;
 let aiService;
 let lanService;
+let browserConnector = null;
+let diagnostics = null;
+let diagnosticsDir = null;
+let identifierFetch = null;
 // Last `serve_ready` event forwarded by the Rust sidecar: the active pairing
 // token is passed at spawn time (`--serve-token`, persisted by lan-service), so
 // the settings card reads it from this cache instead of guessing.
@@ -261,6 +270,11 @@ function startSidecar() {
       };
     }
     if (msg.event) {
+      const workflow = coreWorkflowSample(msg);
+      if (workflow) {
+        const { event: workflowEvent, ...fields } = workflow;
+        diagnostics?.record("core", workflowEvent || msg.event, fields);
+      }
       if (win && !win.isDestroyed()) win.webContents.send("sidecar:event", msg);
       return;
     }
@@ -272,8 +286,27 @@ function startSidecar() {
       else p.reject(new Error(msg.error || "sidecar error"));
     }
   });
+  let stderrBuffer = "";
   child.stderr.on("data", (d) => {
-    console.error("[sidecar]", d.toString().trim().slice(0, 4000));
+    stderrBuffer += d.toString();
+    const lines = stderrBuffer.split(/\r?\n/);
+    stderrBuffer = lines.pop() || "";
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line) continue;
+      console.error("[sidecar]", line.slice(0, 4000));
+      const network = coreNetworkSample(line);
+      if (network) {
+        const { event: _event, level: _level, ...fields } = network;
+        diagnostics?.record("network", "core_http", { ...fields, ...(network.level ? { level: network.level } : {}) });
+        continue;
+      }
+      const database = coreDatabaseSample(line);
+      if (database) {
+        const { event: dbEvent, level: _level, ...fields } = database;
+        diagnostics?.record("database", dbEvent || "core_database", fields);
+      }
+    }
   });
   child.stdin.on("error",()=>{});
   child.on("error",error=>{clearTimeout(readyTimer);readyReject(error);});
@@ -455,6 +488,34 @@ function installMenu() {
     toggleDevTools: () => contents()?.toggleDevTools(),
     minimize: () => current()?.minimize(),
     close: () => current()?.close(),
+    saveDiagnostics: () => {
+      void (async () => {
+        const choice = await dialog.showSaveDialog(current() || undefined, {
+          title: "保存诊断日志",
+          defaultPath: `moonlight-diagnostics-${new Date().toISOString().slice(0, 10)}.jsonl`,
+          filters: [{ name: "诊断日志", extensions: ["jsonl"] }],
+        });
+        if (choice.canceled || !choice.filePath) return;
+        await diagnostics?.flush();
+        await fs.promises.writeFile(choice.filePath, diagnostics?.snapshot?.() ?? "", "utf8");
+      })().catch(() => {});
+    },
+    saveErrors: () => {
+      void (async () => {
+        const choice = await dialog.showSaveDialog(current() || undefined, {
+          title: "保存错误日志",
+          defaultPath: `moonlight-errors-${new Date().toISOString().slice(0, 10)}.jsonl`,
+          filters: [{ name: "错误日志", extensions: ["jsonl"] }],
+        });
+        if (choice.canceled || !choice.filePath) return;
+        await diagnostics?.flush();
+        await fs.promises.writeFile(choice.filePath, diagnostics?.snapshot?.(true) ?? "", "utf8");
+      })().catch(() => {});
+    },
+    openDiagnostics: () => {
+      const directory = diagnosticsDir || path.join(app.getPath("userData"), "diagnostics");
+      void fs.promises.mkdir(directory, { recursive: true }).then(() => shell.openPath(directory)).catch(() => {});
+    },
     about: () => {
       const options = {
         type: "info",
@@ -480,6 +541,18 @@ if(!ownsInstance)app.quit();
 app.on('second-instance',()=>{if(win){if(win.isMinimized())win.restore();win.focus();}});
 app.whenReady().then(async () => {
   if(!ownsInstance)return;
+  diagnosticsDir = path.join(app.getPath('userData'), 'diagnostics');
+  diagnostics = createDiagnostics(diagnosticsDir);
+  diagnostics.record('system', 'environment', { app_version: app.getVersion() });
+  identifierFetch = createIdentifierFetch({ net, sessions: session, env: process.env });
+  browserConnector = createBrowserConnector({
+    file: path.join(app.getPath('userData'), 'browser-connector.json'),
+    port: Number(process.env.MOONLIGHT_BROWSER_PORT) || 23129,
+    call: callSidecar,
+    emit: (event) => { if (win && !win.isDestroyed()) win.webContents.send('sidecar:event', event); },
+    trace: (name, fields) => diagnostics.record('connector', name, fields),
+  });
+  await browserConnector.load();
   protocol.handle('moonlight-pdf', async request => {
     // moonlight-pdf://version/<version_id>  — the sidecar resolves the path,
     // so the renderer still never sees a filesystem path.
@@ -547,10 +620,43 @@ app.whenReady().then(async () => {
       return { action: "deny" };
     });
     const guardNavigation = (event, url) => {
-      if (!isRendererDocument(url)) event.preventDefault();
+      const allowed = isAllowedNavigation(url, {
+        appIndexPath: path.join(__dirname, '..', 'dist', 'index.html'),
+        devUrl: !app.isPackaged ? process.env.VITE_DEV_SERVER_URL : undefined,
+      });
+      if (!allowed) event.preventDefault();
     };
     contents.on("will-navigate", guardNavigation);
     contents.on("will-redirect", guardNavigation);
+    contents.on("console-message", (...args) => {
+      let level = "info";
+      let message = "";
+      let lineNumber = 0;
+      let sourceId = "";
+      const first = args[0];
+      if (first && typeof first === "object" && ("message" in first || "level" in first)) {
+        level = typeof first.level === "string" ? first.level : level;
+        message = typeof first.message === "string" ? first.message : "";
+        lineNumber = Number(first.lineNumber) || 0;
+        sourceId = typeof first.sourceId === "string" ? first.sourceId : "";
+      } else {
+        const numeric = Number(args[1]) || 0;
+        level = numeric >= 3 ? "error" : numeric === 2 ? "warning" : "info";
+        message = typeof args[2] === "string" ? args[2] : "";
+        lineNumber = Number(args[3]) || 0;
+        sourceId = typeof args[4] === "string" ? args[4] : "";
+      }
+      if (level !== "warning" && level !== "error") return;
+      const sample = consoleSample({ level, message, lineNumber, sourceId }, []);
+      if (sample) diagnostics?.record("renderer", "console", sample);
+    });
+    contents.on("render-process-gone", (_event, details) => {
+      diagnostics?.record("renderer", "process_gone", { reason: String(details?.reason || "unknown").slice(0, 80) });
+    });
+    contents.on("unresponsive", () => diagnostics?.record("renderer", "unresponsive", {}));
+    contents.on("did-fail-load", (_event, errorCode) => {
+      diagnostics?.record("renderer", "load_failed", { code: Number(errorCode) || 0, level: "error" });
+    });
   });
   try {
     const location=path.join(app.getPath('userData'),'library-location.json');
@@ -640,19 +746,81 @@ app.whenReady().then(async () => {
     const text = typeof input === "string" ? input.trim() : "";
     if (!text) return { status: "error", code: "invalid-input", error: "请输入 arXiv ID、arXiv 链接或 DOI" };
     if (text.length > 512) return { status: "error", code: "invalid-input", error: "标识符过长，请只粘贴一条标识符" };
+    const requestId = typeof payload?.requestId === "string" ? payload.requestId.slice(0, 120) : "";
+    const destinationId = typeof payload?.destinationId === "string" && payload.destinationId.trim() ? payload.destinationId.trim() : "";
+    const started = Date.now();
+    const traceLines = [];
+    const trace = (line) => {
+      const entry = `[+${Date.now() - started} ms] ${String(line)}`;
+      traceLines.push(entry);
+      if (win && !win.isDestroyed()) win.webContents.send("identifier-import:trace", { requestId, line: entry });
+    };
     const tmpDir = path.join(app.getPath("userData"), "import-tmp", `paper-${randomUUID()}`);
     try {
-      const importing = importIdentifier({ input: text, callSidecar, tmpDir });
-      return await withTimeout(
+      const importing = importIdentifier({ input: text, callSidecar, tmpDir, trace, ...(identifierFetch ? { fetchImpl: identifierFetch } : {}) });
+      let result = await withTimeout(
         importing.finally(() => fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined)),
         120000,
         "导入超时（超过 2 分钟），请检查网络后重试"
       );
+      if (destinationId && result && result.paper_id && ["imported", "duplicate"].includes(result.status)) {
+        try {
+          await callSidecar("bulk_assign", { paper_ids: [result.paper_id], category_id: destinationId, tags: [] }, 30000);
+          result = { ...result, category_assigned: true };
+        } catch (categoryError) {
+          const warning = String(categoryError?.message || categoryError);
+          result = { ...result, warning: [result.warning, `未能加入所选目录：${warning}`].filter(Boolean).join("；") };
+        }
+      }
+      if (result && result.status === "error" && !Array.isArray(result.diagnostics)) {
+        result = { ...result, diagnostics: traceLines };
+      }
+      return result;
     } catch (error) {
       const message = String(error && error.message ? error.message : error);
       console.error("[import-identifier]", message);
-      return { status: "error", code: "import-failed", error: message };
+      trace(`导入失败：${message}`);
+      return { status: "error", code: "import-failed", error: message, diagnostics: traceLines };
     }
+  });
+  ipcMain.handle("dialog:attach-pdf", async (_e, payload) => {
+    const paperId = typeof payload?.paperId === "string" ? payload.paperId.trim() : "";
+    if (!paperId) throw new Error("缺少论文编号");
+    const choice = await dialog.showOpenDialog(win, {
+      title: "选择要添加的本地 PDF",
+      properties: ["openFile"],
+      filters: [{ name: "PDF", extensions: ["pdf"] }],
+    });
+    if (choice.canceled || !choice.filePaths?.[0]) throw new Error("已取消选择本地 PDF");
+    const paper = await callSidecar("get_paper", { paper_id: paperId }, 30000);
+    const fields = {
+      title: paper?.title || "", authors: paper?.authors || "", year: paper?.year || "",
+      venue: paper?.venue || "", doi: paper?.doi || "", arxiv: paper?.arxiv || "", abstract: paper?.abstract || "",
+    };
+    const imported = await callSidecar("import_pdf_with_metadata", { path: choice.filePaths[0], paper_id: paperId, ...fields }, 120000);
+    if (imported && imported.paper_id && imported.paper_id !== paperId) {
+      throw new Error("所选 PDF 已属于另一篇论文，未改变当前条目");
+    }
+    return callSidecar("get_paper", { paper_id: paperId }, 30000);
+  });
+  ipcMain.handle("clipboard:write", (_e, payload) => {
+    const text = typeof payload?.text === "string" ? payload.text : "";
+    clipboard.writeText(text);
+    return { ok: true };
+  });
+  ipcMain.handle("browser-connector:action", async (_e, payload) => {
+    const action = String(payload?.action || "");
+    if (!["status", "configure", "rotate"].includes(action)) throw new Error("未知浏览器采集操作");
+    if (!browserConnector) throw new Error("浏览器采集服务尚未就绪");
+    if (action === "status") return browserConnector.summary();
+    if (action === "configure") {
+      const result = await browserConnector.configure(payload?.input === true);
+      diagnostics?.record("connector", "configure", { enabled: result.enabled });
+      return result;
+    }
+    const result = await browserConnector.rotate();
+    diagnostics?.record("connector", "rotate", {});
+    return result;
   });
   ipcMain.handle("dialog:pick-directory", async () => {
     const res = await dialog.showOpenDialog(win, { properties: ["openDirectory"] });
@@ -734,19 +902,23 @@ app.whenReady().then(async () => {
     return aiService[action](input);
   });
   ipcMain.handle('library:backup',async(_e,action)=>{
-    if(!['create','restore'].includes(action))throw new Error('无效备份操作');
-    if(action==='create'){
-      const choice=await dialog.showOpenDialog(win,{title:'选择备份存放目录',properties:['openDirectory','createDirectory']});
-      return choice.canceled?{cancelled:true}:callSidecar('backup_create',{parent:choice.filePaths[0]},30*60*1000);
+    try {
+      if(!['create','restore'].includes(action))throw new Error('无效备份操作');
+      if(action==='create'){
+        const choice=await dialog.showOpenDialog(win,{title:'选择备份存放目录',properties:['openDirectory','createDirectory']});
+        return choice.canceled?{cancelled:true}:await callSidecar('backup_create',{parent:choice.filePaths[0]},30*60*1000);
+      }
+      const source=await dialog.showOpenDialog(win,{title:'选择含 manifest.json 的备份目录',properties:['openDirectory']});
+      if(source.canceled)return {cancelled:true};
+      const target=await dialog.showOpenDialog(win,{title:'选择恢复位置（将创建新目录，保留原库）',properties:['openDirectory','createDirectory']});
+      if(target.canceled)return {cancelled:true};
+      const result=await callSidecar('backup_restore',{source:source.filePaths[0],parent:target.filePaths[0]},30*60*1000);
+      const location=path.join(app.getPath('userData'),'library-location.json');
+      await fs.promises.writeFile(location+'.tmp',JSON.stringify({path:result.path}),{mode:0o600});await fs.promises.rename(location+'.tmp',location);
+      setTimeout(()=>{app.relaunch();app.quit();},500);return result;
+    } catch (error) {
+      throw new Error(sanitizeIpcError(error, '备份或恢复失败，请检查备份目录和磁盘空间后重试'));
     }
-    const source=await dialog.showOpenDialog(win,{title:'选择含 manifest.json 的备份目录',properties:['openDirectory']});
-    if(source.canceled)return {cancelled:true};
-    const target=await dialog.showOpenDialog(win,{title:'选择恢复位置（将创建新目录，保留原库）',properties:['openDirectory','createDirectory']});
-    if(target.canceled)return {cancelled:true};
-    const result=await callSidecar('backup_restore',{source:source.filePaths[0],parent:target.filePaths[0]},30*60*1000);
-    const location=path.join(app.getPath('userData'),'library-location.json');
-    await fs.promises.writeFile(location+'.tmp',JSON.stringify({path:result.path}),{mode:0o600});await fs.promises.rename(location+'.tmp',location);
-    setTimeout(()=>{app.relaunch();app.quit();},500);return result;
   });
   restartEnabled = true;
   createWindow();
@@ -776,6 +948,8 @@ app.on("before-quit",event=>{
     if (persisted !== true) { shuttingDown = false; showDraftCloseError(); return; }
     clearTimeout(restartTimer);
     aiService?.stop();syncSettings?.stop();
+    await browserConnector?.stop().catch(() => undefined);
+    await diagnostics?.flush().catch(() => undefined);
     child=sidecar;
     if(child){
       await Promise.allSettled([callSidecar('shutdown',{},2000),callSidecar('sync_cancel',{},2000)]);

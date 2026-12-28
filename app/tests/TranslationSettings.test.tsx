@@ -44,6 +44,23 @@ describe('translation API configuration',()=>{
   expect((screen.getByLabelText('翻译 API 地址') as HTMLInputElement).value).toBe('https://api.openai.com/v1');
  });
 
+ it('recalls the saved OpenCode Go profile when switching providers and clears the draft key',async()=>{
+  const go={base_url:'https://opencode.ai/inference/go/openai/v1',model:'company-model',qps:4,key_configured:true};
+  action.mockImplementation(async(name:string)=>name==='status'?{...legacy,profiles:{opencode_go:go}}:{});
+  render(<TranslationSettings/>);
+  await screen.findByLabelText('翻译 API 地址');
+  const key=screen.getByLabelText('翻译 API Key') as HTMLInputElement;
+  fireEvent.change(key,{target:{value:'previous-service-draft'}});
+  fireEvent.click(screen.getByRole('button',{name:'OpenCode Go'}));
+  expect((screen.getByLabelText('翻译 API 地址') as HTMLInputElement).value).toBe(go.base_url);
+  expect((screen.getByLabelText('翻译模型 ID') as HTMLInputElement).value).toBe(go.model);
+  expect((screen.getByLabelText('翻译 QPS') as HTMLInputElement).value).toBe('4');
+  expect(key.value).toBe('');
+  expect(key.placeholder).toContain('已配置');
+  fireEvent.click(screen.getByRole('button',{name:'保存翻译配置'}));
+  await waitFor(()=>expect(action).toHaveBeenCalledWith('save',expect.objectContaining({provider_preset:'opencode_go',api_key:''})));
+ });
+
  it('keeps a legacy third-party endpoint untouched and marks it as custom',async()=>{
   action.mockImplementation(async(name:string)=>name==='status'?legacy:{});
   render(<TranslationSettings/>);
@@ -65,7 +82,7 @@ describe('translation API configuration',()=>{
   fireEvent.change(screen.getByLabelText('翻译 API Key'),{target:{value:'draft-key'}});
   fireEvent.click(screen.getByRole('button',{name:'拉取模型列表'}));
   await screen.findByText(/已拉取 2 个可用模型/);
-  expect(action).toHaveBeenCalledWith('fetchModels',{base_url:'https://provider.example/v1',api_key:'draft-key'});
+  expect(action).toHaveBeenCalledWith('fetchModels',{base_url:'https://provider.example/v1',api_key:'draft-key',provider_preset:'custom'});
   const options=Array.from(document.querySelectorAll('#translation-model-options option')).map((o)=>(o as HTMLOptionElement).value);
   expect(options).toContain('relay-model-x');
   expect(options).toEqual(expect.arrayContaining(['deepseek-flash','deepseek-v4-pro','gpt-4.1-mini','qwen3-max']));
@@ -225,7 +242,7 @@ describe('multi-model presets and role binding (advanced)',()=>{
   fireEvent.click(screen.getByRole('button',{name:'拉取模型列表 DeepSeek Flash（极速翻译）'}));
   await screen.findByText(/已拉取 2 个模型/);
   // 每行独立拉取：只发该预设的地址，绝不带 Key（同源继承由主进程完成）。
-  expect(action).toHaveBeenCalledWith('fetchModels',{base_url:'https://api.deepseek.com/v1',api_key:''});
+  expect(action).toHaveBeenCalledWith('fetchModels',{base_url:'https://api.deepseek.com/v1',api_key:'',preset_id:'translation-default'});
   const options=Array.from(rowOf('translation-default').querySelectorAll('datalist option')).map((option)=>(option as HTMLOptionElement).value);
   expect(options).toEqual(['deepseek-v4-pro','deepseek-flash-0712']);
  });

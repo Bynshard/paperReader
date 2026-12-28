@@ -2,8 +2,8 @@ import {useEffect,useState} from 'react';
 import {api,type AiStatus,type TranslationSettings} from './api';
 import type {ProviderPreset} from './types';
 
-const PRESET_LABELS:Record<ProviderPreset,string>={deepseek:'DeepSeek 官方（推荐）',openai:'OpenAI 兼容接口',custom:'自定义中转 / 本地模型'};
-const presetLabel=(preset?:string)=>preset==='deepseek'||preset==='openai'||preset==='custom'?PRESET_LABELS[preset]:'未配置';
+const PRESET_LABELS:Record<ProviderPreset,string>={deepseek:'DeepSeek 官方（推荐）',opencode_go:'OpenCode Go',openai:'OpenAI 兼容接口',custom:'自定义中转 / 本地模型'};
+const presetLabel=(preset?:string)=>preset==='deepseek'||preset==='opencode_go'||preset==='openai'||preset==='custom'?PRESET_LABELS[preset]:'未配置';
 
 export default function AiSettings({ onConfigure }: { onConfigure?: () => void } = {}){
   const [state,setState]=useState<AiStatus|null>(null),[error,setError]=useState(''),[busy,setBusy]=useState(false);

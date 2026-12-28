@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS papers (
   favorite INTEGER NOT NULL DEFAULT 0, read_status TEXT NOT NULL DEFAULT 'unread',
   deleted_at INTEGER, notes TEXT NOT NULL DEFAULT '',
   last_read_page INTEGER, last_read_fraction REAL, last_read_mode TEXT, last_read_at INTEGER,
-  digest_json TEXT, digest_version_id TEXT
+  digest_json TEXT, digest_version_id TEXT,
+  source_urls TEXT
 );
 CREATE TABLE IF NOT EXISTS verified_pdf_dois (
   paper_id TEXT PRIMARY KEY REFERENCES papers(id) ON DELETE CASCADE,
@@ -110,7 +111,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, appli
 "#;
 
 /// Bump whenever a migration in [`apply_migrations`] is added.
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 
 /// Upper bound for expanding a `--pages` selector into a page map.  A selector
 /// is user input (or an engine argument), so an absurd range like `1-99999999`
@@ -531,6 +532,69 @@ fn parse_pages_selector(raw: &str) -> Option<Vec<i64>> {
     }
 }
 
+/// Parse the JSON array stored in `papers.source_urls`. Malformed values are
+/// treated as empty so legacy/corrupt rows never break `get_paper`.
+pub(crate) fn parse_source_urls(raw: Option<&str>) -> Vec<String> {
+    let Some(text) = raw.map(str::trim).filter(|value| !value.is_empty()) else { return Vec::new(); };
+    serde_json::from_str::<Vec<String>>(text)
+        .map(|urls| urls.into_iter().filter(|url| !url.trim().is_empty()).collect())
+        .unwrap_or_default()
+}
+
+/// Append a de-duplicated source page URL to a paper inside the caller's
+/// transaction. Keeps at most 50 entries so repeated captures stay bounded.
+fn append_source_url(tx: &Connection, paper_id: &str, url: Option<&str>) -> Result<()> {
+    let Some(url) = url.map(str::trim).filter(|value| !value.is_empty()) else { return Ok(()); };
+    let raw: Option<String> = tx.query_row("SELECT source_urls FROM papers WHERE id=?", [paper_id], |row| row.get(0)).optional()?.flatten();
+    let mut urls = parse_source_urls(raw.as_deref());
+    if urls.iter().any(|existing| existing == url) {
+        return Ok(());
+    }
+    urls.push(url.to_string());
+    if urls.len() > 50 {
+        let excess = urls.len() - 50;
+        urls.drain(0..excess);
+    }
+    tx.execute("UPDATE papers SET source_urls=? WHERE id=?", params![serde_json::to_string(&urls)?, paper_id])?;
+    Ok(())
+}
+
+/// Add tags without removing the paper's existing labels. Missing tags are
+/// created case-insensitively so browser captures do not duplicate them.
+fn merge_paper_tags(tx: &Connection, paper_id: &str, tags: &[String]) -> Result<()> {
+    for tag in tags {
+        let name = tag.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let existing: Option<String> = tx
+            .query_row("SELECT id FROM tags WHERE name=? COLLATE NOCASE ORDER BY name=? DESC,id LIMIT 1", params![name, name], |row| row.get(0))
+            .optional()?;
+        let id = match existing {
+            Some(id) => id,
+            None => {
+                let id = Uuid::new_v4().to_string();
+                tx.execute("INSERT INTO tags(id,name) VALUES(?,?)", params![id, name])?;
+                id
+            }
+        };
+        tx.execute("INSERT OR IGNORE INTO paper_tags(paper_id,tag_id) VALUES(?,?)", params![paper_id, id])?;
+    }
+    Ok(())
+}
+
+/// Validate a public http(s) source page URL supplied by the browser/import UI.
+fn capture_source_url(raw: &str) -> Result<String> {
+    let value = raw.trim();
+    anyhow::ensure!(value.chars().count() <= 2048, "来源地址过长");
+    anyhow::ensure!(!value.chars().any(char::is_whitespace), "来源地址无效");
+    let lower = value.to_ascii_lowercase();
+    anyhow::ensure!(lower.starts_with("http://") || lower.starts_with("https://"), "来源地址只支持公开的 http(s) 链接");
+    let authority = value.split_once("://").map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or("")).unwrap_or("");
+    anyhow::ensure!(!authority.is_empty() && !authority.contains('@'), "来源地址无效");
+    Ok(value.to_string())
+}
+
 /// Stored `versions.page_map` as a sorted 0-based source page list.
 ///
 /// `None` means the version is a full translation (identity).  A malformed
@@ -698,6 +762,12 @@ fn apply_migrations(conn: &Connection, from: i64) -> Result<()> {
         conn.execute("DELETE FROM local_pdf_text_index WHERE NOT EXISTS (
             SELECT 1 FROM versions v JOIN blocks b ON b.paper_id=v.paper_id AND b.version_id=v.id
             WHERE v.id=local_pdf_text_index.version_id AND v.sha256=local_pdf_text_index.sha256)", [])?;
+    }
+    if from < 13 {
+        // Bibliographic fields needed for lossless BibTeX/RIS round-trips.
+        ensure_column(conn, "papers", "volume", "TEXT")?;
+        ensure_column(conn, "papers", "issue", "TEXT")?;
+        ensure_column(conn, "papers", "pages", "TEXT")?;
     }
     Ok(())
 }
@@ -1325,6 +1395,18 @@ impl Library {
         let mut stmt = conn.prepare("SELECT * FROM papers WHERE id=?")?;
         let mut rows = stmt.query(params![paper_id])?;
         let row = rows.next()?.ok_or_else(|| anyhow!("paper not found"))?;
+        // Read-only MCP opens libraries without running migrations; tolerate a
+        // pre-source_urls database instead of failing the whole record.
+        let column_names = row.as_ref().column_names();
+        let has_column = |name: &str| column_names.iter().any(|column| *column == name);
+        let source_urls = if has_column("source_urls") {
+            row.get::<_, Option<String>>("source_urls")?
+        } else {
+            None
+        };
+        let volume = if has_column("volume") { row.get::<_, Option<String>>("volume")? } else { None };
+        let issue = if has_column("issue") { row.get::<_, Option<String>>("issue")? } else { None };
+        let pages = if has_column("pages") { row.get::<_, Option<String>>("pages")? } else { None };
         let verified_doi = row.get::<_, Option<String>>("doi")?.map(|doi| crate::citations::doi(&doi));
         let is_doi_verified: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM verified_pdf_dois WHERE paper_id=? AND doi=?)",
@@ -1339,6 +1421,9 @@ impl Library {
             "venue": row.get::<_, Option<String>>("venue")?,
             "doi": row.get::<_, Option<String>>("doi")?,
             "arxiv": row.get::<_, Option<String>>("arxiv")?,
+            "volume": volume,
+            "issue": issue,
+            "pages": pages,
             "abstract": row.get::<_, Option<String>>("abstract")?,
             "imported_at": row.get::<_, i64>("imported_at")?,
             "updated_at": row.get::<_, i64>("updated_at")?,
@@ -1359,6 +1444,7 @@ impl Library {
             // attachment it is actually showing.
             "digest_version_id": row.get::<_, Option<String>>("digest_version_id")?,
             "short_note":row.get::<_,String>("short_note")?,"citation_count":row.get::<_,Option<i64>>("citation_count")?,"citation_source":row.get::<_,Option<String>>("citation_source")?,"citation_updated_at":row.get::<_,Option<i64>>("citation_updated_at")?,"citation_url":row.get::<_,Option<String>>("citation_url")?,
+            "source_urls": parse_source_urls(source_urls.as_deref()),
         });
         drop(rows);
         drop(stmt);
@@ -1502,9 +1588,9 @@ impl Library {
             args.push(Box::new(t.to_string()));
         }
         if !query.trim().is_empty() {
-            where_parts.push("(p.title LIKE ? OR p.authors LIKE ? OR p.doi LIKE ? OR p.abstract LIKE ? OR EXISTS(SELECT 1 FROM blocks b WHERE b.paper_id=p.id AND b.text LIKE ?))".into());
+            where_parts.push("(p.title LIKE ? OR p.authors LIKE ? OR p.doi LIKE ? OR p.abstract LIKE ? OR p.notes LIKE ? OR EXISTS(SELECT 1 FROM blocks b WHERE b.paper_id=p.id AND b.text LIKE ?) OR EXISTS(SELECT 1 FROM annotations a WHERE a.paper_id=p.id AND (a.quote LIKE ? OR a.comment LIKE ?)))".into());
             let like = format!("%{}%", query.trim());
-            for _ in 0..5 {
+            for _ in 0..7 {
                 args.push(Box::new(like.clone()));
             }
         }
@@ -1541,13 +1627,13 @@ impl Library {
     }
 
     pub fn update_paper_with_note_base(&self, paper_id: &str, fields: &Value, expected_updated_at: Option<i64>, expected_notes: Option<&str>) -> Result<Value> {
-        let allowed = ["title", "authors", "year", "venue", "doi", "arxiv", "abstract", "read_status", "notes", "short_note"];
+        let allowed = ["title", "authors", "year", "venue", "doi", "arxiv", "volume", "issue", "pages", "abstract", "read_status", "notes", "short_note"];
         let mut sets: Vec<String> = Vec::new();
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         if let Value::Object(map) = fields {
             for key in allowed {
                 if let Some(v) = map.get(key) {
-                    let text = if v.is_null() && matches!(key, "year" | "venue" | "doi" | "arxiv" | "abstract") {
+                    let text = if v.is_null() && matches!(key, "year" | "venue" | "doi" | "arxiv" | "volume" | "issue" | "pages" | "abstract") {
                         None
                     } else {
                         Some(v.as_str().ok_or_else(|| anyhow!("{key} 必须是文本"))?)
@@ -1642,7 +1728,7 @@ impl Library {
             let conn=self.conn();let tx=conn.unchecked_transaction()?;
             let current:i64=tx.query_row("SELECT updated_at FROM papers WHERE id=?",[id],|r|r.get(0))?;
             if let Some(expected)=p["expected_updated_at"].as_i64(){anyhow::ensure!(expected==current,"资料已在其他位置修改，请重新打开编辑窗口");}
-            let names=["title","authors","year","venue","doi","arxiv","abstract","notes","read_status","short_note"];
+            let names=["title","authors","year","venue","doi","arxiv","volume","issue","pages","abstract","notes","read_status","short_note"];
             let mut args=Vec::<rusqlite::types::Value>::new();
             let mut sets=Vec::new();
             for key in names {if let Some(value)=fields.get(key){let text=value.as_str().ok_or_else(||anyhow!("字段必须是文本"))?;if key=="short_note"{anyhow::ensure!(text.chars().count()<=300,"一句话速记最多 300 字");}anyhow::ensure!(text.len()<=1_000_000,"字段过长");sets.push(format!("{key}=?"));args.push(text.to_string().into());}}
@@ -1962,34 +2048,67 @@ impl Library {
 
     #[allow(clippy::too_many_arguments)]
     pub fn add_annotation_with_style(&self, paper_id: &str, page: i64, rects: Value, quote: &str, color: &str, comment: &str, style: &str, version_kind: &str, version_id: Option<&str>) -> Result<Value> {
+        self.add_annotation_with_slices(paper_id, page, rects, quote, color, comment, style, version_kind, version_id, None)
+    }
+
+    /// Persist one highlight/underline/strikeout and an optional set of
+    /// `extra_slices` from cross-page selections atomically.  Older callers
+    /// omit the slices and receive the original single-id response.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_annotation_with_slices(&self, paper_id: &str, page: i64, rects: Value, quote: &str, color: &str, comment: &str, style: &str, version_kind: &str, version_id: Option<&str>, extra_slices: Option<&Value>) -> Result<Value> {
         if page < 0 || !matches!(version_kind, "source" | "translated") {
             return Err(anyhow!("invalid annotation page or version kind"));
         }
         let style = Self::normalize_annotation_style(style)?;
-        if let Some(version) = version_id {
-            let conn = self.conn();
-            // BUG-01: for a partial translation the renderer already resolves
-            // the highlighted text back to its 0-based SOURCE page and sends
-            // that page here.  Accept it only when that source page is really
-            // part of `page_map`, and store it unchanged; the old
-            // `versions.pages > page` check compares against the subset length
-            // and would reject every valid translated annotation.
-            let layout = version_page_layout(&conn, paper_id, version).ok();
-            let valid = match layout {
-                Some((kind, pages, page_map)) if kind == version_kind => match page_map {
-                    Some(map) if kind == "translated" => map.contains(&page),
-                    _ => pages > page,
-                },
-                _ => false,
-            };
-            if !valid { return Err(anyhow!("annotation version does not belong to this paper/page")); }
+        let mut targets: Vec<(i64, Value)> = vec![(page, rects)];
+        match extra_slices {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(slices)) => {
+                anyhow::ensure!(slices.len() <= 64, "跨页批注片段过多");
+                for slice in slices {
+                    let target_page = slice.get("page").and_then(Value::as_i64).ok_or_else(|| anyhow!("跨页批注缺少有效页码"))?;
+                    anyhow::ensure!(target_page >= 0, "invalid annotation page or version kind");
+                    let target_rects = slice.get("rects").cloned().ok_or_else(|| anyhow!("跨页批注缺少区域"))?;
+                    anyhow::ensure!(target_rects.is_array(), "跨页批注区域格式无效");
+                    targets.push((target_page, target_rects));
+                }
+            }
+            Some(_) => return Err(anyhow!("跨页批注格式无效")),
         }
-        let id = Uuid::new_v4().to_string();
-        self.conn().execute(
-            "INSERT INTO annotations(id,paper_id,version_kind,page,rects,quote,color,style,comment,created_at,updated_at,version_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            params![id, paper_id, version_kind, page, rects.to_string(), quote, color, style, comment, now_ms(), now_ms(), version_id],
-        )?;
-        Ok(json!({"id": id, "style": style}))
+        {
+            let conn = self.conn();
+            if let Some(version) = version_id {
+                // BUG-01: for a partial translation the renderer already resolves
+                // the highlighted text back to its 0-based SOURCE page and sends
+                // that page here.  Accept it only when every page is really part
+                // of `page_map` (or within full-document page count).
+                let layout = version_page_layout(&conn, paper_id, version).ok();
+                for (target_page, _) in &targets {
+                    let valid = match &layout {
+                        Some((kind, pages, page_map)) if kind == version_kind => match page_map {
+                            Some(map) if kind == "translated" => map.contains(target_page),
+                            _ => *target_page < *pages,
+                        },
+                        _ => false,
+                    };
+                    if !valid { return Err(anyhow!("annotation version does not belong to this paper/page")); }
+                }
+            }
+            let tx = conn.unchecked_transaction()?;
+            let now = now_ms();
+            let mut ids: Vec<String> = Vec::with_capacity(targets.len());
+            for (target_page, target_rects) in &targets {
+                let id = Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO annotations(id,paper_id,version_kind,page,rects,quote,color,style,comment,created_at,updated_at,version_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    params![id, paper_id, version_kind, target_page, target_rects.to_string(), quote, color, style, comment, now, now, version_id],
+                )?;
+                ids.push(id);
+            }
+            tx.commit()?;
+            let primary = ids.first().cloned().unwrap_or_default();
+            Ok(if targets.len() > 1 { json!({"id": primary, "ids": ids, "style": style}) } else { json!({"id": primary, "style": style}) })
+        }
     }
 
     pub fn update_annotation(&self, id: &str, fields: &Value) -> Result<()> {
@@ -2180,17 +2299,40 @@ impl Library {
     }
 
     pub fn search_blocks(&self, paper_id: &str, query: &str, limit: i64) -> Result<Vec<Value>> {
+        self.search_blocks_scoped(paper_id, query, limit, None, false)
+    }
+
+    /// `search_blocks` with optional version scoping.  Passing a `version_id`
+    /// with `include_all_versions = false` restricts evidence to that PDF
+    /// version; the default legacy call keeps searching every version.
+    pub fn search_blocks_scoped(&self, paper_id: &str, query: &str, limit: i64, version_id: Option<&str>, include_all_versions: bool) -> Result<Vec<Value>> {
+        let limit = limit.clamp(1, 500);
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT id,page,block_index,kind,bbox,text FROM blocks WHERE paper_id=? AND text LIKE ? LIMIT ?")?;
-        let rows = stmt.query_map(params![paper_id, format!("%{query}%"), limit], |r| {
-            let bbox = r.get::<_, String>(4)?;
-            Ok(json!({
-                "id": r.get::<_, String>(0)?, "page": r.get::<_, i64>(1)?, "block_index": r.get::<_, i64>(2)?,
-                "kind": r.get::<_, String>(3)?, "bbox": serde_json::from_str::<Value>(&bbox).unwrap_or(Value::Array(vec![])),
-                "text": r.get::<_, String>(5)?,
-            }))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let mut rows_out = Vec::new();
+        if let (Some(version), false) = (version_id.filter(|value| !value.is_empty()), include_all_versions) {
+            let mut stmt = conn.prepare("SELECT id,page,block_index,kind,bbox,text FROM blocks WHERE paper_id=? AND version_id=? AND text LIKE ? LIMIT ?")?;
+            let rows = stmt.query_map(params![paper_id, version, format!("%{query}%"), limit], |r| {
+                let bbox = r.get::<_, String>(4)?;
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?, "page": r.get::<_, i64>(1)?, "block_index": r.get::<_, i64>(2)?,
+                    "kind": r.get::<_, String>(3)?, "bbox": serde_json::from_str::<Value>(&bbox).unwrap_or(Value::Array(vec![])),
+                    "text": r.get::<_, String>(5)?,
+                }))
+            })?;
+            for row in rows { rows_out.push(row?); }
+        } else {
+            let mut stmt = conn.prepare("SELECT id,page,block_index,kind,bbox,text FROM blocks WHERE paper_id=? AND text LIKE ? LIMIT ?")?;
+            let rows = stmt.query_map(params![paper_id, format!("%{query}%"), limit], |r| {
+                let bbox = r.get::<_, String>(4)?;
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?, "page": r.get::<_, i64>(1)?, "block_index": r.get::<_, i64>(2)?,
+                    "kind": r.get::<_, String>(3)?, "bbox": serde_json::from_str::<Value>(&bbox).unwrap_or(Value::Array(vec![])),
+                    "text": r.get::<_, String>(5)?,
+                }))
+            })?;
+            for row in rows { rows_out.push(row?); }
+        }
+        Ok(rows_out)
     }
 
     // ---- versions / jobs ------------------------------------------------
@@ -2566,6 +2708,10 @@ impl Library {
         let year = field("year");
         let venue = field("venue").unwrap_or_default();
         let abstract_text = field("abstract");
+        // Explicit target (used when attaching a local PDF to a metadata-only
+        // record the user already has): bind that exact paper instead of
+        // guessing another identity or creating a duplicate row.
+        let forced_paper_id = p.get("paper_id").and_then(Value::as_str).map(str::trim).filter(|value| !value.is_empty()).map(str::to_string);
 
         let bytes = fs::read(&path)?;
         anyhow::ensure!(bytes.starts_with(b"%PDF-"), "文件不是有效的 PDF");
@@ -2598,8 +2744,13 @@ impl Library {
         let doi_verified = supplied_doi.as_ref().zip(pdf_meta.doi.as_ref()).is_some_and(|(wanted, actual)| crate::citations::valid_doi(wanted) && wanted.eq_ignore_ascii_case(&crate::citations::doi(actual)));
         let arxiv_verified = supplied_arxiv.as_ref().zip(pdf_meta.arxiv.as_ref()).is_some_and(|(wanted, actual)| crate::citations::valid_arxiv(wanted) && arxiv_base_id(wanted) == arxiv_base_id(actual));
         if !doi_verified && !arxiv_verified && title_match != Some(true) {
-            let _ = fs::remove_file(&tmp);
-            return Err(anyhow!("无法确认下载的 PDF 与所请求题录的对应关系（正文 DOI/arXiv 与标题均不匹配），已拒绝绑定"));
+            // An explicit user attachment may still be a scanned PDF with no
+            // extractable title metadata; only reject when both titles are
+            // readable and actually disagree (title_match == Some(false)).
+            if !(forced_paper_id.is_some() && title_match.is_none()) {
+                let _ = fs::remove_file(&tmp);
+                return Err(anyhow!("无法确认下载的 PDF 与所请求题录的对应关系（正文 DOI/arXiv 与标题均不匹配），已拒绝绑定"));
+            }
         }
         let identity_verified = doi_verified || arxiv_verified || title_match == Some(true);
         let effective_doi = supplied_doi.clone().or_else(|| pdf_meta.doi.clone().map(|value| crate::citations::doi(&value)).filter(|value| crate::citations::valid_doi(value)));
@@ -2610,11 +2761,20 @@ impl Library {
         let _maintenance = self.maintenance.lock().unwrap();
 
         let mut existing: Option<String> = None;
-        if let Some(doi) = effective_doi.as_deref() {
-            existing = self.conn().query_row(
-                "SELECT id FROM papers WHERE lower(trim(doi))=lower(trim(?)) AND deleted_at IS NULL ORDER BY imported_at LIMIT 1",
-                params![doi], |row| row.get(0),
-            ).optional()?;
+        if let Some(forced) = forced_paper_id {
+            let alive: bool = self.conn().query_row(
+                "SELECT EXISTS(SELECT 1 FROM papers WHERE id=? AND deleted_at IS NULL)", [&forced], |row| row.get(0),
+            )?;
+            anyhow::ensure!(alive, "论文不存在或已移入回收站");
+            existing = Some(forced);
+        }
+        if existing.is_none() {
+            if let Some(doi) = effective_doi.as_deref() {
+                existing = self.conn().query_row(
+                    "SELECT id FROM papers WHERE lower(trim(doi))=lower(trim(?)) AND deleted_at IS NULL ORDER BY imported_at LIMIT 1",
+                    params![doi], |row| row.get(0),
+                ).optional()?;
+            }
         }
         if existing.is_none() {
             if let Some(base) = effective_arxiv.as_deref().map(arxiv_base_id) {
@@ -2713,6 +2873,128 @@ impl Library {
             "title": pdf_meta.title, "doi": pdf_meta.doi, "arxiv": pdf_meta.arxiv,
             "paper_title": title, "sha256": sha, "pages": pdf_meta.pages,
             "metadata_committed": true, "identity_verified": identity_verified,
+        }))
+    }
+
+    /// Browser-extension capture: save the page's citation metadata first and
+    /// optionally attach the downloaded PDF in the same step.  The response
+    /// shape matches what `browser-connector.cjs` returns to the extension.
+    pub fn capture_web(&self, p: &Value) -> Result<Value> {
+        let field = |key: &str| p.get(key).and_then(Value::as_str).map(str::trim).filter(|value| !value.is_empty()).map(str::to_string);
+        let title = field("title").ok_or_else(|| anyhow!("缺少论文标题"))?;
+        anyhow::ensure!(title.chars().count() <= 1000, "论文标题过长");
+        let authors = field("authors").unwrap_or_default();
+        anyhow::ensure!(authors.chars().count() <= 2000, "作者列表过长");
+        let year = field("year");
+        if let Some(value) = year.as_deref() { anyhow::ensure!(value.chars().count() <= 40, "年份过长"); }
+        let venue = field("venue");
+        if let Some(value) = venue.as_deref() { anyhow::ensure!(value.chars().count() <= 1000, "期刊或会议过长"); }
+        let abstract_text = field("abstract");
+        if let Some(value) = abstract_text.as_deref() { anyhow::ensure!(value.chars().count() <= 20000, "摘要过长"); }
+        let doi = field("doi").map(|value| crate::citations::doi(&value)).filter(|value| crate::citations::valid_doi(value));
+        let arxiv = field("arxiv").map(|value| crate::citations::arxiv(&value)).filter(|value| crate::citations::valid_arxiv(value));
+        let source_url = match field("source_url") {
+            Some(value) => Some(capture_source_url(&value)?),
+            None => None,
+        };
+        let tags: Vec<String> = match p.get("tags") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(rows)) => {
+                anyhow::ensure!(rows.len() <= 50, "一次最多添加 50 个标签");
+                let mut out = Vec::new();
+                for row in rows {
+                    let text = row.as_str().ok_or_else(|| anyhow!("标签格式无效"))?.trim();
+                    if text.is_empty() { continue; }
+                    anyhow::ensure!(text.chars().count() <= 100, "单个标签不能超过 100 个字符");
+                    if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(text)) {
+                        out.push(text.to_string());
+                    }
+                }
+                out
+            }
+            _ => return Err(anyhow!("标签格式无效")),
+        };
+        let pdf_path = p.get("pdf_path").and_then(Value::as_str).map(str::trim).filter(|value| !value.is_empty()).map(str::to_string);
+
+        // Match an existing record (DOI, arXiv base id, then normalized title)
+        // without holding the connection guard across the PDF import below.
+        let existing: Option<String> = {
+            let conn = self.conn();
+            let mut found = None;
+            if let Some(identifier) = doi.as_deref() {
+                found = conn.query_row(
+                    "SELECT id FROM papers WHERE lower(trim(doi))=lower(?) AND deleted_at IS NULL ORDER BY imported_at LIMIT 1",
+                    params![identifier], |row| row.get(0),
+                ).optional()?;
+            }
+            if found.is_none() {
+                if let Some(base) = arxiv.as_deref() {
+                    found = find_paper_by_arxiv(&conn, base)?;
+                }
+            }
+            if found.is_none() {
+                let wanted = pdfmeta::normalize_title(&title);
+                if wanted.chars().count() >= 10 {
+                    let mut stmt = conn.prepare("SELECT id,title FROM papers WHERE deleted_at IS NULL ORDER BY imported_at")?;
+                    let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    found = rows.into_iter().find(|(_, existing_title)| pdfmeta::normalize_title(existing_title) == wanted).map(|(id, _)| id);
+                }
+            }
+            found
+        };
+
+        let (paper_id, status, version_id, pdf_saved) = if let Some(path) = pdf_path {
+            let mut params = json!({
+                "path": path, "title": title, "authors": authors,
+                "year": year, "venue": venue, "abstract": abstract_text,
+                "doi": doi, "arxiv": arxiv,
+            });
+            if let Some(id) = existing.as_ref() { params["paper_id"] = json!(id); }
+            let imported = self.import_pdf_with_metadata(&params)?;
+            let id = imported["paper_id"].as_str().ok_or_else(|| anyhow!("PDF 导入未返回论文编号"))?.to_string();
+            let status = if existing.is_some() { "duplicate" } else { "imported" };
+            (id, status, imported.get("version_id").cloned().unwrap_or(Value::Null), true)
+        } else if let Some(id) = existing {
+            (id, "duplicate", Value::Null, false)
+        } else {
+            let id = Uuid::new_v4().to_string();
+            let conn = self.conn();
+            conn.execute(
+                "INSERT INTO papers(id,title,authors,year,venue,doi,arxiv,abstract,imported_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                params![id, title, authors, year, venue, doi, arxiv, abstract_text, now_ms(), now_ms()],
+            )?;
+            (id, "imported", Value::Null, false)
+        };
+
+        // Merge metadata into empty columns, remember where the page came from,
+        // and attach the selected tags without removing existing taxonomy.
+        {
+            let conn = self.conn();
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "UPDATE papers SET
+                    title=CASE WHEN trim(title)='' THEN ? ELSE title END,
+                    authors=CASE WHEN trim(authors)='' THEN ? ELSE authors END,
+                    year=COALESCE(NULLIF(trim(year),''), ?),
+                    venue=COALESCE(NULLIF(trim(venue),''), ?),
+                    doi=COALESCE(NULLIF(trim(doi),''), ?),
+                    arxiv=COALESCE(NULLIF(trim(arxiv),''), ?),
+                    abstract=COALESCE(NULLIF(trim(abstract),''), ?),
+                    updated_at=max(updated_at+1,?)
+                 WHERE id=?",
+                params![title, authors, year, venue, doi, arxiv, abstract_text, now_ms(), paper_id],
+            )?;
+            append_source_url(&tx, &paper_id, source_url.as_deref())?;
+            merge_paper_tags(&tx, &paper_id, &tags)?;
+            tx.commit()?;
+        }
+        Ok(json!({
+            "status": status,
+            "paper_id": paper_id,
+            "title": title,
+            "pdf_saved": pdf_saved,
+            "version_id": version_id,
         }))
     }
 
@@ -3137,7 +3419,7 @@ fn bibtex(p: &Value, key: &str) -> String {
     if !joined.is_empty() {
         fields.push(format!("  author = {{{joined}}}"));
     }
-    for (k, name) in [("year", "year"), ("venue", "journal"), ("doi", "doi"), ("arxiv", "eprint")] {
+    for (k, name) in [("year", "year"), ("venue", "journal"), ("volume", "volume"), ("issue", "number"), ("pages", "pages"), ("doi", "doi"), ("arxiv", "eprint")] {
         if let Some(v) = p[k].as_str() {
             if !v.is_empty() {
                 fields.push(format!("  {name} = {{{}}}", bibtex_escape(v)));
@@ -3154,12 +3436,19 @@ fn ris(p: &Value) -> String {
             lines.push(format!("AU  - {}", a.trim()));
         }
     }
-    for (tag, key) in [("PY", "year"), ("JO", "venue"), ("DO", "doi")] {
+    for (tag, key) in [("PY", "year"), ("JO", "venue"), ("VL", "volume"), ("IS", "issue"), ("DO", "doi")] {
         if let Some(v) = p[key].as_str() {
             if !v.is_empty() {
                 lines.push(format!("{tag}  - {v}"));
             }
         }
+    }
+    if let Some(pages) = p["pages"].as_str().map(str::trim).filter(|value| !value.is_empty()) {
+        let mut parts = pages.splitn(2, ['-', '–']);
+        let start = parts.next().unwrap_or("").trim();
+        let end = parts.next().map(str::trim).unwrap_or("");
+        if !start.is_empty() { lines.push(format!("SP  - {start}")); }
+        if !end.is_empty() { lines.push(format!("EP  - {end}")); }
     }
     // WIDE-10: carry the abstract in the standard RIS AB field; continuation
     // lines are indented so our importer can join them again.
@@ -3549,6 +3838,33 @@ mod gateway_tests {
         assert!(missing["error"].as_str().unwrap().contains("未找到"), "{missing}");
         drop(lib);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn schema_upgrade_from_released_v3_fixture_preserves_user_data() {
+        let root = std::env::temp_dir().join(format!("moonlight-schema-released-v3-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        {
+            let conn = Connection::open(root.join("library.db")).unwrap();
+            conn.execute_batch(include_str!("../tests/fixtures/released-v3.sql")).unwrap();
+            conn.execute("INSERT INTO papers(id,title,authors,doi,imported_at,updated_at,notes) VALUES('legacy-v3','Released V3 Paper','Ada Lovelace','10.1000/v3',11,12,'旧版笔记')", []).unwrap();
+            conn.execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,lang,created_at) VALUES('v3-source','legacy-v3','source','sha-v3','files/legacy-v3.pdf',3,123,'en',13)", []).unwrap();
+        }
+        let lib = Library::new(&root).unwrap();
+        let paper = lib.get_paper("legacy-v3").unwrap();
+        assert_eq!(paper["title"], json!("Released V3 Paper"));
+        assert_eq!(paper["notes"], json!("旧版笔记"));
+        assert_eq!(paper["doi"], json!("10.1000/v3"));
+        assert_eq!(paper["versions"].as_array().unwrap().len(), 1);
+        assert_eq!(paper["versions"][0]["pages"], json!(3));
+        assert!(column_exists(&lib.conn(), "papers", "volume").unwrap());
+        assert!(column_exists(&lib.conn(), "papers", "source_urls").unwrap());
+        let version: i64 = lib.conn().query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let snapshots: Vec<_> = fs::read_dir(root.join("backups")).unwrap().filter_map(|item| item.ok()).collect();
+        assert!(!snapshots.is_empty(), "upgrade must write a pre-upgrade snapshot");
+        drop(lib);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4727,7 +5043,7 @@ mod gateway_tests {
         assert!(lib.blocks(paper, &version, 4).unwrap().is_empty());
 
         lib.conn().execute_batch("ALTER TABLE versions DROP COLUMN translation_coverage;
-            DELETE FROM schema_migrations WHERE version=12;").unwrap();
+            DELETE FROM schema_migrations WHERE version>=12;").unwrap();
         // Populate the stale index state a v11 library could have accumulated.
         lib.conn().execute("INSERT INTO blocks(id,paper_id,version_id,page,block_index,kind,bbox,text)
             VALUES('stale',?,?,4,0,'text','[]','untranslated text')", params![paper,version]).unwrap();
@@ -4927,5 +5243,67 @@ mod gateway_tests {
         drop(lib);
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(source).unwrap();
+    }
+
+    #[test]
+    fn web_capture_persists_sources_tags_and_attaches_pdf() {
+        let (lib, root) = temp_library();
+        let source = std::env::temp_dir().join(format!("moonlight-capture-{}", Uuid::new_v4()));
+        fs::create_dir_all(&source).unwrap();
+        let pdf = source.join("captured.pdf");
+        pdf_with_text(&pdf, "Captured Paper", "Captured body text for indexing.");
+        let first = lib.capture_web(&json!({
+            "title": "Captured Paper", "authors": "Ada", "year": "2026", "venue": "Web",
+            "doi": "10.1000/capture", "abstract": "Abstract", "source_url": "https://example.org/paper",
+            "tags": ["reading", "web"], "pdf_path": pdf.to_string_lossy()
+        })).unwrap();
+        assert_eq!(first["status"], json!("imported"));
+        assert_eq!(first["pdf_saved"], json!(true));
+        let id = first["paper_id"].as_str().unwrap().to_string();
+        let paper = lib.get_paper(&id).unwrap();
+        assert_eq!(paper["source_urls"], json!(["https://example.org/paper"]));
+        assert_eq!(paper["versions"].as_array().unwrap().len(), 1);
+        assert_eq!(paper["tags"].as_array().unwrap().len(), 2);
+        assert_eq!(paper["doi"], json!("10.1000/capture"));
+
+        let again = lib.capture_web(&json!({
+            "title": "Captured Paper", "doi": "https://doi.org/10.1000/CAPTURE",
+            "source_url": "https://example.org/alternate", "tags": ["web", "followup"]
+        })).unwrap();
+        assert_eq!(again["status"], json!("duplicate"));
+        assert_eq!(again["paper_id"], json!(id));
+        let merged = lib.get_paper(&id).unwrap();
+        assert_eq!(merged["source_urls"], json!(["https://example.org/paper", "https://example.org/alternate"]));
+        assert_eq!(merged["tags"].as_array().unwrap().len(), 3);
+        let count: i64 = lib.conn().query_row("SELECT COUNT(*) FROM papers", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
+        assert!(lib.capture_web(&json!({"title": "Bad", "source_url": "file:///private"})).is_err());
+        drop(lib);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(source).unwrap();
+    }
+
+    #[test]
+    fn cross_page_annotation_slices_are_stored_atomically() {
+        let (lib, root) = temp_library();
+        lib.conn().execute("INSERT INTO papers(id,title,authors,imported_at,updated_at) VALUES('p','P','',0,0)", []).unwrap();
+        lib.conn().execute("INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,created_at) VALUES('v','p','source','h','files/p.pdf',4,1,0)", []).unwrap();
+        let saved = lib.add_annotation_with_slices(
+            "p", 1, json!([{"x":0.1}]), "cross page", "yellow", "note", "highlight", "source", Some("v"),
+            Some(&json!([{"page": 2, "rects": [{"x": 0.2}]}])),
+        ).unwrap();
+        assert_eq!(saved["ids"].as_array().unwrap().len(), 2);
+        let rows = lib.list_annotations("p").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["page"], json!(1));
+        assert_eq!(rows[1]["page"], json!(2));
+        assert_eq!(rows[1]["comment"], json!("note"));
+        assert!(lib.add_annotation_with_slices(
+            "p", 1, json!([]), "bad", "yellow", "", "highlight", "source", Some("v"),
+            Some(&json!([{"page": 99, "rects": []}])),
+        ).is_err());
+        assert_eq!(lib.list_annotations("p").unwrap().len(), 2, "invalid slice must roll back");
+        drop(lib);
+        fs::remove_dir_all(root).unwrap();
     }
 }

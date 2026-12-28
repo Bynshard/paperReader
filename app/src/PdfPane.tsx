@@ -4,11 +4,13 @@ import * as pdfjsLib from "pdfjs-dist";
 import "pdfjs-dist/web/pdf_viewer.css";
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import {recognizePage} from './ocr';
+import { groupBlocks, type TextBlock } from './pdfBlocks';
+export type { TextBlock };
+import { extractPdfReferences, type PdfReferenceRow } from './pdfReferences';
 import type { Annotation } from "./types";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
 type Rect = Annotation["rects"][number];
-export type TextBlock = { bbox: number[]; text: string; kind?:string };
 type Block = TextBlock;
 /**
  * A pane narrower than this is hidden (inactive Multi-Tab / collapsed narrow
@@ -183,6 +185,8 @@ export type PaneApi = {
   renderRegion: (page: number, fraction: number, width?: number) => Promise<string>;
   /** Figures / tables / algorithms with captions, cached per document. */
   extractFigures: () => Promise<FigureItem[]>;
+  /** Bibliography entries extracted from the document's reference pages. */
+  extractReferences?: () => Promise<PdfReferenceRow[]>;
   pageSize: (page: number) => { w: number; h: number };
 };
 type Props = {
@@ -193,7 +197,7 @@ type Props = {
   scale: number; annotations: Annotation[];
   initialPage?: number; initialFraction?: number;
   onPageChange?: (page: number) => void;
-  onSelect?: (sel: Selection | null) => void;
+  onSelect?: (sel: Selection | null, options?: { append?: boolean; altHeld?: boolean }) => void;
   onScrollFraction?: (page: number, fraction: number) => void;
   // Storage uses zero-based pages throughout the backend.
   onBlocks?: (page: number, blocks: Block[]) => void;
@@ -216,7 +220,9 @@ type Props = {
   /** Two-finger pinch commit; the pane previews live with a CSS transform. */
   onPinchScale?: (nextScale: number, focal?: { clientX: number; clientY: number }) => void;
   /** Internal PDF link / outline destination (with click anchor for preview). */
-  onInternalLink?: (page: number, fraction: number, anchor?: { x: number; y: number }) => void;
+  onInternalLink?: (page: number, fraction: number, anchor?: { x: number; y: number }, info?: { page?: number; fraction?: number; name?: string }) => void;
+  /** Multi-slice selection accumulated with Alt held by the reader. */
+  combinedSelection?: Selection | null;
   /**
    * FEAT-AI-01: a click landed on an in-text `Fig. 2` / `Table 1` / `[12]`
    * reference that has no native PDF link. Only plain clicks fire: a drag
@@ -255,133 +261,6 @@ function itemBBox(item: any, viewport: any): number[] | null {
   if (!Number.isFinite(h) || h <= 0) return null;
   const x = tx[4], y = tx[5] - h, right = x + Math.max(1, Number(item.width) || 1);
   return [x, y, right, y + h];
-}
-
-function blockHeight(block: Block): number {
-  const [, top, , bottom] = block.bbox.map(Number);
-  return Math.max(0, bottom - top);
-}
-
-function median(values: number[]): number {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  const middle = Math.floor(sorted.length / 2);
-  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
-}
-
-/** Lines that are mostly symbols/digits are formula, table or caption fragments. */
-function isFormulaFragment(text: string): boolean {
-  const compact = text.replace(/\s+/g, "");
-  if (compact.length < 3) return true;
-  const letters = compact.match(/\p{L}/gu)?.length ?? 0;
-  return letters / compact.length < 0.45;
-}
-
-function blockCenterX(block: Block): number {
-  return (Number(block.bbox[0]) + Number(block.bbox[2])) / 2;
-}
-
-function blockWidth(block: Block): number {
-  return Number(block.bbox[2]) - Number(block.bbox[0]);
-}
-
-/** Blocks wider than 60% of the page count as full-width content. */
-function columnCompatible(a: Block, b: Block, pageWidth: number): boolean {
-  const wideA = blockWidth(a) > pageWidth * 0.6;
-  const wideB = blockWidth(b) > pageWidth * 0.6;
-  if (wideA && wideB) return true;
-  if (wideA || wideB) return false;
-  const middle = pageWidth / 2;
-  return (blockCenterX(a) < middle) === (blockCenterX(b) < middle);
-}
-
-function groupBlocks(items: any[], viewport: any): Block[] {
-  const lines: Block[] = [];
-  // First pass: PDF.js supplies the text and geometry. Keep line fragments in
-  // reading order without merging across columns or inventing character widths.
-  for (const item of items) {
-    if (!item.str?.trim()) continue;
-    const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
-    const h = Math.hypot(tx[2], tx[3]);
-    if (!Number.isFinite(h) || h <= 0) continue;
-    const last = lines.at(-1);
-    const x = tx[4], y = tx[5] - h, right = x + item.width;
-    if (last && Math.abs(last.bbox[1] - y) < h * 0.5 && x >= last.bbox[2] - 1 && x - last.bbox[2] < h * 1.5) {
-      last.text += ` ${item.str}`;
-      last.bbox[2] = Math.max(last.bbox[2], right);
-      last.bbox[3] = Math.max(last.bbox[3], y + h);
-    } else lines.push({ bbox: [x, y, right, y + h], text: item.str });
-  }
-  if (lines.length < 2) return lines;
-
-  // Second pass: cluster adjacent lines into natural paragraphs. Bucket by
-  // column first so row-major text order cannot interleave left and right.
-  const pageWidth = Math.max(Number(viewport?.width) || 0, ...lines.map((line) => Number(line.bbox[2]) || 0), 1);
-  const middle = pageWidth / 2;
-  const medianHeight = median(lines.map(blockHeight).filter((height) => height > 0));
-  const ordered = [...lines].sort((a, b) => (Number(a.bbox[1]) - Number(b.bbox[1])) || (Number(a.bbox[0]) - Number(b.bbox[0])));
-  const buckets = new Map<string, Block[]>();
-  for (const line of ordered) {
-    const key = blockWidth(line) > pageWidth * 0.6 ? "span" : blockCenterX(line) < middle ? "left" : "right";
-    const bucket = buckets.get(key);
-    if (bucket) bucket.push(line); else buckets.set(key, [line]);
-  }
-
-  const paragraphs: Block[] = [];
-  for (const bucket of buckets.values()) {
-    let current: Block | null = null;
-    let lastBox: number[] = [];
-    let lastHeight = 0;
-    let lastText = "";
-    const flush = () => { if (current) paragraphs.push(current); current = null; };
-    for (const line of bucket) {
-      const height = blockHeight(line);
-      if (!current) {
-        current = { ...line, bbox: [...line.bbox], kind: line.kind };
-        lastBox = [...line.bbox]; lastHeight = height; lastText = line.text;
-        continue;
-      }
-      // Two lines merge only when they read as one paragraph: aligned left
-      // edge, >50% horizontal overlap, a tight line gap, same column, normal
-      // line height and ordinary prose (not formula/table fragments).
-      const h = Math.min(lastHeight, height);
-      const right = Number(line.bbox[2]);
-      const left = Number(line.bbox[0]);
-      const overlap = Math.min(lastBox[2], right) - Math.max(lastBox[0], left);
-      const overlapBase = Math.min(lastBox[2] - lastBox[0], right - left);
-      const dy = Number(line.bbox[1]) - Number(lastBox[3]);
-      const leftDelta = Math.abs(lastBox[0] - left);
-      const abnormalHeight = medianHeight > 0 && (lastHeight > medianHeight * 2.5 || height > medianHeight * 2.5);
-      const mergeable = !abnormalHeight
-        && h > 0
-        && overlapBase > 0
-        && overlap / overlapBase > 0.5
-        && leftDelta < h * 2.5
-        && dy >= 0 && dy < h * 1.65
-        && columnCompatible(current, line, pageWidth)
-        && !isFormulaFragment(lastText)
-        && !isFormulaFragment(line.text);
-      if (mergeable) {
-        current.bbox = [
-          Math.min(Number(current.bbox[0]), left),
-          Math.min(Number(current.bbox[1]), Number(line.bbox[1])),
-          Math.max(Number(current.bbox[2]), right),
-          Math.max(Number(current.bbox[3]), Number(line.bbox[3])),
-        ];
-        current.text = `${current.text} ${line.text}`.trim();
-        lastBox = [...line.bbox]; lastHeight = height; lastText = line.text;
-      } else {
-        flush();
-        current = { ...line, bbox: [...line.bbox], kind: line.kind };
-        lastBox = [...line.bbox]; lastHeight = height; lastText = line.text;
-      }
-    }
-    flush();
-  }
-
-  // Blocks feed the AI evidence index, so keep a deterministic reading order:
-  // top-to-bottom, then left-to-right.
-  return paragraphs.sort((a, b) => (Number(a.bbox[1]) - Number(b.bbox[1])) || (Number(a.bbox[0]) - Number(b.bbox[0])));
 }
 
 /** Matches `Figure 1:`, `Fig. 2.`, `Table 3：` and `Algorithm 1.` caption starts. */
@@ -464,8 +343,40 @@ export type TextReference = {
 };
 
 const REFERENCE_LABEL_PATTERN =
-  /\b(Fig(?:ure)?\.?|Tab(?:le)?\.?|Eq(?:uation)?\.?|Sec(?:tion)?\.?|Alg(?:orithm)?\.?)\s*(\(?\s*\d+(?:\.\d+)*\s*\)?)(?![a-z0-9])/i;
-const REFERENCE_CITATION_PATTERN = /\[(\d{1,3}(?:\s*,\s*\d{1,3})*)\]/;
+  /\b(Fig(?:ure)?\.?|Tab(?:le)?\.?|Eq(?:uation)?\.?|Sec(?:tion)?\.?|Alg(?:orithm)?\.?)\s*(\(?\s*\d+(?:\.\d+)*\s*\)?)(?![a-z0-9])/gi;
+const REFERENCE_CITATION_PATTERN = /\[(\d{1,3}(?:\s*[–—-]\s*\d{1,3})?(?:\s*,\s*\d{1,3}(?:\s*[–—-]\s*\d{1,3})?)*)\]/g;
+const INTERVAL_BEFORE = /(?:\b(?:interval|range|tuple|vector|pair|array|segment|between|within|samples?|taken|spanning|covers?)\b|(?:∈|∉|⊂|⊆))\s*(?:of\s+)?$/i;
+const INTERVAL_AFTER = /^\s*(?:seconds?|secs?|ms|milliseconds?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?|years?|mm|cm|km|kg|mg|degrees?|units?|apart|interval|range|percent|%)\b/i;
+
+function citationNumberList(raw: string): string[] | null {
+  const numbers: string[] = [];
+  for (const part of raw.split(",")) {
+    const range = part.trim().match(/^(\d{1,3})\s*[–—-]\s*(\d{1,3})$/);
+    if (range) {
+      const start = Number(range[1]), end = Number(range[2]);
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end < start || end - start > 40) return null;
+      for (let n = start; n <= end; n += 1) numbers.push(String(n));
+      continue;
+    }
+    const single = part.trim().match(/^\d{1,3}$/);
+    if (!single) return null;
+    numbers.push(single[0]);
+  }
+  const unique = [...new Set(numbers)];
+  return unique.length ? unique : null;
+}
+
+function citationLooksLikeInterval(text: string, start: number, end: number): boolean {
+  const before = text.slice(0, start).slice(-48);
+  const after = text.slice(end, end + 48);
+  if (INTERVAL_BEFORE.test(before)) return true;
+  if (INTERVAL_AFTER.test(after)) return true;
+  // A bracket embedded in an equation-like expression without citation verbs
+  // (for example "x ∈ [0, 1]") is handled by the preceding-context rule above;
+  // additionally reject two-value pairs directly after a number + noun.
+  if (/\d\s*$/.test(before) && /^\s*(?:seconds?|minutes?|hours?|units?|apart)\b/i.test(after)) return true;
+  return false;
+}
 
 function referenceKind(prefix: string): TextReferenceKind {
   const value = prefix.replace(/\.$/, "").toLowerCase();
@@ -476,7 +387,7 @@ function referenceKind(prefix: string): TextReferenceKind {
   return "algorithm";
 }
 
-function referenceQueries(kind: TextReferenceKind, number: string, raw: string): string[] {
+function referenceQueries(kind: TextReferenceKind, number: string, raw: string, citationNumbers?: string[]): string[] {
   switch (kind) {
     case "figure": return [`Figure ${number}`, `Fig. ${number}`, `Fig ${number}`, `Fig.${number}`];
     case "table": return [`Table ${number}`, `Tab. ${number}`, `Tab ${number}`];
@@ -484,7 +395,7 @@ function referenceQueries(kind: TextReferenceKind, number: string, raw: string):
     case "equation": return [`(${number})`, `Eq. ${number}`, `Equation ${number}`];
     case "section": return [`Section ${number}`, `Sec. ${number}`];
     case "citation":
-      return raw.split(",").map((value) => value.trim()).filter(Boolean).slice(0, 4).map((value) => `[${value}]`);
+      return (citationNumbers ?? raw.split(",").map((value) => value.trim()).filter(Boolean).slice(0, 4)).map((value) => `[${value}]`);
   }
 }
 
@@ -493,23 +404,42 @@ function referenceQueries(kind: TextReferenceKind, number: string, raw: string):
  * whole text-layer line and returns the first `Fig./Figure N`, `Table N`,
  * `Eq./Equation (N)`, `Section N`, `Algorithm N` or `[N]` reference in it.
  * Deliberately conservative so ordinary prose never jumps: `Figure out`,
- * `Table of contents`, `Figures 4 and 5`, `1st` and bare numbers do not match.
+ * `Table of contents`, `Figures 4 and 5`, `1st`, bare numbers and numeric
+ * intervals (`[2, 3] seconds`, `x ∈ [0, 1]`) do not match. When `caret` is
+ * supplied, only a reference containing that character offset is considered.
  */
-export function matchTextReference(line: string): TextReference | null {
+export function matchTextReference(line: string, caret?: number | null): TextReference | null {
   const text = String(line ?? "").replace(/\s+/g, " ").trim();
   if (!text) return null;
-  type Hit = { kind: TextReferenceKind; number: string; raw: string; index: number; length: number };
-  let hit: Hit | null = null;
-  const labelled = REFERENCE_LABEL_PATTERN.exec(text);
-  if (labelled) {
-    const number = labelled[2].replace(/[()\s]/g, "");
-    hit = { kind: referenceKind(labelled[1]), number, raw: number, index: labelled.index, length: labelled[0].length };
+  type Hit = { kind: TextReferenceKind; number: string; raw: string; index: number; length: number; citationNumbers?: string[] };
+  const candidates: Hit[] = [];
+  for (const match of text.matchAll(REFERENCE_LABEL_PATTERN)) {
+    const raw = match[0];
+    const number = match[2].replace(/[()\s]/g, "");
+    candidates.push({ kind: referenceKind(match[1]), number, raw: number, index: match.index ?? 0, length: raw.length });
   }
-  const citation = REFERENCE_CITATION_PATTERN.exec(text);
-  if (citation && (!hit || citation.index < hit.index)) {
-    hit = { kind: "citation", number: citation[1].replace(/\s+/g, " ").trim(), raw: citation[1].trim(), index: citation.index, length: citation[0].length };
+  for (const match of text.matchAll(REFERENCE_CITATION_PATTERN)) {
+    const index = match.index ?? 0;
+    const length = match[0].length;
+    const raw = match[1].trim();
+    const numbers = citationNumberList(match[1]);
+    if (!numbers) continue;
+    candidates.push({
+      kind: "citation", number: raw.replace(/\s+/g, " "), raw, index, length,
+      citationNumbers: numbers,
+      ...(citationLooksLikeInterval(text, index, index + length) ? { interval: true } as object : {}),
+    } as Hit & { interval?: boolean });
   }
-  if (!hit) return null;
+  const withInterval = candidates as Array<Hit & { interval?: boolean }>;
+  let hit: (Hit & { interval?: boolean }) | null = null;
+  if (typeof caret === "number" && Number.isFinite(caret)) {
+    hit = withInterval.find((candidate) => caret >= candidate.index && caret <= candidate.index + candidate.length) ?? null;
+  } else {
+    for (const candidate of withInterval) {
+      if (!hit || candidate.index < hit.index) hit = candidate;
+    }
+  }
+  if (!hit || hit.interval) return null;
   const label = hit.kind === "citation" ? `[${hit.raw}]`
     : hit.kind === "equation" ? `Eq. (${hit.number})`
       : hit.kind === "section" ? `Section ${hit.number}`
@@ -518,7 +448,7 @@ export function matchTextReference(line: string): TextReference | null {
             : `Algorithm ${hit.number}`;
   return {
     kind: hit.kind, label, number: hit.number,
-    queries: referenceQueries(hit.kind, hit.number, hit.raw),
+    queries: referenceQueries(hit.kind, hit.number, hit.raw, hit.citationNumbers),
     text: text.slice(hit.index, hit.index + hit.length), index: hit.index, length: hit.length,
   };
 }
@@ -684,10 +614,23 @@ const PageView = memo(function PageView({ doc, index, scale, rotation, annotatio
           ? cached.rawLinks
           : (typeof page.getAnnotations === "function" ? await page.getAnnotations({ intent: "display" }).catch(() => [] as any[]) : []);
         if (cancelled) { if (!reusePage) page.cleanup(); return; }
-        const content = cached && reusePage ? cached.content : await page.getTextContent();
+        let content: any = cached && reusePage ? cached.content : { items: [] };
+        if (!(cached && reusePage)) {
+          try { content = await page.getTextContent(); }
+          catch { content = { items: [] }; }
+        }
         if (cancelled) { if (!reusePage) page.cleanup(); return; }
-        const native = cached && reusePage ? cached.native : groupBlocks(content.items, naturalViewport);
-        const saved = loadOcr ? await loadOcr(index) : [];
+        let native: Block[] = [];
+        if (cached && reusePage) native = cached.native;
+        else {
+          try { native = groupBlocks(content.items, naturalViewport); }
+          catch { native = []; }
+        }
+        let saved: Block[] = [];
+        if (loadOcr) {
+          try { saved = await loadOcr(index); }
+          catch { saved = []; }
+        }
         if (cancelled) { if (!reusePage) page.cleanup(); return; }
         cached = { doc, index, textRevision, page, natural, content, native, rawLinks, saved };
         cacheRef.current = cached;
@@ -860,6 +803,7 @@ export default function PdfPane(props: Props) {
   const selectionTimer = useRef(0);
   const selectHandler = useRef<() => void>(() => undefined);
   const lastSelectionKey = useRef("");
+  const altSelect = useRef(false);
   const [, setSizeRevision] = useState(0);
   const indexed = useRef(new Set<number>());
   const programmatic = useRef(true);
@@ -893,16 +837,24 @@ export default function PdfPane(props: Props) {
     // A URL lets pdf.js fetch 64 KiB ranges on demand: the LAN server answers
     // 206 and the `moonlight-pdf://` protocol does the same, so a 100 MB scan
     // is never copied through IPC or duplicated in renderer memory.
+    const cMapUrl = typeof window !== "undefined"
+      ? new URL("pdfjs/cmaps/", window.location.href).href
+      : "pdfjs/cmaps/";
     const task = url
-      ? pdfjsLib.getDocument({ url, rangeChunkSize: 64 * 1024 })
+      ? pdfjsLib.getDocument({ url, rangeChunkSize: 64 * 1024, cMapUrl, cMapPacked: true })
       : bytes
         ? pdfjsLib.getDocument({ data: bytes.slice() })
         : null;
     if (!task) { setError("没有可用的 PDF 数据"); return; }
     void task.promise.then(async (document) => {
-      const first = await document.getPage(1);
-      const v = first.getViewport({ scale: 1 });
-      if (!cancelled) { setNatural({ w: v.width, h: v.height }); setDoc(document); }
+      let naturalSize = { w: 612, h: 792 };
+      try {
+        const first = await document.getPage(1);
+        const v = first.getViewport({ scale: 1 });
+        naturalSize = { w: v.width, h: v.height };
+        first.cleanup?.();
+      } catch { /* page 1 may be unreadable while later pages remain usable */ }
+      if (!cancelled) { setNatural(naturalSize); setDoc(document); }
     }).catch((e) => { if (!cancelled) setError(String(e.message || e)); });
     return () => { cancelled = true; void Promise.resolve(task.destroy()).catch(() => undefined); };
   }, [bytes, url, loadAttempt]);
@@ -1079,7 +1031,10 @@ export default function PdfPane(props: Props) {
     if (!document || dest == null) return;
     try {
       const target = await resolvePdfDestination(document, dest);
-      if (target && state.current.doc === document) latest.current.onInternalLink?.(target.page, target.fraction, anchor);
+      if (target && state.current.doc === document) latest.current.onInternalLink?.(target.page, target.fraction, anchor, {
+        ...target,
+        ...(typeof dest === "string" ? { name: dest } : {}),
+      });
     } catch { /* malformed destination */ }
   }, []);
   const find = useCallback(async (query: string, options: FindOptions = {}): Promise<FindMatch[]> => {
@@ -1257,6 +1212,36 @@ export default function PdfPane(props: Props) {
     run.catch(() => { if (figures.current?.rows === run) figures.current = null; });
     return run;
   }, []);
+  const extractReferences = useCallback(async (): Promise<PdfReferenceRow[]> => {
+    const document = state.current.doc;
+    if (!document) return [];
+    try {
+      return await extractPdfReferences(document, (items: unknown, context?: { viewport?: { transform?: number[] } }) => {
+        const list = Array.isArray(items) ? items : [];
+        return list.flatMap((raw: any) => {
+          const text = String(raw?.str ?? "").trim();
+          if (!text || !Array.isArray(raw?.transform)) return [];
+          let bbox: number[];
+          if (context?.viewport && Array.isArray(context.viewport.transform)) {
+            // PDF.js text items use bottom-left PDF coordinates; the reference
+            // extractor and link annotations share the top-down page viewport.
+            const tx = pdfjsLib.Util.transform(context.viewport.transform, raw.transform);
+            const height = Math.hypot(Number(tx[2]) || 0, Number(tx[3]) || 0) || 10;
+            const x = Number(tx[4]) || 0;
+            const baseline = Number(tx[5]) || 0;
+            const width = Math.max(1, Number(raw.width) || text.length * height * 0.5);
+            bbox = [x, baseline - height, x + width, baseline];
+          } else {
+            const [, , c, d, x, y] = raw.transform.map(Number);
+            const height = Math.hypot(c || 0, d || 0) || 10;
+            const width = Math.max(1, Number(raw.width) || text.length * height * 0.5);
+            bbox = [x || 0, (y || 0) - height, (x || 0) + width, y || 0];
+          }
+          return [{ text, bbox }];
+        });
+      }, () => state.current.doc === document);
+    } catch { return []; }
+  }, []);
   const getOutline = useCallback(async (): Promise<OutlineItem[]> => {
     const document = state.current.doc;
     if (!document || typeof document.getOutline !== "function") return [];
@@ -1428,7 +1413,7 @@ export default function PdfPane(props: Props) {
     }
     const line = textLineAt(span, caret);
     if (!line) return null;
-    const match = matchTextReference(line.text);
+    const match = matchTextReference(line.text, line.offset);
     if (!match) return null;
     // With a real caret only accept the reference right under the pointer:
     // clicking plain prose on the same line must not jump to its figure.
@@ -1654,6 +1639,18 @@ export default function PdfPane(props: Props) {
       window.removeEventListener("blur", release);
     };
   });
+  useEffect(() => {
+    const setAlt = (event: KeyboardEvent) => { if (event.key === "Alt") altSelect.current = event.type === "keydown"; };
+    const clearAlt = () => { altSelect.current = false; };
+    window.addEventListener("keydown", setAlt);
+    window.addEventListener("keyup", setAlt);
+    window.addEventListener("blur", clearAlt);
+    return () => {
+      window.removeEventListener("keydown", setAlt);
+      window.removeEventListener("keyup", setAlt);
+      window.removeEventListener("blur", clearAlt);
+    };
+  }, []);
   /** Debounced document selectionchange: the only signal a tablet long-press drag emits. */
   useEffect(() => {
     if (typeof document === "undefined") return;
@@ -1677,9 +1674,9 @@ export default function PdfPane(props: Props) {
   useEffect(() => {
     if (!doc) return;
     virtual.measure();
-    registerApi?.({ goTo, getPosition: position, parsePage, getOutline, find, fit, thumbnail, renderRegion, extractFigures, prepareZoom, pageSize });
+    registerApi?.({ goTo, getPosition: position, parsePage, getOutline, find, fit, thumbnail, renderRegion, extractFigures, extractReferences, prepareZoom, pageSize });
     return () => registerApi?.(null);
-  }, [doc, registerApi, goTo, position, virtual, parsePage, getOutline, find, fit, thumbnail, renderRegion, extractFigures, prepareZoom, pageSize]);
+  }, [doc, registerApi, goTo, position, virtual, parsePage, getOutline, find, fit, thumbnail, renderRegion, extractFigures, extractReferences, prepareZoom, pageSize]);
 
   const matchesByPage = useMemo(() => {
     const grouped = new Map<number, { bbox: number[]; globalIndex: number }[]>();
@@ -1690,7 +1687,7 @@ export default function PdfPane(props: Props) {
     });
     return grouped;
   }, [props.findMatches]);
-  const handleSelection = () => {
+  const handleSelection = (altHeld = altSelect.current) => {
     const selected = window.getSelection();
     if (!selected || selected.isCollapsed || !selected.rangeCount) return;
     const range = selected.getRangeAt(0);
@@ -1736,7 +1733,8 @@ export default function PdfPane(props: Props) {
     latest.current.onSelect?.({ page, rects, quote, side, anchor: { x: box.left + box.width / 2, y: box.top },
       // Viewport rect of the whole range: the reader anchors the floating toolbar
       // and the quick-answer bubble to it so neither covers the selection.
-      anchorRect: { left: box.left, top: box.top, width: box.width, height: box.height }, extraSlices });
+      anchorRect: { left: box.left, top: box.top, width: box.width, height: box.height }, extraSlices },
+      altHeld ? { append: true, altHeld: true } : undefined);
   };
   selectHandler.current = handleSelection;
   const byPage = useMemo(() => {
@@ -1750,7 +1748,7 @@ export default function PdfPane(props: Props) {
   const userInput = () => { programmatic.current = false; };
   return <div className={`pane pane-${side}`}>
     <div className={`pane-scroll ${hand ? "grab" : ""} ${panning ? "grabbing" : ""}${props.areaMode ? " area-mode" : ""}`} ref={scroll} onScroll={handleScroll}
-      onMouseUp={(event) => { if (event.altKey || hand) return; handleSelection(); if (handleTextReference(event)) return; handleParagraphUp(event); }}
+      onMouseUp={(event) => { if (hand) return; const altHeld = event.altKey || altSelect.current; handleSelection(altHeld); if (event.altKey) return; if (handleTextReference(event)) return; handleParagraphUp(event); }}
       onMouseMove={handleParagraphHover}
       onMouseLeave={() => { window.clearTimeout(hoverTimer.current); latest.current.onParagraphPoint?.(null, "hover"); }}
       onPointerEnter={() => { hover.current = true; }} onPointerLeave={() => { hover.current = false; }}

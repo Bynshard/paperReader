@@ -64,7 +64,9 @@ def _target_cluster(page: pymupdf.Page, rect: pymupdf.Rect) -> tuple[str, list[A
     correct association is "span starts inside the expanded source rect and
     overlaps it".  Fallback: the nearest span cluster above/below.
     """
-    expanded = pymupdf.Rect(rect.x0 - 3, rect.y0 - 6, rect.x1 + 3, rect.y1 + 6)
+    # Keep the vertical expansion tight at the top: a translated line from the
+    # neighbouring block above must not be credited to an empty block below it.
+    expanded = pymupdf.Rect(rect.x0 - 3, rect.y0 - 1, rect.x1 + 3, rect.y1 + 4)
     text, selected = _text_in_rect(page, expanded)
     if selected:
         return text, selected, _union(s.bbox for s in selected)

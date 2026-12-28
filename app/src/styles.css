@@ -273,6 +273,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .table-match mark, .card-match mark { background: rgba(247, 206, 75, 0.55); color: inherit; padding: 0 1px; border-radius: 2px; }
 .table-match > :first-child, .card-match > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .match-jump { flex-shrink: 0; color: var(--accent); font-size: 10.5px; padding: 0 2px; white-space: nowrap; }
+.match-source { flex-shrink: 0; font-size: 9.5px; font-weight: 600; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); border-radius: 4px; padding: 0 4px; white-space: nowrap; }
 .match-jump:hover { text-decoration: underline; }
 .table-select { display: flex; align-items: center; gap: 6px; }
 .table-tags { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; max-height: 62px; overflow: hidden; }

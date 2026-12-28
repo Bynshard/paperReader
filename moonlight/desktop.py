@@ -316,6 +316,8 @@ class Library:
             self.db.execute('ALTER TABLE annotations ADD COLUMN version_id TEXT')
         if 'source_version_id' not in {row[1] for row in self.db.execute('PRAGMA table_info(versions)')}:
             self.db.execute('ALTER TABLE versions ADD COLUMN source_version_id TEXT')
+        if 'source_version_id' not in {row[1] for row in self.db.execute('PRAGMA table_info(jobs)')}:
+            self.db.execute('ALTER TABLE jobs ADD COLUMN source_version_id TEXT')
         self._ensure_paper_columns()
         self.lock = threading.RLock()
         self.jobs: dict[str, dict[str, Any]] = {}
@@ -1020,17 +1022,22 @@ class Library:
 
     # -- translation jobs -------------------------------------------------
     @library_locked
-    def start_translation(self, paper_id: str, pages: str | None = None) -> dict[str, Any]:
+    def start_translation(self, paper_id: str, pages: str | None = None, version_id: str | None = None) -> dict[str, Any]:
         paper = self.get_paper(paper_id)
-        source = next((v for v in paper["versions"] if v["kind"] == "source"), None)
+        if version_id:
+            source = next((v for v in paper["versions"] if v["id"] == version_id and v["kind"] == "source"), None)
+            if not source:
+                raise KeyError("source version not found for paper")
+        else:
+            source = next((v for v in paper["versions"] if v["kind"] == "source"), None)
         if not source:
             raise KeyError("paper has no source PDF")
         job_id = uuid.uuid4().hex
         self.jobs[job_id] = {"cancel": threading.Event(), "status": "queued"}
         with self.lock, self.db:
             self.db.execute(
-                "INSERT INTO jobs(id,paper_id,status,pages,created_at,updated_at) VALUES(?,?,?,?,?,?)",
-                (job_id, paper_id, "queued", pages, now_ms(), now_ms()),
+                "INSERT INTO jobs(id,paper_id,status,pages,created_at,updated_at,source_version_id) VALUES(?,?,?,?,?,?,?)",
+                (job_id, paper_id, "queued", pages, now_ms(), now_ms(), source["id"]),
             )
         thread = threading.Thread(target=self._run_translation, args=(job_id, paper_id, source, pages), daemon=True)
         thread.start()
@@ -1082,7 +1089,7 @@ class Library:
                 doc.close()
             with self.lock, self.db:
                 self.db.execute(
-                    "INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,lang,engine,model,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO versions(id,paper_id,kind,sha256,rel_path,pages,bytes,lang,engine,model,created_at,source_version_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         version_id,
                         paper_id,
@@ -1095,6 +1102,7 @@ class Library:
                         json_dumps(engine.version_info()),
                         cfg.model,
                         now_ms(),
+                        source["id"],
                     ),
                 )
             self._set_job(job_id, "completed", version_id=version_id)
@@ -1120,7 +1128,7 @@ class Library:
     @library_locked
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         row = self.db.execute(
-            "SELECT j.id,j.paper_id,j.status,j.pages,j.created_at,j.updated_at,j.error,j.output_version_id,p.title "
+            "SELECT j.id,j.paper_id,j.status,j.pages,j.created_at,j.updated_at,j.error,j.output_version_id,j.source_version_id,p.title "
             "FROM jobs j LEFT JOIN papers p ON p.id=j.paper_id WHERE j.id=?",
             (job_id,),
         ).fetchone()
@@ -1134,6 +1142,28 @@ class Library:
         return job
 
     # -- files ------------------------------------------------------------
+    @library_locked
+    def stream_version_path(self, version_id: str) -> Path:
+        row = self.db.execute("SELECT * FROM versions WHERE id=?", (version_id,)).fetchone()
+        if not row:
+            raise KeyError("version not found")
+        raw = Path(row["rel_path"])
+        if raw.is_absolute():
+            path = raw.resolve()
+        else:
+            path = (self.root / raw).resolve()
+            if not path.is_relative_to(self.root.resolve()):
+                raise ValueError("无效的论文库 PDF 路径")
+        if path.suffix.lower() != ".pdf" or not path.is_file():
+            raise ValueError("PDF 文件不存在")
+        try:
+            digest = sha256_file(path)
+        except OSError as exc:
+            raise ValueError(f"无法读取 PDF：{exc}") from exc
+        if digest != row["sha256"]:
+            raise ValueError("PDF 已更改，请重新导入或重新关联")
+        return path
+
     @library_locked
     def version_path(self, version_id: str) -> Path:
         row = self.db.execute("SELECT rel_path FROM versions WHERE id=?", (version_id,)).fetchone()
@@ -1266,7 +1296,7 @@ class Server:
         if method == "export":
             return {"text": lib.export(p.get("paper_ids") or [], p.get("format", "bibtex"))}
         if method == "start_translate":
-            return lib.start_translation(p["paper_id"], p.get("pages"))
+            return lib.start_translation(p["paper_id"], p.get("pages"), p.get("version_id"))
         if method == "cancel_job":
             return lib.cancel_job(p["job_id"]) or {"ok": True}
         if method == "list_jobs":
@@ -1278,9 +1308,7 @@ class Server:
         if method == "version_path":
             return {"path": str(lib.version_path(p["version_id"]))}
         if method == "pdf_stream_path":
-            pdf = lib.version_path(p["version_id"]).resolve(strict=True)
-            if not pdf.is_relative_to(lib.root.resolve()) or pdf.suffix.lower() != ".pdf" or not pdf.is_file():
-                raise ValueError("无效的论文库 PDF 路径")
+            pdf = lib.stream_version_path(p["version_id"])
             return {"path": str(pdf)}
         if method == "ensure_blocks":
             lib.ensure_page_blocks(p["paper_id"], p["version_id"])

@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {ERROR_ACTION_LABELS,humanizeError,type ErrorAction} from '../src/errorHumanizer';
+import {ERROR_ACTION_LABELS,humanizeError,cleanIpcError,type ErrorAction} from '../src/errorHumanizer';
 
 type Case = { label: string; raw: string; title: string; action?: ErrorAction };
 
@@ -19,7 +19,8 @@ const cases: Case[] = [
   { label: 'encrypted', raw: 'Encrypted PDF cannot be parsed', title: 'PDF 已加密或受权限保护' },
   { label: 'PermissionError', raw: "PermissionError: [Errno 13] Permission denied: 'in.pdf'", title: 'PDF 已加密或受权限保护' },
   { label: 'BabelDOC missing', raw: 'BabelDOC executable not found: /opt/moonlight/babeldoc', title: '内置翻译引擎未就绪', action: 'pick-babeldoc' },
-  { label: 'BabelDOC broken', raw: 'BabelDOC 进程异常退出（exit code 1）', title: '内置翻译引擎未就绪', action: 'pick-babeldoc' },
+  { label: 'BabelDOC crash with shutdown noise', raw: 'engine exited with exit code: 1\nBabelDOC 日志（截断）\nImportError: sys.meta_path is None, Python is likely shutting down', title: '任务执行失败' },
+  { label: 'BabelDOC network failure', raw: 'engine exited with exit code: 1\nBabelDOC 日志（截断）\nProxyError: cannot connect to proxy', title: '网络或代理连接失败', action: 'retry' },
   { label: 'unknown fallback', raw: 'ValueError: unexpected token at position 42', title: '任务执行失败' },
 ];
 
@@ -44,6 +45,11 @@ describe('humanizeError',()=>{
   const empty=humanizeError(null);
   expect(empty.title).toBe('任务执行失败');
   expect(empty.raw).toBe('');
+ });
+
+ it('strips Electron IPC framing from renderer-visible backup errors',()=>{
+  expect(cleanIpcError(new Error("Error invoking remote method 'library:backup': Error: 恢复失败"))).toBe('恢复失败');
+  expect(cleanIpcError('', '默认提示')).toBe('默认提示');
  });
 
  it('exposes a Chinese label for every suggested action',()=>{

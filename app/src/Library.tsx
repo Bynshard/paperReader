@@ -9,7 +9,7 @@ import { PaperMenuItems, type CitationFormat, type PaperMenuActions } from "./Pa
 import IdentifierImport from "./IdentifierImport";
 import { matchVenueTier } from "./venueTier";
 import { setPaperDragData } from "./drag";
-import Snippet from "./Snippet";
+import Snippet, { matchSourceLabel } from "./Snippet";
 import type { AppInfo, PaperSort, PaperSummary } from "./types";
 
 /** Batch G5: the one-click status/translation pills above the list. */
@@ -65,6 +65,7 @@ type Props = {
   /** FEAT-AI-04: previewable library-organising agent (Plan → Apply). */
   onAgent?: (ids: string[]) => void;
   onShortNote?: (paper: PaperSummary, text: string) => Promise<void>;
+  onLoadShortNote?: (id: string) => Promise<{ short_note?: string | null; updated_at?: number }>;
   onRefreshCitations?: (id: string, force?: boolean) => Promise<boolean>;
   onTag?: (name: string) => void;
   onCycleStatus: (p: PaperSummary) => void;
@@ -127,6 +128,7 @@ export default function Library(props: Props) {
   const [quick, setQuick] = useState<{ id: string; text: string; updatedAt: number } | null>(null);
   const [noteBusy, setNoteBusy] = useState(false);
   const [noteError, setNoteError] = useState("");
+  const [noteConflict, setNoteConflict] = useState<{ id: string; text: string; remote: string; updatedAt: number } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [citationMessage, setCitationMessage] = useState("");
   const [menu, setMenu] = useState<{ paper: PaperSummary; x: number; y: number } | null>(null);
@@ -171,19 +173,61 @@ export default function Library(props: Props) {
   const refresh = async (ids: string[], force = false) => {
     if (refreshing || !onRefreshCitations) return;
     setRefreshing(true); stop.current = false;
-    let success = 0, failed = 0, cached = 0, lastError = "";
+    let success = 0, failed = 0, cached = 0, missing = 0, lastError = "";
     for (const id of ids) {
       if (stop.current) break;
-      setCitationMessage(`更新引用量 ${success + failed + 1}/${ids.length}`);
-      try { const hit = await onRefreshCitations(id, force); success++; if (hit) cached++; } catch (e) { failed++; lastError = (e as Error).message; }
+      setCitationMessage(`更新引用量 ${success + failed + missing + 1}/${ids.length}`);
+      try {
+        const hit = await onRefreshCitations(id, force);
+        success++;
+        if (hit) cached++;
+      } catch (e) {
+        const message = String((e as Error).message || e);
+        if (/缺少\s*DOI\/arXiv\s*ID|缺少标识符/i.test(message)) missing++;
+        else { failed++; lastError = message; }
+      }
     }
-    if (alive.current) { setRefreshing(false); setCitationMessage(`${stop.current ? "已停止：" : ""}${success} 篇成功（${cached} 篇使用近期缓存），${failed} 篇失败${lastError ? `：${lastError}` : ""}`); }
+    if (alive.current) {
+      const parts = [`${success} 篇成功（${cached} 篇使用近期缓存）`];
+      if (missing) parts.push(`${missing} 篇缺少 DOI/arXiv ID`);
+      if (failed) parts.push(`${failed} 篇失败${lastError ? `：${lastError}` : ""}`);
+      setRefreshing(false);
+      setCitationMessage(`${stop.current ? "已停止：" : ""}${parts.join("，")}`);
+    }
   };
   const saveNote = async (paper: PaperSummary) => {
     if (!quick || !onShortNote) return;
     setNoteBusy(true); setNoteError("");
-    try { await onShortNote({ ...paper, updated_at: quick.updatedAt }, quick.text); setQuick(null); }
-    catch (e) { setNoteError((e as Error).message); }
+    try {
+      await onShortNote({ ...paper, updated_at: quick.updatedAt }, quick.text);
+      setQuick(null);
+      setNoteConflict(null);
+    } catch (e) {
+      const message = String((e as Error).message || e);
+      setNoteError(message);
+      if (props.onLoadShortNote) {
+        try {
+          const latest = await props.onLoadShortNote(paper.id);
+          if (latest) {
+            setNoteConflict({
+              id: paper.id,
+              text: quick.text,
+              remote: String(latest.short_note ?? ""),
+              updatedAt: Number(latest.updated_at ?? quick.updatedAt),
+            });
+          }
+        } catch { /* keep the raw save error when the reload also fails */ }
+      }
+    } finally { setNoteBusy(false); }
+  };
+  const overwriteShortNote = async (paper: PaperSummary) => {
+    if (!quick || !noteConflict || !onShortNote) return;
+    setNoteBusy(true); setNoteError("");
+    try {
+      await onShortNote({ ...paper, updated_at: noteConflict.updatedAt }, noteConflict.text);
+      setQuick(null);
+      setNoteConflict(null);
+    } catch (e) { setNoteError((e as Error).message); }
     finally { setNoteBusy(false); }
   };
 
@@ -210,7 +254,8 @@ export default function Library(props: Props) {
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const virtual = useVirtualizer({ count: papers.length, getScrollElement: () => scrollRef.current, estimateSize: () => 130, getItemKey: (index) => papers[index].id, overscan: 4 });
-  useEffect(() => { scrollRef.current?.scrollTo({ top: 0 }); setQuick(null); setSelected(new Set()); lastPicked.current = null; setMenu(null); }, [offset, sort, query]);
+  useEffect(() => { setQuick(null); setNoteConflict(null); }, [offset, sort]);
+  useEffect(() => { scrollRef.current?.scrollTo({ top: 0 }); setSelected(new Set()); lastPicked.current = null; setMenu(null); }, [offset, sort, query]);
 
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
@@ -284,8 +329,12 @@ export default function Library(props: Props) {
     <form className="quick-note" onClick={(event) => event.stopPropagation()} onSubmit={(event) => { event.preventDefault(); void saveNote(paper); }}>
       <input aria-label={`一句话速记 ${paper.title}`} maxLength={300} autoFocus disabled={noteBusy} value={quick.text} onChange={(event) => setQuick({ ...quick, text: event.target.value })} placeholder="一句话记住这篇论文的贡献或用途" />
       <button className="btn tiny" disabled={noteBusy}>保存速记</button>
-      <button type="button" className="btn tiny ghost" disabled={noteBusy} onClick={() => setQuick(null)}>取消</button>
+      <button type="button" className="btn tiny ghost" disabled={noteBusy} onClick={() => { setQuick(null); setNoteConflict(null); setNoteError(""); }}>取消</button>
       {noteError && <span role="alert">{noteError}</span>}
+      {noteConflict?.id === paper.id && <div className="note-conflict small">
+        <span>当前已保存的速记：{noteConflict.remote || "（空）"}</span>
+        <button type="button" className="btn tiny" disabled={noteBusy} onClick={() => void overwriteShortNote(paper)}>用草稿覆盖当前速记</button>
+      </div>}
     </form>
   );
 
@@ -352,7 +401,7 @@ export default function Library(props: Props) {
         {HIDEABLE_COLUMNS.map((id) => <label key={id} className="menu-check"><input type="checkbox" checked={visibility[id] !== false} onChange={(event) => changeVisibility({ ...visibility, [id]: event.target.checked })} />{COLUMN_LABELS[id]}</label>)}
       </FloatingLayer>}
 
-      {citationMessage && <div className="small citation-status" role="status">{citationMessage}</div>}
+      {citationMessage && <div className="small citation-status" role="status">{citationMessage}{refreshing && !batchMore && <button type="button" className="btn tiny" onClick={() => { stop.current = true; }}>停止更新</button>}</div>}
       {error && <div className="error-box" role="alert">加载失败：{error}</div>}
 
       {showOnboarding ? (
@@ -448,8 +497,9 @@ export default function Library(props: Props) {
                           {paper.arxiv && <span className="mono">arXiv:{paper.arxiv}</span>}
                         </div>
                         {paper.match_snippet && <div className="card-match" title={paper.match_snippet.text}>
+                          <span className="match-source">{matchSourceLabel(paper.match_snippet.source ?? paper.match_source)}</span>
                           <Snippet text={paper.match_snippet.text} query={resultQuery} />
-                          <button className="match-jump" onClick={(event) => { event.stopPropagation(); onOpen(paper, { page: paper.match_snippet!.page + 1, query: resultQuery, versionId: paper.match_snippet!.version_id ?? undefined }); }}>p.{paper.match_snippet.page + 1} 直达</button>
+                          {typeof paper.match_snippet.page === "number" && <button className="match-jump" onClick={(event) => { event.stopPropagation(); onOpen(paper, { page: paper.match_snippet!.page! + 1, query: resultQuery, versionId: paper.match_snippet!.version_id ?? undefined }); }}>p.{paper.match_snippet.page + 1} 直达</button>}
                         </div>}
                         {paper.short_note && quick?.id !== paper.id && <div className="paper-short-note" title={paper.short_note}>{paper.short_note}</div>}
                         {noteEditor(paper)}
@@ -512,8 +562,9 @@ export default function Library(props: Props) {
         <button disabled={!onSynthesize || crossPaperDisabled}
           title={crossPaperDisabled ? "对比矩阵需选择 2–20 篇论文" : "生成对比矩阵"}
           onClick={() => { setBatchMore(null); onSynthesize?.([...selected], "matrix"); }}>📊 生成对比矩阵</button>
-        <button disabled={!onAgent} title="先预览 AI 整理计划，再逐条确认应用"
-          onClick={() => { setBatchMore(null); onAgent?.([...selected]); }}>🤖 整理 Agent</button>
+        <button disabled={!onAgent || selected.size > 50}
+          title={selected.size > 50 ? "整理 Agent 一次最多处理 50 篇论文" : "先预览 AI 整理计划，再逐条确认应用"}
+          onClick={() => { if (selected.size > 50) return; setBatchMore(null); onAgent?.([...selected]); }}>{selected.size > 50 ? "🤖 整理 Agent（最多 50 篇）" : "🤖 整理 Agent"}</button>
         <button disabled={refreshing || !onRefreshCitations} onClick={() => void refresh([...selected])}>更新引用量</button>
         {refreshing && <button onClick={() => { stop.current = true; }}>停止更新</button>}
         <div className="menu-sep" />
@@ -527,7 +578,7 @@ export default function Library(props: Props) {
         <button className="btn tiny" disabled={loading || offset + pageSize >= total} onClick={() => onOffset(offset + pageSize)}>下一页</button>
       </div>
 
-      {identifierOpen && <IdentifierImport onClose={() => setIdentifierOpen(false)} onImported={(message) => { props.onImported?.(message); }} />}
+      <IdentifierImport open={identifierOpen} onClose={() => setIdentifierOpen(false)} onImported={(message) => { props.onImported?.(message); }} onImportLocal={onImport} />
 
       {menu && <FloatingLayer x={menu.x} y={menu.y} onClose={() => setMenu(null)} ignore={menuTrigger} className="menu context-menu" label="论文操作">
         <div className="menu-head" title={menu.paper.title}>{menu.paper.title}</div>

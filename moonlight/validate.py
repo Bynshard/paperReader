@@ -46,6 +46,12 @@ RANGE_PROBES = [
     {"id": "first-page", "pages": "1", "why": "first page only: check the classic off-by-one in range output"},
 ]
 
+# A translation output is reusable only when this sidecar proves that it was
+# produced for the same source, page range and model.  An output file by
+# itself is not enough because a previous run may have requested a different
+# scope or may have been edited after the run completed.
+REUSE_META = "run.json"
+
 
 def collect_environment(model: str, upstream: str, engine_info: dict[str, Any], lock_dir: Path | None = None) -> dict[str, Any]:
     cpu_model = ""
@@ -126,6 +132,52 @@ def _existing_output(outdir: Path) -> Path | None:
     return outs[-1] if outs else None
 
 
+def _read_reuse_meta(outdir: Path) -> dict[str, Any] | None:
+    try:
+        value = json.loads((outdir / REUSE_META).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _request_fingerprint(engine: BabelDocEngine, pages: str | None) -> str:
+    """Stable hash of every request parameter that can change the output."""
+    cfg = engine.cfg
+    payload = {
+        "source_pages": pages or "all",
+        "model": getattr(cfg, "model", None),
+        "provider": getattr(cfg, "provider", None),
+        "upstream": getattr(cfg, "upstream", None),
+        "lang_in": getattr(cfg, "lang_in", None),
+        "lang_out": getattr(cfg, "lang_out", None),
+        "qps": getattr(cfg, "qps", None),
+        "extra_args": list(getattr(cfg, "extra_args", []) or []),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _verified_reuse(outdir: Path, sample: dict[str, Any], pages: str | None, engine: BabelDocEngine) -> Path | None:
+    output = _existing_output(outdir)
+    meta = _read_reuse_meta(outdir)
+    if output is None or meta is None or not output.is_file():
+        return None
+    requested = pages or "all"
+    fingerprint = _request_fingerprint(engine, pages)
+    recorded_fingerprint = meta.get("config_sha256")
+    if (
+        meta.get("source_sha256") != sample.get("source", {}).get("sha256")
+        or meta.get("pages_requested") != requested
+        or meta.get("model") != getattr(engine.cfg, "model", None)
+        or meta.get("output") != output.name
+        or (recorded_fingerprint is not None and recorded_fingerprint != fingerprint)
+    ):
+        return None
+    try:
+        return output if meta.get("output_sha256") == _sha256(output) else None
+    except OSError:
+        return None
+
+
 def translate_sample(
     sample: dict[str, Any],
     outdir: Path,
@@ -143,12 +195,19 @@ def translate_sample(
         engine=engine.version_info(),
         model={"id": engine.cfg.model, "provider": engine.cfg.provider},
     )
-    existing = _existing_output(outdir) if reuse else None
+    existing = _verified_reuse(outdir, sample, pages, engine) if reuse else None
     if existing:
         run.event(phase="reused", output=str(existing))
         run.finish("completed")
         run.usage = gateway_usage_totals(outdir / "gateway-usage.jsonl")
-        return {"status": "completed", "outputs": [str(existing)], "elapsed_s": 0, "reused": True, "log": str(outdir / "babeldoc.log")}, run
+        return {
+            "status": "completed",
+            "outputs": [str(existing)],
+            "elapsed_s": 0,
+            "reused": True,
+            "reuse_verified": True,
+            "log": str(outdir / "babeldoc.log"),
+        }, run
     result = engine.translate(
         sample["file"],
         outdir,
@@ -160,6 +219,20 @@ def translate_sample(
     if result["status"] == "completed":
         run.finish("completed")
         run.outputs = [{"path": p, "sha256": _sha256(Path(p))} for p in result.get("outputs", []) if Path(p).exists()]
+        if run.outputs:
+            output = Path(run.outputs[0]["path"])
+            writer = ArtifactWriter(outdir)
+            writer.write_json(
+                REUSE_META,
+                {
+                    "source_sha256": sample.get("source", {}).get("sha256"),
+                    "pages_requested": pages or "all",
+                    "model": getattr(engine.cfg, "model", None),
+                    "config_sha256": _request_fingerprint(engine, pages),
+                    "output": output.name,
+                    "output_sha256": run.outputs[0]["sha256"],
+                },
+            )
     else:
         run.finish("failed")
         run.errors.append(f"engine returncode={result.get('returncode')}")
@@ -219,19 +292,41 @@ def evaluate_sample(sample: dict[str, Any], translated: Path, writer: ArtifactWr
     return analysis
 
 
+def measure_output(sample: dict[str, Any], translated: Path, writer: ArtifactWriter, dpi: int = 110) -> dict[str, Any]:
+    """Measure one output without allowing a malformed PDF to abort the run."""
+    try:
+        if not translated.is_file() or translated.stat().st_size == 0:
+            raise pymupdf.EmptyFileError(f"Cannot open empty file: filename='{translated}'.")
+        return {"analysis": evaluate_sample(sample, translated, writer, dpi=dpi)}
+    except Exception as exc:
+        return {
+            "error": f"{type(exc).__name__}: {exc}",
+            "reason": "translated output could not be opened or measured",
+        }
+
+
 def gate_table(
     results: list[dict[str, Any]],
     edge_results: list[dict[str, Any]] | None = None,
     range_results: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     gates = []
-    geo_ok = bool(results) and all(r.get("analysis") and r["analysis"]["geometry"]["ok"] for r in results)
+    measured = [r for r in results if r.get("analysis")]
+    failed_samples = [r for r in results if r.get("status") not in (None, "completed")]
+    if not results:
+        geo_status = "not_run"
+    elif failed_samples:
+        geo_status = "fail"
+    elif not measured:
+        geo_status = "not_run"
+    else:
+        geo_status = "pass" if all(r["analysis"]["geometry"]["ok"] for r in measured) else "fail"
     gates.append(
         {
             "id": "document_geometry",
             "target": "page count, page size and rotation identical",
-            "status": "pass" if geo_ok else "fail",
-            "evidence": [r["sample_id"] for r in results if r.get("analysis") and not r["analysis"]["geometry"]["ok"]],
+            "status": geo_status,
+            "evidence": [r["sample_id"] for r in results if r.get("status") not in (None, "completed") or (r.get("analysis") and not r["analysis"]["geometry"]["ok"])],
         }
     )
 
@@ -295,33 +390,38 @@ def gate_table(
         {
             "id": "fallback_transparency",
             "target": "every retained/failed region carries a reason",
-            "status": "pass" if fallbacks_visible else "fail",
+            "status": "not_run" if not results else ("pass" if fallbacks_visible else "fail"),
         }
     )
 
     if edge_results is not None:
-        rejected_ok = True
-        for e in edge_results:
-            if e["id"] in ("corrupt", "encrypted"):
-                rejected_ok = rejected_ok and e["status"] in ("rejected", "unsupported")
-        scanned = next((e for e in edge_results if e["id"] == "scanned-page"), None)
-        scanned_ok = bool(scanned and scanned["status"] in ("unsupported", "rejected", "retained_source"))
-        gates.append(
-            {
-                "id": "edge_cases",
-                "target": "broken/encrypted inputs rejected explicitly; scanned page not counted as translated",
-                "status": "pass" if rejected_ok and scanned_ok else "fail",
-                "evidence": {e["id"]: e["status"] for e in edge_results},
-            }
-        )
+        if not edge_results:
+            gates.append({"id": "edge_cases", "target": "broken/encrypted inputs rejected explicitly; scanned page not counted as translated", "status": "not_run", "evidence": [], "reason": "no edge-case probes requested"})
+        else:
+            rejected_ok = True
+            for e in edge_results:
+                if e["id"] in ("corrupt", "encrypted"):
+                    rejected_ok = rejected_ok and e["status"] in ("rejected", "unsupported")
+            scanned = next((e for e in edge_results if e["id"] == "scanned-page"), None)
+            scanned_ok = bool(scanned and scanned["status"] in ("unsupported", "rejected", "retained_source"))
+            gates.append(
+                {
+                    "id": "edge_cases",
+                    "target": "broken/encrypted inputs rejected explicitly; scanned page not counted as translated",
+                    "status": "pass" if rejected_ok and scanned_ok else "fail",
+                    "evidence": {e["id"]: e["status"] for e in edge_results},
+                }
+            )
 
     if range_results is not None:
-        ok = bool(range_results) and all(r.get("status") == "completed" and r.get("geometry_ok") for r in range_results)
+        requested_ok = all(set(r.get("requested_pages") or []) <= set(r.get("translated_pages_detected") or []) for r in range_results)
+        ok = bool(range_results) and all(r.get("status") == "completed" and r.get("geometry_ok") for r in range_results) and requested_ok
         gates.append(
             {
                 "id": "page_range_mapping",
                 "target": "range output keeps 1:1 page numbering; only requested pages translated",
-                "status": "pass" if ok else "fail",
+                "status": "not_run" if not range_results else ("pass" if ok else "fail"),
+                **({"reason": "no range probes requested"} if not range_results else {}),
                 "evidence": [
                     {"id": r["id"], "requested": r.get("requested_pages"), "detected": r.get("translated_pages_detected"), "pages": r.get("output_pages")}
                     for r in range_results
@@ -472,77 +572,77 @@ def run_m0(
     results: list[dict[str, Any]] = []
     runs: list[dict[str, Any]] = []
 
-    for sample in samples:
-        outdir = root / "outputs" / sample["id"]
-        selected = sample.get("selected_pages") or []
-        run_pages = pages
-        if run_pages is None and limit_pages and selected:
-            run_pages = ",".join(str(p + 1) for p in selected)
-        result, run = translate_sample(sample, outdir, engine, pages=run_pages, reuse=reuse)
-        runs.append(run.to_dict())
-        entry: dict[str, Any] = {
-            "sample_id": sample["id"],
-            "selected_pages": [p + 1 for p in selected],
-            "status": result["status"],
-            "elapsed_s": result.get("elapsed_s"),
-            "log": result.get("log"),
-            "usage": run.usage,
-            "pages_requested": run.pages_requested,
-        }
-        commands.append(_redacted_command(engine, sample["file"], outdir, run_pages))
-        if result["status"] != "completed" or not result.get("outputs"):
-            writer.write_json(f"failures/{sample['id']}.json", {**entry, "returncode": result.get("returncode")})
+    try:
+        for sample in samples:
+            outdir = root / "outputs" / sample["id"]
+            selected = sample.get("selected_pages") or []
+            run_pages = pages
+            if run_pages is None and limit_pages and selected:
+                run_pages = ",".join(str(p + 1) for p in selected)
+            result, run = translate_sample(sample, outdir, engine, pages=run_pages, reuse=reuse)
+            runs.append(run.to_dict())
+            entry: dict[str, Any] = {
+                "sample_id": sample["id"],
+                "selected_pages": [p + 1 for p in selected],
+                "status": result["status"],
+                "elapsed_s": result.get("elapsed_s"),
+                "log": result.get("log"),
+                "usage": run.usage,
+                "pages_requested": run.pages_requested,
+            }
+            commands.append(_redacted_command(engine, sample["file"], outdir, run_pages))
+            if result["status"] != "completed" or not result.get("outputs"):
+                writer.write_json(f"failures/{sample['id']}.json", {**entry, "returncode": result.get("returncode")})
+                results.append(entry)
+                continue
+            output = Path(result["outputs"][0])
+            entry["output_name"] = output.name
+            measured = measure_output(sample, output, writer, dpi=dpi)
+            if "error" in measured:
+                entry["status"] = "failed"
+                entry.update(measured)
+                writer.write_json(f"failures/{sample['id']}.json", entry)
+            else:
+                entry["analysis"] = measured["analysis"]
             results.append(entry)
-            continue
-        output = Path(result["outputs"][0])
-        entry["output_name"] = output.name
-        entry["analysis"] = evaluate_sample(sample, output, writer, dpi=dpi)
-        results.append(entry)
 
-    # ---- boundary samples -------------------------------------------------
-    edge_results: list[dict[str, Any]] = []
-    edge_dir = Path("samples/generated")
-    if edge_cases and edge_dir.exists():
-        edge_results = run_edge_case_suite(edge_dir, root, writer, engine, translate=not limit_pages, reuse=reuse)
-        commands.append("python -m moonlight run-m0 --corpus corpus/corpus.json --out artifacts/validation (edge suite)")
-        for e in edge_results:
-            if e["status"] in ("failed", "rejected"):
-                writer.write_json(f"failures/edge-{e['id']}.json", e)
+        # ---- boundary samples ---------------------------------------------
+        edge_results: list[dict[str, Any]] = []
+        edge_dir = Path("samples/generated")
+        if edge_cases and edge_dir.exists():
+            edge_results = run_edge_case_suite(edge_dir, root, writer, engine, translate=not limit_pages, reuse=reuse)
+            commands.append("python -m moonlight run-m0 --corpus corpus/corpus.json --out artifacts/validation (edge suite)")
+            for e in edge_results:
+                if e["status"] in ("failed", "rejected"):
+                    writer.write_json(f"failures/edge-{e['id']}.json", e)
 
     # ---- page-range mapping ----------------------------------------------
-    range_results: list[dict[str, Any]] = []
-    probe_sample = next((s for s in samples if s["id"] == "arxiv-1706.03762"), samples[0] if samples else None)
-    if probe_sample and not pages:
-        range_results = run_range_probes(probe_sample, root, writer, engine, RANGE_PROBES, reuse=reuse)
-        commands.append(
-            "python -m moonlight translate --pdf corpus/raw/attn.pdf --pages 5|3,9|1 --out <range-probe>"
-        )
-
-    gates = gate_table([r for r in results if r.get("analysis")], edge_results, range_results)
-    status = overall_status(gates)
-    report = write_report(root, run_id, status, gates, results, env, commands, started, edge_results, range_results)
-
-    writer.write_json("environment.json", env)
-    writer.write_json("metrics.json", {"gates": gates, "samples": results, "edge_cases": edge_results, "range_probes": range_results, "status": status})
-    writer.write_json("corpus.json", corpus)
-    writer.write_jsonl("runs.jsonl", runs)
-    blocks = [b for r in results if r.get("analysis") for b in r["analysis"]["blocks"]]
-    from .manifest import BlockResult
-
-    write_review_csv(root / "review.csv", review_rows([BlockResult(**b) for b in blocks]))
-    (root / "logs").mkdir(exist_ok=True)
-    for r in results:
-        if r.get("log") and Path(r["log"]).exists():
-            shutil.copy2(r["log"], root / "logs" / f"{r['sample_id']}.babeldoc.log")
-    return {
-        "run_id": run_id,
-        "root": str(root),
-        "status": status,
-        "gates": gates,
-        "edge_cases": edge_results,
-        "range_probes": range_results,
-        "report": str(report),
-    }
+        # ---- page-range mapping -------------------------------------------
+        range_results: list[dict[str, Any]] = []
+        probe_sample = next((s for s in samples if s["id"] == "arxiv-1706.03762"), samples[0] if samples else None)
+        if probe_sample and not pages:
+            range_results = run_range_probes(probe_sample, root, writer, engine, RANGE_PROBES, reuse=reuse)
+            commands.append("python -m moonlight translate --pdf corpus/raw/attn.pdf --pages 5|3,9|1 --out <range-probe>")
+    finally:
+        # Always leave an inspectable report and machine-readable evidence when
+        # an engine raises after one or more samples have completed.
+        edge_results = locals().get("edge_results", [])
+        range_results = locals().get("range_results", [])
+        gates = gate_table(results, edge_results, range_results)
+        status = overall_status(gates)
+        report = write_report(root, run_id, status, gates, results, env, commands, started, edge_results, range_results)
+        writer.write_json("environment.json", env)
+        writer.write_json("metrics.json", {"gates": gates, "samples": results, "edge_cases": edge_results, "range_probes": range_results, "status": status})
+        writer.write_json("corpus.json", corpus)
+        writer.write_jsonl("runs.jsonl", runs)
+        blocks = [b for r in results if r.get("analysis") for b in r["analysis"]["blocks"]]
+        from .manifest import BlockResult
+        write_review_csv(root / "review.csv", review_rows([BlockResult(**b) for b in blocks]))
+        (root / "logs").mkdir(exist_ok=True)
+        for r in results:
+            if r.get("log") and Path(r["log"]).exists():
+                shutil.copy2(r["log"], root / "logs" / f"{r['sample_id']}.babeldoc.log")
+    return {"run_id": run_id, "root": str(root), "status": status, "gates": gates, "edge_cases": edge_results, "range_probes": range_results, "report": str(report)}
 
 
 def _redacted_command(engine: BabelDocEngine, pdf: str, outdir: Path, pages: str | None) -> str:

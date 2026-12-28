@@ -8,20 +8,24 @@ type Diagnostic = { ok?: boolean; error?: string; model?: string; latency_ms?: n
 
 const PRESETS: { key: ProviderPreset; label: string }[] = [
   { key: "deepseek", label: "DeepSeek 官方（推荐）" },
+  { key: "opencode_go", label: "OpenCode Go" },
   { key: "openai", label: "OpenAI 兼容接口" },
   { key: "custom", label: "自定义中转 / 本地模型" },
 ];
 
+type ProviderProfile = { base_url?: string; model?: string; qps?: number; key_configured?: boolean };
+
 /** 预设只负责「一键填好地址与模型」，所有字段之后仍可自由修改。 */
-const PRESET_DEFAULTS: Record<"deepseek" | "openai", { base_url: string; model: string }> = {
+const PRESET_DEFAULTS: Record<"deepseek" | "opencode_go" | "openai", { base_url: string; model: string }> = {
   deepseek: { base_url: "https://api.deepseek.com/v1", model: "deepseek-flash" },
+  opencode_go: { base_url: "https://opencode.ai/inference/go/openai/v1", model: "gpt-5-mini" },
   openai: { base_url: "https://api.openai.com/v1", model: "gpt-4.1-mini" },
 };
 
 /** 内置推荐模型：模型 ID 既可下拉选择，也可直接手填任意值。 */
 const RECOMMENDED_MODELS = ["deepseek-flash", "deepseek-v4-pro", "gpt-4.1-mini", "qwen3-max"];
 
-const isPreset = (value: unknown): value is ProviderPreset => value === "deepseek" || value === "openai" || value === "custom";
+const isPreset = (value: unknown): value is ProviderPreset => value === "deepseek" || value === "opencode_go" || value === "openai" || value === "custom";
 
 /**
  * 旧配置没有 `provider_preset` / `chat_thinking`：按 Base URL 推断预设，绝不
@@ -68,12 +72,24 @@ export default function TranslationSettings({ onChanged }: { onChanged?: () => v
   const applyPreset = (next: ProviderPreset) => {
     setFetchNote("");
     setModels([]);
-    if (next !== "custom" && PRESET_DEFAULTS[next].base_url !== settings?.base_url) setKey("");
+    const profile = (settings as (Settings & { profiles?: Record<string, ProviderProfile> }) | null)?.profiles?.[next];
+    const defaults = next === "custom" ? null : PRESET_DEFAULTS[next];
+    if (next !== preset || (defaults && defaults.base_url !== settings?.base_url)) setKey("");
     setSettings((current) => {
       if (!current) return current;
       if (next === "custom") return { ...current, provider_preset: "custom" };
-      const defaults = PRESET_DEFAULTS[next];
-      return { ...current, provider_preset: next, base_url: defaults.base_url, model: defaults.model };
+      if (profile && profile.base_url && profile.model) {
+        return {
+          ...current,
+          provider_preset: next,
+          base_url: profile.base_url,
+          model: profile.model,
+          ...(typeof profile.qps === "number" ? { qps: profile.qps } : {}),
+          key_configured: profile.key_configured === true,
+        };
+      }
+      const target = PRESET_DEFAULTS[next];
+      return { ...current, provider_preset: next, base_url: target.base_url, model: target.model };
     });
   };
   const save = async () => {
@@ -108,7 +124,7 @@ export default function TranslationSettings({ onChanged }: { onChanged?: () => v
   const fetchModels = async () => {
     setFetching(true); setFetchNote(""); setError("");
     try {
-      const result = await api.translationAction("fetchModels", { base_url: settings?.base_url, api_key: key }) as { ok?: boolean; models?: string[]; error?: string };
+      const result = await api.translationAction("fetchModels", { base_url: settings?.base_url, api_key: key, provider_preset: preset }) as { ok?: boolean; models?: string[]; error?: string };
       const list = result && Array.isArray(result.models) ? result.models.filter((entry) => typeof entry === "string" && entry.trim()) : [];
       if (result?.ok && list.length) {
         setModels(list);
@@ -170,7 +186,7 @@ export default function TranslationSettings({ onChanged }: { onChanged?: () => v
     setChecking(`models:${preset.id}`);
     setPresetNote((current) => ({ ...current, [preset.id]: "正在拉取模型列表…" }));
     try {
-      const result = await api.translationAction("fetchModels", { base_url: preset.base_url, api_key: preset.api_key ?? "", ...(preset.base_url !== settings?.base_url ? { preset_id: preset.id } : {}) }) as { ok?: boolean; models?: string[]; error?: string };
+      const result = await api.translationAction("fetchModels", { base_url: preset.base_url, api_key: preset.api_key ?? "", preset_id: preset.id }) as { ok?: boolean; models?: string[]; error?: string };
       const list = result && Array.isArray(result.models) ? result.models.filter((entry) => typeof entry === "string" && entry.trim()) : [];
       if (result?.ok && list.length) {
         setPresetModels((current) => ({ ...current, [preset.id]: list }));
@@ -200,6 +216,7 @@ export default function TranslationSettings({ onChanged }: { onChanged?: () => v
       {preset === "deepseek" && <p className="small muted">
         在 <a href="https://platform.deepseek.com/api_keys" target="_blank" rel="noreferrer">platform.deepseek.com <ExternalLink size={11} /></a> 获取 API Key；<span className="mono">deepseek-flash</span> 自带多模态识图且翻译速度最快（可选 <span className="mono">deepseek-v4-pro</span> 做深度推理）。
       </p>}
+      {preset === "opencode_go" && <p className="small muted">OpenCode Go 预设会恢复该服务的已保存配置；切换服务时请重新确认模型与 Key。</p>}
       {preset === "openai" && <p className="small muted">OpenAI 官方地址默认填好，可改为任何兼容 OpenAI 协议的中转站；模型 ID 以服务商文档为准。</p>}
       {preset === "custom" && <p className="small muted">适合 Ollama / vLLM / 第三方代理：填写完整 Base URL（通常以 <span className="mono">/v1</span> 结尾）与模型 ID，本地服务可填 <span className="mono">http://127.0.0.1:11434/v1</span>。</p>}
       <label>API Base URL<input aria-label="翻译 API 地址" type="url" placeholder="https://api.deepseek.com/v1" value={settings.base_url} onChange={(e) => { setKey(""); change("base_url", e.target.value); }} /></label>
@@ -236,7 +253,7 @@ export default function TranslationSettings({ onChanged }: { onChanged?: () => v
             <div className="preset-row-fields">
               <input aria-label={`预设名称 ${preset.name}`} value={preset.name} onChange={(event) => updatePreset(preset.id, "name", event.target.value)} />
               <select aria-label={`预设服务商 ${preset.name}`} value={preset.provider_preset || "custom"} onChange={(event) => updatePreset(preset.id, "provider_preset", event.target.value)}>
-                <option value="deepseek">DeepSeek</option><option value="openai">OpenAI</option><option value="custom">自定义</option>
+                <option value="deepseek">DeepSeek</option><option value="opencode_go">OpenCode Go</option><option value="openai">OpenAI</option><option value="custom">自定义</option>
               </select>
               <input aria-label={`预设地址 ${preset.name}`} value={preset.base_url || ""} placeholder="https://…/v1" onChange={(event) => updatePreset(preset.id, "base_url", event.target.value)} />
               <input aria-label={`预设模型 ${preset.name}`} list={`preset-model-options-${preset.id}`} value={preset.model} placeholder="模型 ID" onChange={(event) => updatePreset(preset.id, "model", event.target.value)} />
