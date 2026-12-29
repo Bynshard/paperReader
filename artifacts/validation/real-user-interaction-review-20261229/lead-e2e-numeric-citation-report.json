@@ -1,0 +1,28 @@
+{
+  "startedAt": "2026-12-29T13:51:01.671Z",
+  "steps": [
+    {
+      "id": "NUM-01",
+      "name": "数字引用激活正确参考文献并跳转原文",
+      "status": "passed",
+      "observed": {
+        "page": "2",
+        "glyphText": "[5]",
+        "activeState": "true",
+        "previewCount": 0,
+        "panelHasReference": true
+      },
+      "artifacts": [
+        "screenshots/lead-numeric-citation/numeric-jump.png"
+      ]
+    }
+  ],
+  "console": [],
+  "pageErrors": [],
+  "finishedAt": "2026-12-29T13:51:09.308Z",
+  "counts": {
+    "consoleErrors": 0,
+    "consoleWarnings": 0,
+    "pageErrors": 0
+  }
+}
