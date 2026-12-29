@@ -1,0 +1,37 @@
+{
+  "startedAt": "2026-12-29T13:35:29.571Z",
+  "steps": [
+    {
+      "id": "IMG-01",
+      "name": "图片内部链接直接跳到图页",
+      "status": "passed",
+      "observed": {
+        "page": "2",
+        "previewCount": 0
+      },
+      "artifacts": [
+        "screenshots/lead-internal-destinations/figure-direct-jump.png"
+      ]
+    },
+    {
+      "id": "SEC-01",
+      "name": "章节内部链接直接跳到章节页",
+      "status": "passed",
+      "observed": {
+        "page": "3",
+        "previewCount": 0
+      },
+      "artifacts": [
+        "screenshots/lead-internal-destinations/section-direct-jump.png"
+      ]
+    }
+  ],
+  "console": [],
+  "pageErrors": [],
+  "finishedAt": "2026-12-29T13:35:32.371Z",
+  "counts": {
+    "consoleErrors": 0,
+    "consoleWarnings": 0,
+    "pageErrors": 0
+  }
+}

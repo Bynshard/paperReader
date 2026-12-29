@@ -1,1 +1,1 @@
-[ACCEPTANCE GATE: VALID] docs/validation/real-user-interaction-review-20261229.md satisfies all deterministic Evidence Block and verdict rules.
+[ACCEPTANCE GATE: VALID] artifacts/validation/real-user-interaction-review-20261229/fix-and-rerun-report.md satisfies all deterministic Evidence Block and verdict rules.

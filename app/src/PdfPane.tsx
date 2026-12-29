@@ -340,6 +340,9 @@ export type TextReference = {
   index: number;
   /** Length of the matched phrase. */
   length: number;
+  /** First-author surname and publication year for author–year citations. */
+  citationAuthor?: string;
+  citationYear?: string;
 };
 
 const REFERENCE_LABEL_PATTERN =
@@ -348,6 +351,12 @@ const REFERENCE_LABEL_PATTERN =
 // in separate spans. `textLineAt` joins those spans with spaces, so accept
 // `[ 13 ]` as well as the usual `[13]` spelling.
 const REFERENCE_CITATION_PATTERN = /\[\s*(\d{1,3}(?:\s*[–—-]\s*\d{1,3})?(?:\s*,\s*\d{1,3}(?:\s*[–—-]\s*\d{1,3})?)*)\s*\]/g;
+// Author–year citations occur both as parenthetical citations and as narrative
+// citations. Keep the surname and year so Reader can match the clicked citation
+// to an unnumbered bibliography row. The parenthetical form also accepts a
+// semicolon-separated citation list one item at a time.
+const AUTHOR_YEAR_PARENTHETICAL_PATTERN = /(?:\(\s*|;\s*)([A-Z][\p{L}'’\-]+(?:\s+(?:et\s+al\.?|&\s+[A-Z][\p{L}'’\-]+|and\s+[A-Z][\p{L}'’\-]+))?)(?:\s*,\s*|\s+)((?:19|20)\d{2}[a-z]?)(?=\s*(?:;|\)))\)?/gu;
+const AUTHOR_YEAR_NARRATIVE_PATTERN = /\b([A-Z][\p{L}'’\-]+(?:\s+(?:et\s+al\.?|&\s+[A-Z][\p{L}'’\-]+|and\s+[A-Z][\p{L}'’\-]+)))\s*\(\s*((?:19|20)\d{2}[a-z]?)\s*\)/gu;
 const INTERVAL_BEFORE = /(?:\b(?:interval|range|tuple|vector|pair|array|segment|between|within|samples?|taken|spanning|covers?)\b|(?:∈|∉|⊂|⊆))\s*(?:of\s+)?$/i;
 const INTERVAL_AFTER = /^\s*(?:seconds?|secs?|ms|milliseconds?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?|years?|mm|cm|km|kg|mg|degrees?|units?|apart|interval|range|percent|%)\b/i;
 
@@ -414,7 +423,7 @@ function referenceQueries(kind: TextReferenceKind, number: string, raw: string, 
 export function matchTextReference(line: string, caret?: number | null): TextReference | null {
   const text = String(line ?? "").replace(/\s+/g, " ").trim();
   if (!text) return null;
-  type Hit = { kind: TextReferenceKind; number: string; raw: string; index: number; length: number; citationNumbers?: string[] };
+  type Hit = { kind: TextReferenceKind; number: string; raw: string; index: number; length: number; citationNumbers?: string[]; citationAuthor?: string; citationYear?: string };
   const candidates: Hit[] = [];
   for (const match of text.matchAll(REFERENCE_LABEL_PATTERN)) {
     const raw = match[0];
@@ -433,6 +442,20 @@ export function matchTextReference(line: string, caret?: number | null): TextRef
       ...(citationLooksLikeInterval(text, index, index + length) ? { interval: true } as object : {}),
     } as Hit & { interval?: boolean });
   }
+  const addAuthorYear = (match: RegExpMatchArray) => {
+    const index = match.index ?? 0;
+    const authorText = String(match[1] ?? "").trim();
+    const year = String(match[2] ?? "").trim();
+    if (!authorText || !year) return;
+    const author = authorText.replace(/\s+et\s+al\.?$/i, "").split(/\s+(?:&|and)\s+/i)[0]!.trim();
+    if (!author) return;
+    candidates.push({
+      kind: "citation", number: year, raw: match[0], index, length: match[0].length,
+      citationAuthor: author, citationYear: year,
+    });
+  };
+  for (const match of text.matchAll(AUTHOR_YEAR_PARENTHETICAL_PATTERN)) addAuthorYear(match);
+  for (const match of text.matchAll(AUTHOR_YEAR_NARRATIVE_PATTERN)) addAuthorYear(match);
   const withInterval = candidates as Array<Hit & { interval?: boolean }>;
   let hit: (Hit & { interval?: boolean }) | null = null;
   if (typeof caret === "number" && Number.isFinite(caret)) {
@@ -443,7 +466,9 @@ export function matchTextReference(line: string, caret?: number | null): TextRef
     }
   }
   if (!hit || hit.interval) return null;
-  const label = hit.kind === "citation" ? `[${hit.raw}]`
+  const label = hit.kind === "citation" ? hit.citationAuthor
+    ? hit.raw.trim()
+    : `[${hit.raw}]`
     : hit.kind === "equation" ? `Eq. (${hit.number})`
       : hit.kind === "section" ? `Section ${hit.number}`
         : hit.kind === "figure" ? `Figure ${hit.number}`
@@ -453,6 +478,7 @@ export function matchTextReference(line: string, caret?: number | null): TextRef
     kind: hit.kind, label, number: hit.number,
     queries: referenceQueries(hit.kind, hit.number, hit.raw, hit.citationNumbers),
     text: text.slice(hit.index, hit.index + hit.length), index: hit.index, length: hit.length,
+    ...(hit.citationAuthor ? { citationAuthor: hit.citationAuthor, citationYear: hit.citationYear } : {}),
   };
 }
 
@@ -571,8 +597,9 @@ const PageView = memo(function PageView({ doc, index, scale, rotation, annotatio
     const button = event.currentTarget;
     const linkRect = button.getBoundingClientRect();
     if (linkRect.width <= 0 || linkRect.height <= 0) return null;
-    const spans = Array.from(mount.current?.querySelectorAll<HTMLElement>(".textLayer span") ?? [])
-      .map((span) => ({ span, rect: span.getBoundingClientRect() }))
+    const allSpans = Array.from(mount.current?.querySelectorAll<HTMLElement>(".textLayer span") ?? []);
+    const overlapping = allSpans
+      .map((span, index) => ({ span, index, rect: span.getBoundingClientRect() }))
       .filter(({ rect }) => {
         if (rect.width <= 0 || rect.height <= 0) return false;
         const overlapX = Math.min(linkRect.right, rect.right) - Math.max(linkRect.left, rect.left);
@@ -580,7 +607,29 @@ const PageView = memo(function PageView({ doc, index, scale, rotation, annotatio
         return overlapX > 0 && overlapY > 0 && overlapX * overlapY >= rect.width * rect.height * 0.2;
       })
       .sort((a, b) => a.rect.top - b.rect.top || a.rect.left - b.rect.left);
-    const text = spans.map(({ span }) => (span.textContent || "").replace(/\s+/g, " ").trim()).filter(Boolean).join(" ");
+    if (!overlapping.length) return null;
+    // A publisher link can cover only the year or a closing parenthesis. Expand
+    // to the surrounding visual line before parsing so `(Wang et al., 2019)`
+    // remains identifiable even when the annotation rectangle is narrow.
+    const anchor = overlapping[0]!;
+    const base = anchor.rect;
+    const sameLine = (node: HTMLElement) => {
+      const rect = node.getBoundingClientRect();
+      const overlap = Math.min(base.bottom, rect.bottom) - Math.max(base.top, rect.top);
+      return overlap > Math.min(base.height, rect.height) * 0.35;
+    };
+    const parts: HTMLElement[] = [anchor.span];
+    for (let i = anchor.index - 1; i >= 0 && parts.length < 9; i -= 1) {
+      const node = allSpans[i]!;
+      if (!sameLine(node)) break;
+      parts.unshift(node);
+    }
+    for (let i = anchor.index + 1; i < allSpans.length && parts.length < 9; i += 1) {
+      const node = allSpans[i]!;
+      if (!sameLine(node)) break;
+      parts.push(node);
+    }
+    const text = parts.map((span) => (span.textContent || "").replace(/\s+/g, " ").trim()).filter(Boolean).join(" ");
     const match = matchTextReference(text);
     return match?.kind === "citation" ? match : null;
   };

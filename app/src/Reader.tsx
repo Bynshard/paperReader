@@ -2209,6 +2209,23 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       if (token === previewRequestRef.current) setPreview((current) => current ? { ...current, loading: false } : current);
     }
   };
+  const navigateInternalLink = (page: number, fraction: number, side: "source" | "translated") => {
+    // Internal PDF destinations are navigation targets. Keep the reader at the
+    // destination and reserve previews for explicit preview actions only.
+    setPreview(null);
+    chooseActive(side);
+    const targetPage = Math.max(1, Number(page) || 1);
+    const targetFraction = Math.max(0, Math.min(1, Number(fraction) || 0));
+    if (side === "source") {
+      jumpTo(targetPage, targetFraction);
+      return;
+    }
+    const sourcePage = sourcePageForTranslated(pageMapRef.current, targetPage - 1) + 1;
+    remember(sourcePage, targetFraction);
+    if (mode !== "translated" && mode !== "dual") setMode("translated");
+    transApi.current?.goTo(targetPage, targetFraction);
+    if (mode === "dual" && syncLock) sourceApi.current?.goTo(sourcePage, targetFraction);
+  };
   const loadReferenceEntries = async (side: "source" | "translated"): Promise<ReferenceEntry[]> => {
     const pane = side === "translated" ? transApi.current : sourceApi.current;
     if (!pane?.extractReferences) return [];
@@ -2248,6 +2265,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     }
   };
   const referenceNumbers = (reference: TextReference): string[] => {
+    if (reference.citationAuthor) return [];
     const values = new Set<string>();
     for (const query of reference.queries ?? []) {
       for (const match of String(query).match(/\d+/g) ?? []) values.add(match);
@@ -2257,16 +2275,47 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     }
     return [...values];
   };
+  const bibliographyRowFraction = (row: ReferenceEntry): number => {
+    if (Number.isFinite(row.fraction)) return Math.max(0, Math.min(1, Number(row.fraction)));
+    if (Number.isFinite(row.y) && Number.isFinite(row.pageHeight) && Number(row.pageHeight) > 0) {
+      return Math.max(0, Math.min(1, Number(row.y) / Number(row.pageHeight)));
+    }
+    return 0;
+  };
+  const jumpToBibliographyRowAt = (row: ReferenceEntry, side: "source" | "translated") => {
+    const fraction = bibliographyRowFraction(row);
+    if (side === "source") {
+      jumpTo(Math.max(1, Number(row.page) || 1), fraction);
+      chooseActive("source");
+      return;
+    }
+    const translatedPage = Math.max(1, Number(row.page) || 1);
+    const sourcePage = sourcePageForTranslated(pageMapRef.current, translatedPage - 1) + 1;
+    remember(sourcePage, fraction);
+    chooseActive("translated");
+    if (mode !== "translated" && mode !== "dual") setMode("translated");
+    transApi.current?.goTo(translatedPage, fraction);
+    if (mode === "dual" && syncLock) sourceApi.current?.goTo(sourcePage, fraction);
+  };
   const openBibliographyForReference = async (reference: TextReference, side: "source" | "translated"): Promise<boolean> => {
     if (reference.kind !== "citation") return false;
     const rows = await loadReferenceEntries(side);
     const numbers = new Set(referenceNumbers(reference));
-    const matches = rows.filter((row) => numbers.has(String(row.number ?? "").trim()) || (reference.queries ?? []).some((query) => query === `[${row.number}]`));
+    const author = String(reference.citationAuthor ?? "").trim().toLocaleLowerCase();
+    const year = String(reference.citationYear ?? "").trim();
+    const escapedAuthor = author.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const escapedYear = year.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const matches = rows.filter((row) => {
+      if (numbers.has(String(row.number ?? "").trim()) || (reference.queries ?? []).some((query) => query === `[${row.number}]`)) return true;
+      if (!author || !year || !escapedAuthor || !escapedYear) return false;
+      const text = String(row.text ?? "").toLocaleLowerCase();
+      return new RegExp(`\\b${escapedAuthor}\\b`, "i").test(text)
+        && new RegExp(`(?:^|\\D)${escapedYear}[a-z]?(?:\\D|$)`, "i").test(text);
+    });
     if (!matches.length) {
       // Some PDFs expose a perfectly usable text layer but omit the
       // bibliography's heading/line geometry. Fall back to the indexed blocks
-      // so a citation still opens the same side panel instead of silently
-      // degrading to a generic page preview.
+      // so a citation still opens the same side panel and jumps to its source.
       const fallback: ReferenceEntry[] = [];
       const pane = side === "translated" ? transApi.current : sourceApi.current;
       const pageCache = new Map<number, Block[]>();
@@ -2307,6 +2356,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       setSideOpen(true);
       setBibliography({ rows: fallback, active: [fallback[0]!.id], side: "source" });
       resolveBibliographyMetadata(fallback[0]!);
+      jumpToBibliographyRowAt(fallback[0]!, side);
       return true;
     }
     setBibliographyTranslations({});
@@ -2315,6 +2365,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     setSideOpen(true);
     setBibliography({ rows, active: [matches[matches.length - 1].id], side });
     resolveBibliographyMetadata(matches[matches.length - 1]!);
+    jumpToBibliographyRowAt(matches[matches.length - 1]!, side);
     return true;
   };
   const openBibliographyPanel = async (side: "source" | "translated" = activeSide) => {
@@ -2344,6 +2395,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         setSideOpen(true);
         setBibliography({ rows, active: [match.id], side });
         resolveBibliographyMetadata(match);
+        jumpToBibliographyRowAt(match, side);
         return;
       }
       // PDF link annotations often cover the visible `[13]` text. Their
@@ -2361,13 +2413,13 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         if (await openBibliographyForReference(reference, side)) return;
       }
     }
-    await openInternalPreview(page, fraction, anchor, side);
+    navigateInternalLink(page, fraction, side);
   };
   /**
    * FEAT-AI-01: a click on `Fig. 2` / `Table 1` / `[12]` without a native PDF
    * link. Resolve it through the block index (canonical caption first, then the
-   * in-text spelling), convert the block's bbox to a page fraction and reuse
-   * the existing smart preview + pin portal.
+   * in-text spelling), convert the block's bbox to a page fraction and navigate
+   * the reader to the matching source location.
    */
   const openTextReference = async (reference: TextReference, anchor?: { x: number; y: number }, side: "source" | "translated" = "source") => {
     if (reference.kind === "citation") {
@@ -2377,8 +2429,10 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       clearSelectionTranslation();
       // Open the side panel immediately. Bibliography extraction can scan a
       // long PDF and must not make a citation click appear to do nothing.
-      const numbers = referenceNumbers(reference);
-      const placeholderRows: ReferenceEntry[] = numbers.map((number) => ({
+    const numbers = referenceNumbers(reference);
+    const placeholderRows: ReferenceEntry[] = reference.citationAuthor
+      ? [{ id: `pending:${side}:${reference.citationAuthor}:${reference.citationYear ?? ""}`, number: "", text: `引用 ${reference.label} · 正在获取完整条目…`, page: 1, fraction: 0 }]
+      : numbers.map((number) => ({
         id: `pending:${side}:${number}`, number, text: `引用 [${number}] · 正在获取完整条目…`, page: 1, fraction: 0,
       }));
       if (placeholderRows.length) {
@@ -2391,7 +2445,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       void openBibliographyForReference(reference, side).then((resolved) => {
         if (resolved) return;
         setBibliography((current) => current && current.rows.every((row) => row.id.startsWith("pending:"))
-          ? { ...current, rows: current.rows.map((row) => ({ ...row, text: `引用 [${row.number}] · 未找到完整参考文献条目` })) }
+          ? { ...current, rows: current.rows.map((row) => ({ ...row, text: `引用 ${reference.label} · 未找到完整参考文献条目` })) }
           : current);
       });
       return;
@@ -2414,34 +2468,16 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     const fraction = Number.isFinite(top) && Number.isFinite(bottom) && size.h > 0
       ? Math.max(0, Math.min(1, (top + bottom) / 2 / size.h))
       : 0;
-    // A partial translation may not contain this page: preview the source pane
-    // instead of rendering a wrong/empty slice.
+    // A partial translation may not contain this page, so navigate the source
+    // pane instead of rendering a wrong or empty slice.
     const translatedPage = side === "translated" ? toTranslatedPage(pageOne) : null;
     const target: "source" | "translated" = side === "translated" && translatedPage != null ? "translated" : "source";
-    await openInternalPreview(target === "translated" ? translatedPage! : pageOne, fraction, anchor, target);
+    navigateInternalLink(target === "translated" ? translatedPage! : pageOne, fraction, target);
   };
-  const referenceFraction = (row: ReferenceEntry): number => {
-    if (Number.isFinite(row.fraction)) return Math.max(0, Math.min(1, Number(row.fraction)));
-    if (Number.isFinite(row.y) && Number.isFinite(row.pageHeight) && Number(row.pageHeight) > 0) {
-      return Math.max(0, Math.min(1, Number(row.y) / Number(row.pageHeight)));
-    }
-    return 0;
-  };
+  const referenceFraction = bibliographyRowFraction;
   const jumpToBibliographyRow = (row: ReferenceEntry) => {
     if (!bibliography) return;
-    const fraction = referenceFraction(row);
-    if (bibliography.side === "source") {
-      jumpTo(Math.max(1, Number(row.page) || 1), fraction);
-      chooseActive("source");
-      return;
-    }
-    const translatedPage = Math.max(1, Number(row.page) || 1);
-    const sourcePage = sourcePageForTranslated(pageMapRef.current, translatedPage - 1) + 1;
-    remember(sourcePage, fraction);
-    chooseActive("translated");
-    if (mode !== "translated" && mode !== "dual") setMode("translated");
-    transApi.current?.goTo(translatedPage, fraction);
-    if (mode === "dual" && syncLock) sourceApi.current?.goTo(sourcePage, fraction);
+    jumpToBibliographyRowAt(row, bibliography.side);
   };
   const translateBibliographyRow = async (row: ReferenceEntry) => {
     const text = row.text.trim();
@@ -2525,7 +2561,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
           const showAbstractTranslation = !!abstract && likelyEnglish(abstract);
           const searchLinks = bibliographySearchLinks(row, metadata);
           return (
-            <li key={row.id} className={bibliography.active.includes(row.id) ? "on" : ""}>
+            <li key={row.id} className={bibliography.active.includes(row.id) ? "on" : ""} aria-current={bibliography.active.includes(row.id) ? "true" : undefined}>
               <button type="button" className="bibliography-row" onClick={() => { void resolveBibliographyMetadata(row); jumpToBibliographyRow(row); }}>
                 {row.number && <span className="bibliography-number">[{row.number}]</span>}
                 <span className="bibliography-text">{row.text}</span>

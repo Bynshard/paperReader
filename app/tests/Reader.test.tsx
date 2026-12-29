@@ -42,7 +42,7 @@ beforeEach(()=>{
 });
 const mount=()=>render(<Reader paper={paper} onBack={vi.fn()} onChanged={vi.fn()} onToast={vi.fn()}/>);
 describe('reader regression',()=>{
-  it('opens the bibliography for named links and bracket citations without navigating the PDF', async () => {
+  it('opens the bibliography and jumps to the cited source for named links and bracket citations', async () => {
     mount();
     await screen.findByText('select source');
     const pane = panes.current.sourceApi;
@@ -56,11 +56,13 @@ describe('reader regression',()=>{
     });
     const panel = await screen.findByRole('region', { name: '参考文献' });
     expect(within(panel).getByText('The cited paper').closest('li')?.classList.contains('on')).toBe(true);
+    expect(pane.goTo).toHaveBeenCalledWith(8, 0, undefined);
+    pane.goTo.mockClear();
     await act(async () => {
       await panes.current.source.onTextReference({ kind: 'citation', label: '[12–13]', number: '12–13', queries: ['[12]', '[13]'], text: '[12–13]', index: 0, length: 7 });
     });
     expect(within(panel).getByText('A second cited paper').closest('li')?.classList.contains('on')).toBe(true);
-    expect(pane.goTo).not.toHaveBeenCalled();
+    expect(pane.goTo).toHaveBeenCalledWith(8, 0, undefined);
     expect(pane.renderRegion).not.toHaveBeenCalled();
     fireEvent.click(within(panel).getAllByRole('button', { name: '翻译引用' })[0]);
     await waitFor(() => expect(mocks.translateText).toHaveBeenCalledWith('The cited paper', expect.any(String)));
@@ -87,6 +89,24 @@ describe('reader regression',()=>{
     const scholar = await within(panel).findByRole('link', { name: 'Google Scholar' });
     expect((scholar as HTMLAnchorElement).href).toContain('scholar.google.com/scholar?q=');
     expect(within(panel).getByRole('link', { name: 'Semantic Scholar' })).toBeTruthy();
+  });
+
+  it('matches author–year citations to an unnumbered bibliography row and jumps to its source', async () => {
+    mount();
+    await screen.findByText('select source');
+    const pane = panes.current.sourceApi;
+    pane.extractReferences = vi.fn().mockResolvedValue([
+      { id: 'wang-2019', number: '', text: 'Wang, Y. et al. 2019. A cited paper.', page: 8, fraction: .42 },
+    ]);
+    await act(async () => {
+      await panes.current.source.onTextReference({
+        kind: 'citation', label: '(Wang et al., 2019)', number: '2019', queries: [],
+        text: '(Wang et al., 2019)', index: 0, length: 19, citationAuthor: 'Wang', citationYear: '2019',
+      });
+    });
+    const panel = await screen.findByRole('region', { name: '参考文献' });
+    expect(within(panel).getByText('Wang, Y. et al. 2019. A cited paper.').closest('li')?.classList.contains('on')).toBe(true);
+    expect(pane.goTo).toHaveBeenCalledWith(8, .42, undefined);
   });
 
   it('opens a captured paper’s web sources from the reader without a PDF and from its metadata editor',async()=>{
@@ -531,26 +551,20 @@ describe('reader regression',()=>{
     fireEvent.doubleClick(screen.getByRole('separator',{name:'拖动调整原文与译文宽度'}));
     await waitFor(()=>expect((view.container.querySelector('.pane-slot') as HTMLElement).style.flex).toContain('50%'));
   });
-  it('previews an internal reference near the click and pins it as a corner portal',async()=>{
+  it('navigates an internal destination directly without rendering a preview',async()=>{
     mount();await screen.findByText('select source');
     act(()=>{void panes.current.source.onInternalLink(4,0.5,{x:200,y:200});});
-    expect(await screen.findByText('第 4 页 · 位置预览')).toBeTruthy();
-    expect(await screen.findByAltText('第 4 页预览')).toBeTruthy();
-    fireEvent.click(screen.getByText(/钉在角落对照/));
-    expect(await screen.findByText('p.4 · 钉选')).toBeTruthy();
-    expect(screen.getByAltText('第 4 页钉选区域')).toBeTruthy();
+    await waitFor(()=>expect(panes.current.sourceApi.goTo).toHaveBeenCalledWith(4,0.5,undefined));
+    expect(screen.queryByText('第 4 页 · 位置预览')).toBeNull();
+    expect(panes.current.sourceApi.renderRegion).not.toHaveBeenCalled();
   });
-  it('keeps the latest reference preview when the older render arrives last', async () => {
+  it('keeps direct navigation on the latest internal destination', async () => {
     mount();
     await screen.findByText('select source');
-    let finish!: (value: string) => void;
-    panes.current.sourceApi.renderRegion.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
-      .mockResolvedValueOnce('data:image/png;base64,BBBB');
     act(() => { void panes.current.source.onInternalLink(2, 0.1); });
     act(() => { void panes.current.source.onInternalLink(6, 0.2); });
-    const latest = await screen.findByAltText('第 6 页预览');
-    await act(async () => finish('data:image/png;base64,AAAA'));
-    expect(latest.getAttribute('src')).toBe('data:image/png;base64,BBBB');
+    await waitFor(()=>expect(panes.current.sourceApi.goTo).toHaveBeenLastCalledWith(6,0.2,undefined));
+    expect(screen.queryByText('第 6 页 · 位置预览')).toBeNull();
   });
 
   it('keeps ambiguous legacy notes in the list without painting or navigating a guessed attachment', async () => {
@@ -667,12 +681,12 @@ describe('reader regression',()=>{
     fireEvent.click(screen.queryByText('p.3') ?? ref);
     await waitFor(()=>expect(panes.current.sourceApi.goTo).toHaveBeenLastCalledWith(3,0,undefined));
   });
-  it('renders internal-link previews from the pane that was clicked',async()=>{
+  it('navigates internal links from the pane that was clicked',async()=>{
     mount();await screen.findByText('select translated');
     act(()=>{void panes.current.translated.onInternalLink(3,0.25,{x:10,y:10});});
-    await waitFor(()=>expect(panes.current.translatedApi.renderRegion).toHaveBeenCalledWith(3,0.25,380));
-    expect(panes.current.sourceApi.renderRegion).not.toHaveBeenCalled();
-    expect(await screen.findByAltText('第 3 页预览')).toBeTruthy();
+    await waitFor(()=>expect(panes.current.translatedApi.goTo).toHaveBeenCalledWith(3,0.25));
+    expect(panes.current.sourceApi.goTo).not.toHaveBeenCalledWith(3,0.25,undefined);
+    expect(screen.queryByText('第 3 页 · 位置预览')).toBeNull();
   });
   it('searches the translated pane for a Chinese library hit',async()=>{
     render(<Reader paper={paper} initialPage={3} initialSearch="显存瓶颈" onBack={vi.fn()} onChanged={vi.fn()} onToast={vi.fn()}/>);
@@ -804,7 +818,7 @@ describe('reader regression',()=>{
     ],10);
     expect(citation?.page).toBe(9);
   });
-  it('resolves a Fig. text reference through the block index and previews the caption',async()=>{
+  it('resolves a Fig. text reference through the block index and jumps to the caption',async()=>{
     mocks.searchBlocks.mockResolvedValueOnce([]).mockResolvedValueOnce([
       {id:'b1',page:3,block_index:0,kind:'text',bbox:[40,200,560,214],text:'Fig. 2. Ablation results'},
       {id:'b2',page:5,block_index:0,kind:'text',bbox:[40,600,560,614],text:'as shown in Fig. 2, the trend is clear'},
@@ -813,8 +827,9 @@ describe('reader regression',()=>{
     act(()=>{void panes.current.source.onTextReference({kind:'figure',label:'Figure 2',number:'2',queries:['Figure 2','Fig. 2'],text:'Fig. 2',index:0,length:6},{x:200,y:300});});
     await waitFor(()=>expect(mocks.searchBlocks).toHaveBeenCalledWith('paper','Figure 2',30,'src',true));
     expect(mocks.searchBlocks).toHaveBeenCalledWith('paper','Fig. 2',30,'src',true);
-    expect(await screen.findByText('第 4 页 · 位置预览')).toBeTruthy();
-    await waitFor(()=>expect(panes.current.sourceApi.renderRegion).toHaveBeenCalledWith(4,207/800,380));
+    await waitFor(()=>expect(panes.current.sourceApi.goTo).toHaveBeenCalledWith(4,207/800,undefined));
+    expect(screen.queryByText('第 4 页 · 位置预览')).toBeNull();
+    expect(panes.current.sourceApi.renderRegion).not.toHaveBeenCalled();
   });
   it('toasts when the clicked text reference has no matching block',async()=>{
     mocks.searchBlocks.mockResolvedValue([]);

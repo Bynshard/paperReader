@@ -8,8 +8,8 @@
 - **Mode & Surface:** `Scope: full` | `Action Policy: fix-and-rerun` | `surface_profile: desktop` | `audience_mode: general`
 - **Contract & Git State:** `SPEC: None` | `UX-CONTRACT: None` | `Git SHA / dirty state: existing dirty working tree retained, application files and validation artifacts modified`
 - **Pass A Isolation:** `contaminated-session (code-aware)`
-- **Technical DoD Precheck:** `cd app && npm run build -> exit 0; cd app && npm test -- --run -> exit 0, 47 files / 483 Vitest tests + 158 Node TAP tests; cd core && cargo test -> exit 0, 242 passed / 4 ignored; prior Python compileall, scripts unittest and complex PDF fixture checks remained green; cargo fmt check remains unavailable because cargo-fmt is missing`
-- **Live Launch & Target:** `real Electron launched under DISPLAY=:188 with isolated library/profile/config directories. Final lead-e2e.mjs completed 27 recorded cases with 27 passed. Final lead-e2e-focus.mjs completed 7 focused cases with 7 passed. TC-10a, TC-10b and F-03 all passed against corpus/raw/attn.pdf. No page errors or console errors were recorded.`
+- **Technical DoD Precheck:** `cd app && npm run build -> exit 0; cd app && npm test -- --run -> exit 0, 47 files / 485 Vitest tests + 158 Node TAP tests; cd core && cargo test -> exit 0, 242 passed / 4 ignored; prior Python compileall, scripts unittest and complex PDF fixture checks remained green; cargo fmt check remains unavailable because cargo-fmt is missing`
+- **Live Launch & Target:** `real Electron launched under DISPLAY=:188 with isolated library/profile/config directories. Final lead-e2e.mjs completed 27 recorded cases with 27 passed. Final lead-e2e-focus.mjs completed 7 focused cases with 7 passed. TC-10a, TC-10b and F-03 all passed against corpus/raw/attn.pdf. Additional stable fixtures passed F-03a author-year citation navigation and IMG-01 / SEC-01 direct Figure and Section navigation. No page errors or console errors were recorded.`
 - **Execution Accounting:** `P0: 1/1 executed` | `P1: 0/0 executed` | `P2/P3: 0/0 executed` | `Fix rounds used: 2`
 - **Artifacts:** `/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/lead-e2e-report.json`, `/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/lead-e2e-focus-report.json`, `/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/passA/passA-result.json`, `/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/lead-e2e.log`, `/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/lead-e2e-focus.log`
 
@@ -86,6 +86,19 @@
 - **Decision:** 保留原始失败用例和证据，继续使用稳定的 `corpus/raw/attn.pdf` fixture。修复抽取器以接受 marker-only 行并把后续文本行合并到同一条目。验证脚本改用实际的 `.bibliography-row` DOM，并让 F-03 通过可见页码控件导航到 fixture 中 `[5]` 所在页后点击。
 - **Fix & Rerun Verification (`fix-and-rerun` only):** `app/src/pdfReferences.ts` 的 marker-only 回归测试通过。最终 Lead E2E TC-10a 通过并发现真实条目，TC-10b 点击首条后通过元数据/错误回退断言。最终 Lead Focus F-03 通过，记录 `citationTextInstances:1`、`bibliographyRowCount:38`。完整 Lead E2E 27/27 通过，Lead Focus 7/7 通过。
 - **Evidence Artifact:** `lead-e2e-report.json` TC-10a、TC-10b, `lead-e2e-focus-report.json` F-03
+
+### ISS-07: 图片、章节和作者年份引用点击仍弹出位置预览
+
+- **Status:** `verified`
+- **Severity & Dimension:** `P1` — navigation / interaction consistency
+- **Taxonomy:** `navigation`
+- **Hard Blocker:** `yes`
+- **Triggered Case & Location:** 用户截图、F-03a、IMG-01、SEC-01 — `app/src/PdfPane.tsx`, `app/src/Reader.tsx`
+- **Observed:** 作者年份引用没有进入参考文献解析，原生 PDF 内链因此回退到通用“位置预览”。图、表和章节内部链接也走了预览渲染，点击后没有直接改变阅读器页码。
+- **Decision:** 采用 Zotero 阅读器式的目标解析路径。引用点击解析正文作者与年份，打开参考文献面板并激活匹配条目后跳到参考文献原文。所有普通 PDF 内部目的地和图、表、章节文字引用直接调用阅读器导航，关闭已有预览，不生成区域图片。
+- **Fix:** `PdfPane` 增加作者年份解析和原生链路同一行文本合并。`Reader` 增加统一内部目的地导航，引用行通过作者与年份匹配，普通内部链接和图表文字引用直接跳页。增加 `author-year-citation.pdf` 与 `internal-destinations.pdf` 稳定 fixture 以及对应 Lead 脚本。
+- **Fix & Rerun Verification (`fix-and-rerun` only):** `lead-e2e-citation-jump.mjs` 的 F-03a 通过，正文作者年份引用从第 1 页跳到第 2 页，匹配行 `aria-current=true`，`previewCount=0`。`lead-e2e-internal-destinations.mjs` 的 IMG-01 从第 1 页跳到第 2 页、SEC-01 从第 1 页跳到第 3 页，两者 `previewCount=0`。完整 Lead E2E 27/27、Lead Focus 7/7、应用 485 Vitest + 158 Node TAP、core 242/242 通过。
+- **Evidence Artifact:** `lead-e2e-citation-jump-report.json`, `lead-e2e-internal-destinations-report.json`, `lead-e2e-report.json`, `lead-e2e-focus-report.json`, `screenshots/lead-citation-jump/author-year-jump.png`, `screenshots/lead-internal-destinations/figure-direct-jump.png`, `screenshots/lead-internal-destinations/section-direct-jump.png`
 
 ## 3. 原始 TC 保留与回归结果
 

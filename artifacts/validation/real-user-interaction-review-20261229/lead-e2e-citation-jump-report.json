@@ -1,0 +1,29 @@
+{
+  "startedAt": "2026-12-29T13:35:43.549Z",
+  "steps": [
+    {
+      "id": "F-03a",
+      "name": "正文作者-年份引用跳转到参考文献原文",
+      "status": "passed",
+      "observed": {
+        "page": "2",
+        "citationText": "Prior work (Wang et al., 2019) describes a reproducible training method.",
+        "activeState": "true",
+        "previewCount": 0,
+        "panelHasReference": true,
+        "panelRows": 2
+      },
+      "artifacts": [
+        "screenshots/lead-citation-jump/author-year-jump.png"
+      ]
+    }
+  ],
+  "console": [],
+  "pageErrors": [],
+  "finishedAt": "2026-12-29T13:35:51.530Z",
+  "counts": {
+    "consoleErrors": 0,
+    "consoleWarnings": 0,
+    "pageErrors": 0
+  }
+}
