@@ -120,7 +120,8 @@ export default function App() {
     if (activeTabId !== "library" && !tabs.some((tab) => tab.paper.id === activeTabId)) setActiveTabId("library");
   }, [tabs, activeTabId]);
 
-  const opts: PaperPageOptions = { query: search, sort, offset, limit: 100 };
+  const parsedSearch = parseLibrarySearch(search);
+  const opts: PaperPageOptions = { query: parsedSearch.text, sort, offset, limit: 100 };
   if (filter.kind === "trash") opts.trashed = true;
   if (filter.kind === "favorite") opts.favorite = true;
   if (filter.kind === "unread") opts.status = "unread";
@@ -129,6 +130,9 @@ export default function App() {
   if (filter.kind === "has_translation") opts.has_translation = true;
   if (filter.kind === "category") opts.category = filter.id;
   if (filter.kind === "tag") opts.tag = filter.name;
+  if (parsedSearch.tag) opts.tag = parsedSearch.tag;
+  if (parsedSearch.status) opts.status = parsedSearch.status;
+  if (parsedSearch.favorite) opts.favorite = true;
   const pageQuery = useQuery({ queryKey: ["papers", opts], queryFn: () => api.paperPage(opts), enabled: activeTabId === "library" });
   const taxQuery = useQuery({ queryKey: ["taxonomy"], queryFn: api.taxonomy, staleTime: 300_000 });
   const syncQuery = useQuery({ queryKey: ["sync-status"], queryFn: api.syncStatus, enabled: desktopClient, refetchInterval: 5000, retry: false });
@@ -227,7 +231,16 @@ export default function App() {
   useEffect(() => {
     if (pageQuery.data && offset >= pageQuery.data.total && offset > 0) setOffset(Math.max(0, Math.floor((pageQuery.data.total - 1) / 100) * 100));
   }, [pageQuery.data, offset]);
-  const reload = async () => { await Promise.all([client.invalidateQueries({ queryKey: ["papers"] }), client.invalidateQueries({ queryKey: ["taxonomy"] })]); };
+  const reload = async () => {
+    // Imports and background writes must be visible before the caller updates
+    // its success state.  Invalidating alone can leave an inactive paginated
+    // query with its old snapshot, especially when the import modal was opened
+    // from a folder or tag view.  Refetch every matching cache explicitly.
+    await Promise.all([
+      client.refetchQueries({ queryKey: ["papers"], type: "all" }),
+      client.refetchQueries({ queryKey: ["taxonomy"], type: "all" }),
+    ]);
+  };
 
   /** FEAT-UX-01: open settings directly on a specific pane (translation/AI CTA). */
   const openSettings = useCallback((tab: SettingsTab = "general") => {
@@ -599,6 +612,35 @@ export default function App() {
     } catch (e) { setToast(`批量翻译失败（已加入 ${started} 篇）：${(e as Error).message}`); }
   };
 
+  const autoTagPaper = async (paper: Pick<PaperSummary, "id" | "title">) => {
+    if (!desktopClient) { setToast("AI 全文标签需要在桌面端运行"); return; }
+    setToast(`AI 正在阅读全文并整理标签：${paper.title.slice(0, 32)}…`);
+    try {
+      const result = await api.aiTagPaper(paper.id);
+      await reload();
+      setToast(`已读完全文，新增标签：${result.tags.map((tag) => `#${tag}`).join("、")}`);
+    } catch (e) {
+      setToast(`AI 全文标签失败：${(e as Error).message}`);
+    }
+  };
+  const autoTagMany = async (ids: string[]) => {
+    if (!ids.length) return;
+    if (!desktopClient) { setToast("AI 全文标签需要在桌面端运行"); return; }
+    let completed = 0;
+    try {
+      for (const id of ids) {
+        const result = await api.aiTagPaper(id);
+        completed += 1;
+        setToast(`AI 全文标签 ${completed}/${ids.length}：${result.tags.map((tag) => `#${tag}`).join("、")}`);
+      }
+      await reload();
+      setToast(`已读完 ${completed} 篇论文并更新筛选标签`);
+    } catch (e) {
+      await reload();
+      setToast(`AI 全文标签完成 ${completed}/${ids.length} 篇：${(e as Error).message}`);
+    }
+  };
+
   /** Batch G5: menu 翻译全文（快速）— thinking stays off for a fast first pass. */
   const translateQuick = async (paper: PaperSummary) => {
     try {
@@ -704,7 +746,15 @@ export default function App() {
     try {
       const report = await api.zoteroImport({ data_dir: zotero.probe?.data_dir || undefined, collections: zotero.selected.length ? zotero.selected : undefined, copy_attachments: zotero.copy, linked_base_dir: zotero.linkedBase || undefined });
       setZotero((state) => ({ ...state, busy: false, report }));
+      // A Zotero collection is allowed to be imported while the library is
+      // filtered to another folder.  Switch to the library root so the newly
+      // imported rows and their taxonomy are immediately visible instead of
+      // making the user guess why the count did not change.
+      setFilter({ kind: "all" });
+      setOffset(0);
+      setActiveTabId("library");
       await reload();
+      setToast(`Zotero 导入完成：新增 ${report.imported || 0} 篇${report.updated ? `，更新 ${report.updated} 篇` : ""}${report.duplicates ? `，跳过重复 ${report.duplicates} 篇` : ""}`);
     } catch (e) {
       setZotero((state) => ({ ...state, busy: false, report: { error: String((e as Error).message || e) } }));
     }
@@ -801,11 +851,13 @@ export default function App() {
                 active={activeTabId === "library"}
                 papers={papers} total={pageQuery.data?.total ?? 0} loading={pageQuery.isFetching} error={pageQuery.error?.message}
                 sort={sort} onSort={(next) => { setSort(next); setOffset(0); }} offset={offset} pageSize={100} onOffset={setOffset}
-                query={query} resultQuery={search} onQuery={setQuery} title={title}
+                query={query} resultQuery={parsedSearch.text} onQuery={setQuery} title={title}
                 unfiltered={filter.kind === "all"} filterKind={activePill} onFilter={(kind) => changeFilter(PILL_FILTERS[kind])}
                 appInfo={info} onConfigureApiKey={desktopClient ? () => openSettings("translation") : undefined}
                 jobProgress={jobProgress}
                 onTranslateQuick={(paper) => void translateQuick(paper)}
+                onAutoTag={desktopClient ? (paper) => void autoTagPaper(paper) : undefined}
+                onAutoTagMany={desktopClient ? (ids) => void autoTagMany(ids) : undefined}
                 onExportTranslated={(paper) => void exportTranslated(paper)}
                 onReveal={desktopClient ? (paper) => void revealPaper(paper) : undefined}
                 onOpen={open} onInspect={inspectPaper} inspectedId={inspect?.summary.id}
@@ -843,7 +895,8 @@ export default function App() {
               <Suspense fallback={<div className="reader loading">正在载入阅读器…</div>}>
                 <Reader key={tab.paper.id} paper={tab.paper} active={activeTabId === tab.paper.id} initialPage={tab.jump?.page} initialSearch={tab.jump?.query} initialVersionId={tab.jump?.versionId} jumpId={tab.jump?.id}
                   onBack={() => { setActiveTabId("library"); void reload(); }} onChanged={updatePaper} onToast={setToast} onToggleNav={() => setNavOpen((value) => !value)}
-                  onOpenSettings={desktopClient ? openSettings : undefined} desktopActions={desktopClient} registerNoteFlush={registerReaderFlush} />
+                  onOpenSettings={desktopClient ? openSettings : undefined} onAutoTag={desktopClient ? (paper) => void autoTagPaper(paper) : undefined}
+                  desktopActions={desktopClient} registerNoteFlush={registerReaderFlush} />
               </Suspense>
             </div>
           ))}
@@ -955,4 +1008,30 @@ function doiIsTrusted(paper: Paper): boolean {
 
 function sameFilter(a: Filter, b: Filter) {
   return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/**
+ * Small local query language for fast library triage.  It keeps the existing
+ * full-text query intact while letting a researcher combine it with the
+ * filters they already use in the sidebar, for example `tag:MoE is:unread`.
+ */
+function parseLibrarySearch(raw: string): { text: string; tag?: string; status?: "unread" | "reading" | "read"; favorite?: boolean } {
+  const tokens = raw.trim().split(/\s+/).filter(Boolean);
+  const text: string[] = [];
+  let tag: string | undefined;
+  let status: "unread" | "reading" | "read" | undefined;
+  let favorite = false;
+  for (const token of tokens) {
+    const tagMatch = token.match(/^tag:(.+)$/i);
+    const stateMatch = token.match(/^is:(unread|reading|read|favorite)$/i);
+    if (tagMatch) { tag = tagMatch[1]; continue; }
+    if (stateMatch) {
+      const state = stateMatch[1].toLowerCase();
+      if (state === "favorite") favorite = true;
+      else status = state as "unread" | "reading" | "read";
+      continue;
+    }
+    text.push(token);
+  }
+  return { text: text.join(" "), tag, status, favorite: favorite || undefined };
 }

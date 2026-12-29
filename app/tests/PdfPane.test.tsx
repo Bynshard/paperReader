@@ -304,6 +304,7 @@ describe('in-text reference matching (FEAT-AI-01)',()=>{
     expect(matchTextReference('Algorithm 2: Inference loop')).toMatchObject({kind:'algorithm',label:'Algorithm 2',number:'2'});
     expect(matchTextReference('prior work [12] shows this')).toMatchObject({kind:'citation',label:'[12]',number:'12',queries:['[12]']});
     expect(matchTextReference('multi [3, 4] citations')).toMatchObject({kind:'citation',label:'[3, 4]',number:'3, 4',queries:['[3]','[4]']});
+    expect(matchTextReference('prior work [ 12 ] shows this')).toMatchObject({kind:'citation',label:'[12]',number:'12',queries:['[12]']});
   });
   it('rejects prose, plural captions, tables of contents and bare numbers',()=>{
     const prose=[

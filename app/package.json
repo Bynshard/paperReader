@@ -12,6 +12,7 @@
     "start": "electron .",
     "smoke": "npm run test",
     "test": "vitest run && node tests/run-node-tests.cjs",
+    "test:e2e:100": "node e2e/real-workflow-100.mjs",
     "bench:browser": "node e2e/benchmark.mjs",
     "package:linux": "npm run build && node electron/package.mjs",
     "package:windows": "npm run build && node electron/package.mjs win32"

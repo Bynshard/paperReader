@@ -4,6 +4,22 @@
    column, reading/translation progress, collapsed batch bar, onboarding.
    ============================================================ */
 
+/* A cleaner surface hierarchy for the library. White cards sit on a cool
+   neutral canvas, while the single green accent carries selection and actions. */
+.app:not(.is-reading) .sidebar { background: #eef3f0; border-right-color: #dbe5e0; }
+.app:not(.is-reading) .main { background: #f6f8f7; }
+.app:not(.is-reading) .library { padding: 24px 28px 16px; }
+.app:not(.is-reading) .library-head { margin-bottom: 16px; }
+.app:not(.is-reading) .library-heading h1 { font-size: 21px; letter-spacing: -0.02em; }
+.app:not(.is-reading) .search-box { max-width: 520px; }
+.app:not(.is-reading) .search { height: 40px; border-radius: 12px !important; background: #fff !important; box-shadow: 0 1px 2px rgba(24, 55, 45, 0.04); }
+.app:not(.is-reading) .quick-filters { margin: 0 0 14px; }
+.app:not(.is-reading) .filter-pill { height: 30px; background: #fff; }
+.app:not(.is-reading) .paper-data-table { border-radius: 14px; border-color: #dce6e1; box-shadow: 0 8px 28px rgba(25, 57, 47, 0.05); }
+.app:not(.is-reading) .paper-table-header-scroll { background: #f2f6f4; }
+.app:not(.is-reading) .paper-table-row:hover { background: #fbfdfc; }
+.app:not(.is-reading) .paper-table-row.inspected { box-shadow: inset 3px 0 0 var(--accent), 0 4px 16px rgba(25, 57, 47, 0.08); }
+
 /* ---------- quick filter pills (Zotero 7 / 小绿鲸) ---------- */
 .quick-filters {
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap;

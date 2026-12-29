@@ -64,6 +64,8 @@ type Props = {
   onSynthesize?: (ids: string[], mode: "matrix" | "ask") => void;
   /** FEAT-AI-04: previewable library-organising agent (Plan → Apply). */
   onAgent?: (ids: string[]) => void;
+  onAutoTag?: (paper: PaperSummary) => void;
+  onAutoTagMany?: (ids: string[]) => void;
   onShortNote?: (paper: PaperSummary, text: string) => Promise<void>;
   onLoadShortNote?: (id: string) => Promise<{ short_note?: string | null; updated_at?: number }>;
   onRefreshCitations?: (id: string, force?: boolean) => Promise<boolean>;
@@ -111,7 +113,7 @@ const PRESETS: Record<string, Record<string, boolean>> = {
 };
 
 export default function Library(props: Props) {
-  const { papers, total, loading, error, sort, onSort, offset, pageSize, onOffset, query, onQuery, onOpen, onInspect, inspectedId, onCloseInspect, onImport, onImportBibliography, onImported, onZotero, onToggleFavorite, onTrash, onRestore, onPurge, onExport, onCopyCitation, onBulkExport, onEdit, onOrganize, onSynthesize, onAgent, onShortNote, onRefreshCitations, onTag, onCycleStatus, onMarkMany, onTranslateMany, onTrashMany, onRestoreMany, onPurgeMany, onEmptyTrash, trashed, importing, importProgress } = props;
+  const { papers, total, loading, error, sort, onSort, offset, pageSize, onOffset, query, onQuery, onOpen, onInspect, inspectedId, onCloseInspect, onImport, onImportBibliography, onImported, onZotero, onToggleFavorite, onTrash, onRestore, onPurge, onExport, onCopyCitation, onBulkExport, onEdit, onOrganize, onSynthesize, onAgent, onAutoTag, onAutoTagMany, onShortNote, onRefreshCitations, onTag, onCycleStatus, onMarkMany, onTranslateMany, onTrashMany, onRestoreMany, onPurgeMany, onEmptyTrash, trashed, importing, importProgress } = props;
   const { filterKind, onFilter, appInfo, onConfigureApiKey, jobProgress } = props;
   const resultQuery = props.resultQuery ?? query;
   /** PAD-02: browser/LAN/unpaired clients must not offer the desktop-only picker. */
@@ -305,7 +307,7 @@ export default function Library(props: Props) {
 
   const tableActions: PaperTableActions = {
     onOpen, onInspect: onInspect ?? (() => undefined), onToggleFavorite, onOrganize, onTag, onEdit, onTrash, onRestore, onPurge, onExport, onCopyCitation, onCycleStatus,
-    onTranslateQuick: props.onTranslateQuick, onExportTranslated: props.onExportTranslated, onReveal: props.onReveal,
+    onTranslateQuick: props.onTranslateQuick, onExportTranslated: props.onExportTranslated, onReveal: props.onReveal, onAutoTag,
   };
   const menuActions: PaperMenuActions = {
     onInspect, onOpen, onEdit, onOrganize, onExport, onCopyCitation, onTrash, onRestore, onPurge,
@@ -348,7 +350,7 @@ export default function Library(props: Props) {
         </div>
         <div className="search-box">
           <Search size={16} className="search-icon" />
-          <input ref={search} className="search" aria-label="论文搜索" placeholder="搜索标题、作者、DOI、速记、标签或正文…" value={query} onChange={(event) => onQuery(event.target.value)} />
+          <input ref={search} className="search" aria-label="论文搜索" placeholder="搜索全文、标题、作者、DOI、笔记…（支持 tag: / is:）" value={query} onChange={(event) => onQuery(event.target.value)} />
           {query && <button className="icon-btn clear-search" aria-label="清除搜索" onClick={() => onQuery("")}><X size={14} /></button>}
         </div>
         <select aria-label="论文排序" value={sort} onChange={(event) => onSort(event.target.value as PaperSort)} className="select compact">
@@ -515,6 +517,7 @@ export default function Library(props: Props) {
                         <span className="citation-count" title={paper.citation_count == null ? "尚未获取引用量" : `${paper.citation_source || ""} · ${paper.citation_updated_at ? new Date(paper.citation_updated_at).toLocaleString() : ""}`}>{paper.citation_count == null ? "引用量未知" : `引用 ${paper.citation_count.toLocaleString()}`}{paper.citation_source && <small>{paper.citation_source}</small>}</span>
                         {!paper.deleted && <div className="row-actions">
                           <button className="btn tiny" disabled={!onOrganize} onClick={() => onOrganize?.([paper.id])}>分类 / 标签</button>
+                          {onAutoTag && <button className="btn tiny" onClick={() => onAutoTag(paper)}>AI 标签</button>}
                           <button className="btn tiny" disabled={!onShortNote} onClick={() => { setQuick({ id: paper.id, text: paper.short_note || "", updatedAt: paper.updated_at }); setNoteError(""); }}>速记</button>
                           <button className="btn tiny ghost" disabled={refreshing || !onRefreshCitations} onClick={() => void refresh([paper.id], true)}>刷新引用量</button>
                         </div>}
@@ -542,6 +545,7 @@ export default function Library(props: Props) {
             {/* Batch G5: four高频 primary actions keep the floating bar one line tall. */}
             <button className="btn tiny primary" disabled={!onTranslateMany} onClick={() => onTranslateMany?.([...selected])}>批量翻译</button>
             <button className="btn tiny" disabled={!onOrganize} onClick={() => onOrganize?.([...selected])}>分类 / 标签</button>
+            {onAutoTagMany && <button className="btn tiny" onClick={() => onAutoTagMany([...selected])}>AI 全文打标签</button>}
             <button ref={statusButton} className="btn tiny icon-text" disabled={!onMarkMany} aria-haspopup="menu" aria-expanded={!!statusMenu} onClick={() => setStatusMenu(statusMenu ? null : anchorOf(statusButton.current))}>标记状态<ChevronDown size={12} /></button>
             <button className="btn tiny danger" disabled={!onTrashMany} onClick={() => onTrashMany?.([...selected])}><Trash2 size={13} />移到回收站</button>
             <button ref={moreButton} className="btn tiny icon-text" aria-label="更多批量操作" aria-haspopup="menu" aria-expanded={!!batchMore} title="更多批量操作" onClick={() => setBatchMore(batchMore ? null : anchorOf(moreButton.current))}>⋯ 更多</button>

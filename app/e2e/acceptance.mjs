@@ -13,9 +13,19 @@ await fs.mkdir(output,{recursive:true});
 const temp=await fs.mkdtemp(path.join(os.tmpdir(),'moonlight-desktop-audit-'));
 const report={scope:'Real Electron/main/preload/Rust/file:// PDF.js; isolated library; OS file chooser, AI model and translation executable mocked; no model-quality claim',steps:[],page_errors:[]};
 const model=http.createServer(async(req,res)=>{
-  for await(const chunk of req){};
-  res.writeHead(200,{'Content-Type':'application/json'});
-  res.end(JSON.stringify({choices:[{message:{content:'本地模拟回答，依据原文片段 [1]。\n\n| 平台 | 带宽 |\n|---|---|\n| DGX H100 | 900 GB/s |\n\n公式：$E=mc^2$'}}]}));
+  let body='';for await(const chunk of req){body+=chunk;}
+  await fs.appendFile('/tmp/moonlight-model-debug.log',`${req.url} ${body.slice(0,300)}\n`);
+  const longTranslation=['本地模拟回答，依据真实 PDF 选段生成的长译文。','该段内容用于验证长文本在选段翻译面板中可以纵向滚动，且不会把布局撑出视口。',...Array.from({length:36},(_,index)=>`第 ${index+1} 行：pipeline parallelism 的调度会影响通信量、流水线气泡大小与激活内存占用。`)].join('\n');
+  const isTranslation=/翻译|translate/i.test(body);
+  const content=isTranslation ? longTranslation+'\n\n| 平台 | 带宽 |\n|---|---|\n| DGX H100 | 900 GB/s |\n\n公式：$E=mc^2$' : '本地模拟回答，依据原文片段 [1]。\n\n| 平台 | 带宽 |\n|---|---|\n| DGX H100 | 900 GB/s |\n\n公式：$E=mc^2$';
+  if(/text\/event-stream/i.test(req.headers.accept||'')) {
+    res.writeHead(200,{'Content-Type':'text/event-stream'});
+    res.write(`data: ${JSON.stringify({choices:[{delta:{content}}]})}\n\n`);
+    res.end('data: [DONE]\n\n');
+  } else {
+    res.writeHead(200,{'Content-Type':'application/json'});
+    res.end(JSON.stringify({choices:[{message:{content}}]}));
+  }
 });
 await new Promise(resolve=>model.listen(0,'127.0.0.1',resolve));
 const fake=path.join(temp,'fake-babeldoc');
@@ -40,7 +50,8 @@ try{
   await step('actual_desktop_startup',async()=>{await launch();assert.match(page.url(),/^file:/);return {url_scheme:'file',version:await app.evaluate(({app})=>app.getVersion()),user_data_isolated:(await app.evaluate(({app})=>app.getPath('userData'))).startsWith(temp)};});
   await app.evaluate(({dialog},file)=>{dialog.showOpenDialog=async()=>({canceled:false,filePaths:[file]});},path.join(root,'corpus/raw/attn.pdf'));
   await step('import_via_ui_and_native_ipc',async()=>{
-    await page.getByRole('button',{name:'导入 PDF',exact:true}).first().click();
+    await page.getByRole('button',{name:'导入论文',exact:true}).first().click();
+    await page.getByText('导入本地 PDF',{exact:true}).click();
     await page.locator('.paper-row').waitFor();
     const result=await page.evaluate(()=>window.moonlight.call('list_papers_page',{}));
     assert.equal(result.total,1);return {papers:result.total};
@@ -59,7 +70,7 @@ try{
     await page.getByText('目录已保存',{exact:true}).waitFor();
     const child=await page.getByLabel('编辑目录').inputValue();
     assert.notEqual(child,parent);
-    await page.getByRole('button',{name:'关闭',exact:true}).click();
+    await page.getByRole('button',{name:'关闭目录管理',exact:true}).click();
     await page.getByLabel('选择当前页论文').check();
     await page.getByRole('button',{name:'分类 / 标签',exact:true}).click();
     await page.getByLabel('添加到目录').selectOption(child);
@@ -73,6 +84,11 @@ try{
     await page.getByRole('button',{name:'全部论文',exact:true}).click();
   });
   await step('inline_note_search_column_preferences_and_resize',async()=>{
+    // The compact overview preset hides specialist columns by default. Turn
+    // the real short-note column on before exercising inline editing.
+    await page.getByRole('button',{name:'显示列',exact:true}).click();
+    await page.getByRole('checkbox',{name:'一句话速记',exact:true}).check();
+    await page.getByRole('button',{name:'显示列',exact:true}).click();
     await page.getByRole('button',{name:'＋ 添加速记',exact:true}).click();
     await page.getByRole('textbox',{name:/一句话速记/}).fill('验收速记：Transformer 注意力机制');
     await page.getByRole('button',{name:'保存速记',exact:true}).click();
@@ -84,7 +100,7 @@ try{
     await page.getByRole('textbox',{name:'论文搜索',exact:true}).fill('');
     await page.locator('.paper-row').waitFor();
     await page.getByRole('button',{name:'显示列',exact:true}).click();
-    await page.locator('.table-column-settings').getByLabel('目录',{exact:true}).check();
+    await page.locator('.column-menu').getByLabel('目录',{exact:true}).check();
     await page.getByRole('columnheader',{name:/目录/}).waitFor();
     const handle=page.getByRole('separator',{name:'调整标题列宽',exact:true});
     const box=await handle.boundingBox();
@@ -99,21 +115,23 @@ try{
   });
   await step('translation_settings_entry_and_url_validation',async()=>{
     await page.getByRole('button',{name:'设置与状态',exact:true}).click();
-    await page.getByRole('heading',{name:'翻译 API 与 PDF 引擎',exact:true}).waitFor();
+    await page.getByRole('button',{name:'模型与 API（DeepSeek）',exact:true}).click();
+    await page.getByRole('heading',{name:'模型与 API（DeepSeek）',exact:true}).waitFor();
     assert.equal(await page.getByLabel('翻译 API Key',{exact:true}).inputValue(),'');
     await page.getByLabel('翻译 API 地址',{exact:true}).fill('http://user:password@127.0.0.1/v1');
     await page.getByRole('button',{name:'保存翻译配置',exact:true}).click();
     await page.locator('.translation-settings [role="alert"]').filter({hasText:'不能含账号'}).waitFor();
-    await page.getByRole('button',{name:'关闭',exact:true}).click();
+    await page.getByRole('button',{name:'关闭设置',exact:true}).click();
   });
   await step('pdf_render_through_file_protocol_and_ipc',async()=>{
-    await page.locator('.paper-title').click();
+    await page.locator('.paper-title').dblclick();
     await page.locator('.pane-source [data-page="1"] canvas[data-rendered="true"]').waitFor({timeout:30000});
     return {canvases:await page.locator('canvas').count()};
   });
   await step('real_offline_ocr_selectable_layer_and_context',async()=>{
-    await page.getByRole('button',{name:'OCR 当前页',exact:true}).click();
-    await page.getByText('解析完成；空白页或无法识别的页面可能没有正文',{exact:true}).waitFor({timeout:150000});
+    await page.getByRole('button',{name:'更多工具',exact:true}).click();
+    await page.getByRole('button',{name:'强制 OCR 当前页',exact:true}).click();
+    await page.getByText(/第 \d+ 页 OCR 已完成/).waitFor({timeout:150000});
     const result=await page.evaluate(async id=>{
       const p=await window.moonlight.call('get_paper',{paper_id:id});
       return window.moonlight.call('blocks',{paper_id:id,version_id:p.versions.find(v=>v.kind==='source').id,page:0});
@@ -123,6 +141,11 @@ try{
     return {blocks:result.length,characters:result.reduce((n,b)=>n+b.text.length,0)};
   });
   await step('selection_highlight_persistence',async()=>{
+    const selectionToolbarToggle=page.getByRole('button',{name:'选区工具栏',exact:true});
+    if(await selectionToolbarToggle.isVisible().catch(()=>false)) {
+      const pressed=await selectionToolbarToggle.getAttribute('aria-pressed');
+      if(pressed!=='true') await selectionToolbarToggle.click();
+    }
     await page.locator('.pane-source .textLayer span').first().evaluate(span=>{
       const range=document.createRange();range.selectNodeContents(span);
       const selection=window.getSelection();selection.removeAllRanges();selection.addRange(range);
@@ -131,14 +154,77 @@ try{
     await page.getByRole('button',{name:'黄色高亮',exact:true}).click();
     await page.waitForFunction(async id=>(await window.moonlight.call('list_annotations',{paper_id:id})).length===1,pid);
   });
+  await step('real_large_selection_translation_scroll',async()=>{
+    // Select a genuinely long passage from the rendered PDF text layer. This
+    // crosses many text spans on the same page instead of injecting a fake
+    // string into a textbox, then starts the exact user workflow action.
+    const selected=await page.locator('.pane-source .textLayer span').evaluateAll((spans)=>{
+      const usable=spans.filter((span)=> (span.textContent||'').trim().length>0);
+      if(usable.length<8) return false;
+      const range=document.createRange();
+      range.setStart(usable[0].firstChild || usable[0],0);
+      const end=usable[Math.min(usable.length-1,Math.max(7,usable.length-3))];
+      range.setEnd(end.lastChild || end,end.textContent?.length || 0);
+      const selection=window.getSelection();selection?.removeAllRanges();selection?.addRange(range);
+      usable[0].closest('.pane-scroll')?.dispatchEvent(new MouseEvent('mouseup',{bubbles:true}));
+      return (selection?.toString().length || 0)>120;
+    });
+    assert.equal(selected,true,'the real PDF fixture should expose a long selectable passage');
+    await page.getByRole('button',{name:'在侧栏翻译选段',exact:true}).click();
+    await page.locator('.selection-translation').waitFor();
+    await page.locator('.selection-translation-answer').waitFor();
+    const metrics=await page.locator('.selection-translation-result').evaluate((node)=>({
+      clientHeight:node.clientHeight,scrollHeight:node.scrollHeight,scrollWidth:node.scrollWidth,clientWidth:node.clientWidth,
+    }));
+    assert(metrics.scrollHeight>metrics.clientHeight,'long translation must create a vertical scroll area');
+    assert(metrics.scrollWidth<=metrics.clientWidth+1,'long translation must wrap without horizontal overflow');
+    await page.locator('.selection-translation-result').evaluate((node)=>{node.scrollTop=node.scrollHeight;});
+    const bottom=await page.locator('.selection-translation-result').evaluate((node)=>node.scrollTop+node.clientHeight>=node.scrollHeight-2);
+    assert.equal(bottom,true,'the result panel must be scrollable to its last line');
+    return metrics;
+  });
+  await step('left_alt_append_selection_across_paragraphs',async()=>{
+    await page.getByRole('button',{name:'关闭选段翻译',exact:true}).click();
+    const autoTranslateToggle=page.getByRole('button',{name:'划词即译',exact:true});
+    if(await autoTranslateToggle.isVisible().catch(()=>false) && await autoTranslateToggle.getAttribute('aria-pressed')==='true') {
+      await autoTranslateToggle.click();
+    }
+    const selectRange=(from,to,altKey=false)=>page.locator('.pane-source .textLayer span').evaluateAll((spans,{from,to,altKey})=>{
+      const usable=spans.filter((span)=> (span.textContent||'').trim().length>0);
+      if(usable.length<Math.max(to+1,8)) return false;
+      const start=usable[from],end=usable[to];const range=document.createRange();
+      range.setStart(start.firstChild||start,0);range.setEnd(end.lastChild||end,end.textContent?.length||0);
+      const selection=window.getSelection();selection?.removeAllRanges();selection?.addRange(range);
+      usable[0].closest('.pane-scroll')?.dispatchEvent(new MouseEvent('mouseup',{bubbles:true,altKey}));
+      return (selection?.toString().trim().length||0)>20;
+    },{from,to,altKey});
+    assert.equal(await selectRange(0,2),true);
+    await page.locator('.selection-toolbar').waitFor();
+    await page.keyboard.down('Alt');
+    await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keydown',{key:'Alt',location:1,bubbles:true})));
+    assert.equal(await selectRange(4,6,true),true);
+    // PdfPane coalesces native selectionchange events for 280 ms. Keep the
+    // physical left Alt held while that debounce publishes the second range.
+    await page.waitForTimeout(500);
+    await page.keyboard.up('Alt');
+    await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keyup',{key:'Alt',location:1,bubbles:true})));
+    await page.getByRole('group',{name:'合并选段操作'}).waitFor();
+    assert(await page.getByRole('button',{name:'翻译合并选段',exact:true}).isVisible());
+    await page.getByRole('button',{name:'翻译合并选段',exact:true}).click();
+    await page.locator('.selection-translation').waitFor();
+    return {combined:true};
+  });
   await step('ai_rpc_and_source_navigation_mock_model',async()=>{
+    if(await page.getByRole('button',{name:'关闭选段翻译',exact:true}).isVisible().catch(()=>false)) {
+      await page.getByRole('button',{name:'关闭选段翻译',exact:true}).click();
+    }
     await page.getByRole('button',{name:'阅读助手',exact:true}).click();
     await page.getByRole('button',{name:'总结本页',exact:true}).click();
-    await page.locator('.ai-answer').waitFor();
-    assert.match(await page.locator('.answer-text').textContent(),/本地模拟回答/);
-    await page.locator('.answer-text table').waitFor();
-    await page.locator('.answer-text .katex').first().waitFor();
-    await page.getByTitle('跳转到原文').first().click();
+    await page.locator('.bubble.assistant').waitFor();
+    assert.match(await page.locator('.bubble.assistant .markdown-answer').textContent(),/本地模拟回答/);
+    await page.locator('.bubble.assistant .markdown-answer table').waitFor();
+    await page.locator('.bubble.assistant .markdown-answer .katex').first().waitFor();
+    await page.locator('.citation-pill').first().click();
     await page.locator('.evidence-focus').first().waitFor();
   });
   await step('translation_job_and_dual_pdf_mock_engine',async()=>{
@@ -153,7 +239,7 @@ try{
     await page.locator('.paper-row').waitFor();
     const prefs=await page.evaluate(()=>JSON.parse(localStorage.getItem('moonlight-library-columns-v1')));
     assert.equal(prefs.visibility.categories,true);assert(prefs.sizing.title>350);
-    await page.locator('.paper-title').click();
+    await page.locator('.paper-title').dblclick();
     await page.locator('.pane-source canvas[data-rendered="true"]').first().waitFor({timeout:30000});
     const data=await page.evaluate(async id=>({paper:await window.moonlight.call('get_paper',{paper_id:id}),annotations:await window.moonlight.call('list_annotations',{paper_id:id})}),pid);
     assert.equal(data.annotations.length,1);assert.equal(data.paper.versions.length,2);
@@ -163,16 +249,16 @@ try{
     return {versions:data.paper.versions.length,annotations:data.annotations.length};
   });
   await step('trash_restore_via_ui',async()=>{
-    await page.getByRole('button',{name:'← 论文库',exact:true}).click();
-    await page.getByRole('button',{name:'⋯',exact:true}).click();
+    await page.getByRole('button',{name:'返回论文库',exact:true}).click();
+    await page.getByRole('button',{name:/更多操作/}).first().click();
     await page.getByRole('button',{name:'移到回收站',exact:true}).click();
     await page.getByRole('button',{name:'回收站',exact:true}).click();
     await page.locator('.paper-row.deleted').waitFor();
     // The row menu can survive a filter change. Do not toggle an already
     // open menu closed and mistake that harness error for a product failure.
     if(!await page.getByRole('button',{name:'恢复',exact:true}).isVisible())
-      await page.getByRole('button',{name:'⋯',exact:true}).click();
-    await page.getByRole('button',{name:'恢复',exact:true}).click();
+      await page.getByRole('button',{name:/更多操作/}).first().click();
+    await page.getByRole('button',{name:'恢复论文',exact:true}).click();
     assert.equal((await page.evaluate(id=>window.moonlight.call('get_paper',{paper_id:id}),pid)).deleted,false);
   });
   await step('image_only_pdf_automatic_ocr_fallback',async()=>{
@@ -184,11 +270,13 @@ doc.set_metadata({'title':'Image only acceptance scan'});doc.save(sys.argv[2],de
 assert not doc[0].get_text().strip()`,path.join(root,'corpus/raw/attn.pdf'),scan]);
     await page.getByRole('button',{name:'全部论文',exact:true}).click();
     await app.evaluate(({dialog},file)=>{dialog.showOpenDialog=async()=>({canceled:false,filePaths:[file]});},scan);
-    await page.getByRole('button',{name:'导入 PDF',exact:true}).first().click();
-    await page.locator('.paper-title').filter({hasText:'Image only acceptance scan'}).click();
+    await page.getByRole('button',{name:'导入论文',exact:true}).first().click();
+    await page.getByText('导入本地 PDF',{exact:true}).click();
+    await page.locator('.paper-title').filter({hasText:'Image only acceptance scan'}).dblclick();
     await page.locator('.pane-source canvas[data-rendered="true"]').first().waitFor();
-    await page.getByRole('button',{name:'解析当前页',exact:true}).click();
-    await page.getByText('解析完成；空白页或无法识别的页面可能没有正文',{exact:true}).waitFor({timeout:150000});
+    await page.getByRole('button',{name:'更多工具',exact:true}).click();
+    await page.getByRole('button',{name:'强制 OCR 当前页',exact:true}).click();
+    await page.getByText(/第 \d+ 页 OCR 已完成/).waitFor({timeout:150000});
     await page.locator('.textLayer span[data-ocr="true"]').first().waitFor();
     const data=await page.evaluate(async()=>{
       const papers=await window.moonlight.call('list_papers');

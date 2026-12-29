@@ -30,6 +30,32 @@ env:
   PYTHONIOENCODING: utf-8
 
 jobs:
+  checks:
+    name: Rust and frontend checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core -> target
+      - name: Install frontend dependencies
+        run: npm ci --prefix app
+      - name: Run Rust tests
+        run: cargo test --manifest-path core/Cargo.toml --locked
+      - name: Run frontend and Node tests
+        run: npm test --prefix app
+      - name: Build frontend
+        run: npm run build --prefix app
+
   windows:
     name: Windows x64 portable ZIP
     runs-on: windows-2025

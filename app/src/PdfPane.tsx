@@ -344,7 +344,10 @@ export type TextReference = {
 
 const REFERENCE_LABEL_PATTERN =
   /\b(Fig(?:ure)?\.?|Tab(?:le)?\.?|Eq(?:uation)?\.?|Sec(?:tion)?\.?|Alg(?:orithm)?\.?)\s*(\(?\s*\d+(?:\.\d+)*\s*\)?)(?![a-z0-9])/gi;
-const REFERENCE_CITATION_PATTERN = /\[(\d{1,3}(?:\s*[–—-]\s*\d{1,3})?(?:\s*,\s*\d{1,3}(?:\s*[–—-]\s*\d{1,3})?)*)\]/g;
+// PDF text layers often put the opening bracket, number and closing bracket
+// in separate spans. `textLineAt` joins those spans with spaces, so accept
+// `[ 13 ]` as well as the usual `[13]` spelling.
+const REFERENCE_CITATION_PATTERN = /\[\s*(\d{1,3}(?:\s*[–—-]\s*\d{1,3})?(?:\s*,\s*\d{1,3}(?:\s*[–—-]\s*\d{1,3})?)*)\s*\]/g;
 const INTERVAL_BEFORE = /(?:\b(?:interval|range|tuple|vector|pair|array|segment|between|within|samples?|taken|spanning|covers?)\b|(?:∈|∉|⊂|⊆))\s*(?:of\s+)?$/i;
 const INTERVAL_AFTER = /^\s*(?:seconds?|secs?|ms|milliseconds?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?|years?|mm|cm|km|kg|mg|degrees?|units?|apart|interval|range|percent|%)\b/i;
 
@@ -1385,12 +1388,17 @@ export default function PdfPane(props: Props) {
   const referenceAt = (event: React.MouseEvent) => {
     if (!latest.current.onTextReference || event.button !== 0 || event.altKey) return null;
     const target = event.target as HTMLElement | null;
-    if (!target || target.closest("a,button,.pdf-link,.highlight")) return null;
+    if (!target) return null;
     if (!target.closest(".page-holder")) return null;
     const doc = window.document as Document & {
       caretRangeFromPoint?: (x: number, y: number) => Range | null;
       caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null;
+      elementsFromPoint?: (x: number, y: number) => Element[];
     };
+    const underSpan = doc.elementsFromPoint?.(event.clientX, event.clientY)
+      .map((element) => element.closest<HTMLElement>(".textLayer span"))
+      .find((span): span is HTMLElement => !!span) ?? null;
+    if (target.closest("a,button,.pdf-link,.highlight") && !underSpan) return null;
     let caret: { node: Node; offset: number } | null = null;
     if (typeof doc.caretRangeFromPoint === "function") {
       const range = doc.caretRangeFromPoint(event.clientX, event.clientY);
@@ -1401,7 +1409,7 @@ export default function PdfPane(props: Props) {
     }
     const elementOf = (node: Node | null) => node ? (node.nodeType === Node.ELEMENT_NODE ? node as HTMLElement : node.parentElement) : null;
     const caretSpan = elementOf(caret?.node ?? null)?.closest<HTMLElement>(".textLayer span") ?? null;
-    const span = caretSpan ?? target.closest<HTMLElement>(".textLayer span");
+    const span = caretSpan ?? target.closest<HTMLElement>(".textLayer span") ?? underSpan;
     if (!span) return null;
     // A caret can snap to the nearest glyph; reject clicks that land in the
     // page margin instead of on the text box itself.
@@ -1413,6 +1421,17 @@ export default function PdfPane(props: Props) {
     }
     const line = textLineAt(span, caret);
     if (!line) return null;
+    // In Chromium's PDF text layer a citation may be emitted as three spans
+    // (`[`, `13`, `]`). A caret can land in the middle span while the joined
+    // line still has a browser-specific offset. Resolve that exact numeric
+    // span directly before applying the caret precision guard.
+    const ownText = (span.textContent || "").replace(/\s+/g, "").trim();
+    const previous = span.previousElementSibling as HTMLElement | null;
+    const previousText = (previous?.textContent || "").replace(/\s+/g, "").trim();
+    if (/^\d{1,3}$/.test(ownText) && previous && previousText.endsWith("[")) {
+      const own = matchTextReference(`[${ownText}]`);
+      if (own) return { reference: own, anchor: { x: event.clientX, y: event.clientY } };
+    }
     const match = matchTextReference(line.text, line.offset);
     if (!match) return null;
     // With a real caret only accept the reference right under the pointer:
@@ -1640,7 +1659,12 @@ export default function PdfPane(props: Props) {
     };
   });
   useEffect(() => {
-    const setAlt = (event: KeyboardEvent) => { if (event.key === "Alt") altSelect.current = event.type === "keydown"; };
+    const setAlt = (event: KeyboardEvent) => {
+      // location=1 is the physical left Alt key. Some WebViews report 0 for
+      // both Alt keys, so keep that value compatible while explicitly ignoring
+      // a known right-Alt location=2.
+      if (event.key === "Alt" && event.location !== 2) altSelect.current = event.type === "keydown";
+    };
     const clearAlt = () => { altSelect.current = false; };
     window.addEventListener("keydown", setAlt);
     window.addEventListener("keyup", setAlt);
@@ -1718,11 +1742,18 @@ export default function PdfPane(props: Props) {
     if (!rects.length) return;
     const page = Number(startHolder.dataset.page);
     const endPage = Number(endHolder.dataset.page);
-    // Cross-page selection: keep the first/last page fragments (adjacent pages).
-    // Middle pages of a >2-page drag are intentionally ignored rather than
-    // silently producing an annotation that no longer matches the quote.
-    const extraSlices = endHolder !== startHolder && Math.abs(endPage - page) === 1
-      ? (() => { const endRects = rectsFor(endHolder); return endRects.length ? [{ page: endPage, rects: endRects }] : undefined; })()
+    // Keep every rendered page fragment in a long drag.  The old two-page
+    // special case silently dropped the middle of a cross-page selection,
+    // which made Alt-assisted translation and annotation lose real text.
+    const lowPage = Math.min(page, endPage);
+    const highPage = Math.max(page, endPage);
+    const extraSlices = endHolder !== startHolder
+      ? Array.from(scroll.current.querySelectorAll<HTMLElement>(".page-holder"))
+        .map((holder) => ({ holder, page: Number(holder.dataset.page) }))
+        .filter((entry) => Number.isFinite(entry.page) && entry.page >= lowPage && entry.page <= highPage && entry.holder !== startHolder)
+        .sort((left, right) => left.page - right.page)
+        .map((entry) => ({ page: entry.page, rects: rectsFor(entry.holder) }))
+        .filter((entry) => entry.rects.length > 0)
       : undefined;
     // Both the mouse and the selectionchange paths can report the same range;
     // emit once so the toolbar does not flicker or re-anchor.
@@ -1749,6 +1780,10 @@ export default function PdfPane(props: Props) {
   return <div className={`pane pane-${side}`}>
     <div className={`pane-scroll ${hand ? "grab" : ""} ${panning ? "grabbing" : ""}${props.areaMode ? " area-mode" : ""}`} ref={scroll} onScroll={handleScroll}
       onMouseUp={(event) => { if (hand) return; const altHeld = event.altKey || altSelect.current; handleSelection(altHeld); if (event.altKey) return; if (handleTextReference(event)) return; handleParagraphUp(event); }}
+      // WebViews can deliver the final click without a usable caret range on
+      // split PDF text spans. Keep mouse-up as the primary path and retry the
+      // same conservative resolver on click as a browser-compatible fallback.
+      onClick={(event) => { if (hand || event.altKey) return; handleTextReference(event); }}
       onMouseMove={handleParagraphHover}
       onMouseLeave={() => { window.clearTimeout(hoverTimer.current); latest.current.onParagraphPoint?.(null, "hover"); }}
       onPointerEnter={() => { hover.current = true; }} onPointerLeave={() => { hover.current = false; }}

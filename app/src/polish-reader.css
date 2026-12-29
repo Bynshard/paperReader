@@ -2,6 +2,39 @@
    Batch G6/G7 — reader workspace polish
    ============================================================ */
 
+/* Keep the reader chrome compact on tablet-sized CSS viewports. The previous
+   flex layout gave every toolbar zone a full row, so the PDF and side panel
+   started below a tall stack of pills. */
+@media (max-width: 1050px) {
+  .reader-head.head-3 {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "left right" "center center";
+    align-items: center; gap: 5px 8px; padding: 6px 8px;
+  }
+  .reader-head.head-3 .head-zone { flex: initial; min-width: 0; }
+  .reader-head.head-3 .head-left { grid-area: left; flex-wrap: nowrap; overflow: hidden; }
+  .reader-head.head-3 .head-center { grid-area: center; justify-self: stretch; overflow-x: auto; scrollbar-width: none; }
+  .reader-head.head-3 .head-center::-webkit-scrollbar,
+  .reader-head.head-3 .head-right::-webkit-scrollbar { display: none; }
+  .reader-head.head-3 .head-right {
+    grid-area: right; justify-content: flex-end; flex-wrap: nowrap;
+    overflow-x: auto; scrollbar-width: none; max-width: 52vw;
+  }
+  .reader-head.head-3 .reader-title { flex: 1 1 auto; order: 0; min-width: 4rem; max-width: 34vw; }
+  .reader-head.head-3 .head-left .select.compact { max-width: 7rem; }
+  .reader-head.head-3 .head-right .reader-extra-tool { display: none; }
+  .reader-head.head-3 .head-right .translate-wrap,
+  .reader-head.head-3 .head-right .more-tools { display: inline-flex; }
+  .reader-head.head-3 .head-center .zoom-group { flex-shrink: 0; }
+  .reader-head.head-3 .head-center .mode-switch { flex-shrink: 0; }
+}
+
+@media (max-width: 720px) {
+  .reader-head.head-3 .head-right { max-width: 42vw; }
+  .reader-head.head-3 .head-left .select.compact { display: none; }
+  .reader-head.head-3 .fit-width-btn span { display: none; }
+}
+
 /* Collapsible digest: one compact bar when a chat history exists. */
 .paper-digest { max-height: none; }
 .paper-digest-head { display: flex; align-items: center; gap: 8px; }

@@ -61,6 +61,11 @@ describe('reader regression',()=>{
     expect(within(panel).getByText('A second cited paper').closest('li')?.classList.contains('on')).toBe(true);
     expect(pane.goTo).not.toHaveBeenCalled();
     expect(pane.renderRegion).not.toHaveBeenCalled();
+    fireEvent.click(within(panel).getAllByRole('button', { name: '翻译引用' })[0]);
+    await waitFor(() => expect(mocks.translateText).toHaveBeenCalledWith('The cited paper', expect.any(String)));
+    expect(await within(panel).findByText('译文内容')).toBeTruthy();
+    fireEvent.click(within(panel).getByRole('button', { name: /The cited paper/ }));
+    expect(pane.goTo).toHaveBeenCalledWith(8, 0, undefined);
   });
 
   it('opens a captured paper’s web sources from the reader without a PDF and from its metadata editor',async()=>{

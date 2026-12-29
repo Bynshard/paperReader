@@ -406,7 +406,7 @@ enum Executor {
 fn executor_for(method: &str) -> Option<Executor> {
     match method {
         // 网络往返为主、不写本地库（`explain` 只把问答结果追加进 chats）。
-        "explain" | "translate_text" | "ai_digest" | "claim_verify" | "organize_plan" | "synthesis_matrix" | "translation_probe" | "refresh_citations"
+        "explain" | "translate_text" | "ai_digest" | "ai_tag_paper" | "claim_verify" | "organize_plan" | "synthesis_matrix" | "translation_probe" | "refresh_citations"
         | "refresh_metadata" | "check_babeldoc" | "fetch_models" => Some(Executor::Network),
         // 会批量写库或搬运大文件的本地重任务，必须串行。
         "import_pdfs" | "import_pdf_with_metadata" | "capture_web" | "zotero_import" | "zotero_api_import" | "export" | "export_annotated_pdf"
@@ -714,6 +714,7 @@ fn dispatch(lib: &Arc<Library>, method: &str, params: &Value) -> Result<Value> {
         "ai_prepare" => ai::prepare(lib, params),
         "ai_preview" => ai::preview(lib, params),
         "ai_digest" => ai::digest(lib, params),
+        "ai_tag_paper" => ai::tag_paper(lib, params),
         "claim_verify" => ai::claim_verify(lib, params),
         "organize_plan" => agent_plan::organize_plan(lib, params),
         "synthesis_matrix" => synthesis::matrix(lib, params),

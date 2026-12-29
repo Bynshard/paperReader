@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { flexRender, getCoreRowModel, useReactTable, type ColumnDef, type VisibilityState, type ColumnSizingState } from "@tanstack/react-table";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { BookOpen, MoreHorizontal, RefreshCw, Star } from "lucide-react";
+import { BookOpen, MoreHorizontal, RefreshCw, Sparkles, Star } from "lucide-react";
 import FloatingLayer from "./FloatingLayer";
 import { useConfirm } from "./ConfirmDialog";
 import { PaperMenuItems, type CitationFormat, type PaperMenuActions } from "./PaperMenu";
@@ -33,6 +33,8 @@ export type PaperTableActions = {
   onTranslateQuick?: (paper: PaperSummary) => void;
   onExportTranslated?: (paper: PaperSummary) => void;
   onReveal?: (paper: PaperSummary) => void;
+  /** Read the indexed source end to end and append AI-generated taxonomy tags. */
+  onAutoTag?: (paper: PaperSummary) => void;
 };
 
 type Props = PaperTableActions & {
@@ -198,9 +200,10 @@ export default function PaperTable(props: Props) {
       },
     },
     {
-      id: "actions", header: "操作", size: 88, minSize: 84, maxSize: 180, enableHiding: false, enableResizing: false,
+      id: "actions", header: "操作", size: 116, minSize: 108, maxSize: 190, enableHiding: false, enableResizing: false,
       cell: ({ row }) => { const paper = row.original; return <div className="table-actions">
         <button className="icon-btn" aria-label={`阅读 ${paper.title}`} title="打开阅读器" onClick={(event) => { event.stopPropagation(); latest.current.onOpen(paper); }}><BookOpen size={16} /></button>
+        {latest.current.onAutoTag && <button className="icon-btn" aria-label={`AI 生成标签 ${paper.title}`} title="AI 读完整篇论文并生成标签" disabled={paper.deleted} onClick={(event) => { event.stopPropagation(); latest.current.onAutoTag?.(paper); }}><Sparkles size={15} /></button>}
         <button className="icon-btn" aria-label={`更多操作 ${paper.title}`} title="更多操作" aria-haspopup="menu" onClick={(event) => { event.stopPropagation(); menuTrigger.current = event.currentTarget; const rect = event.currentTarget.getBoundingClientRect(); setMenu((open) => open?.paper.id === paper.id ? null : { paper, x: rect.left + rect.width / 2, y: rect.bottom }); }}><MoreHorizontal size={17} /></button>
       </div>; },
     },

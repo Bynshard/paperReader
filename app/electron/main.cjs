@@ -47,7 +47,7 @@ let restartTimer;
 let retries = 0;
 const approvedBabeldoc = new Set();
 const rendererMethods = new Set([
-  'add_annotation', 'add_category', 'ai_clear', 'ai_delete', 'ai_digest', 'ai_history', 'ai_prepare',
+  'add_annotation', 'add_category', 'ai_clear', 'ai_delete', 'ai_digest', 'ai_history', 'ai_prepare', 'ai_tag_paper',
   'append_note', 'blocks', 'bulk_assign', 'bulk_purge', 'bulk_restore', 'bulk_set_status',
   'bulk_trash', 'bulk_unassign', 'cancel_job', 'claim_verify', 'delete_annotation',
   'document_text_status', 'empty_trash', 'explain', 'export', 'folder_delete',

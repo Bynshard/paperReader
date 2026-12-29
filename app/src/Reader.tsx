@@ -45,6 +45,8 @@ type Props = {
   active?: boolean;
   /** Jumps straight into Settings (translation engine / AI assistant) from a first-run hint. */
   onOpenSettings?: (tab: "translation" | "ai") => void;
+  /** Reads the indexed source end to end and appends AI-generated taxonomy tags. */
+  onAutoTag?: (paper: Paper) => void;
   desktopActions?: boolean;
   /** Test/dev hook: show the indexing capsule immediately without pinning from menu. */
   showIndex?: boolean;
@@ -360,10 +362,19 @@ export type ReferenceEntry = {
   number: string;
   text: string;
   page: number;
+  fraction?: number;
+  pageHeight?: number;
+  bbox?: number[];
   x?: number;
   y?: number;
   destinations?: string[];
   url?: string;
+};
+
+type BibliographyTranslation = {
+  loading: boolean;
+  text: string;
+  error: string;
 };
 
 type SelectionTranslationState = {
@@ -408,7 +419,7 @@ function selectionTranslationError(error: unknown): string {
   return text || "翻译失败";
 }
 
-export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav, initialPage, initialSearch, initialVersionId, jumpId, active = true, onOpenSettings, registerNoteFlush, desktopActions = true, showIndex = false }: Props) {
+export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav, initialPage, initialSearch, initialVersionId, jumpId, active = true, onOpenSettings, onAutoTag, registerNoteFlush, desktopActions = true, showIndex = false }: Props) {
   const askConfirm = useConfirm();
   const sourceVersions = useMemo(() => paper.versions.filter((version) => version.kind === "source")
     .sort((a, b) => Number(!!a.historical) - Number(!!b.historical) || a.created_at - b.created_at || a.id.localeCompare(b.id)), [paper.versions]);
@@ -599,12 +610,14 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const selectionRef = useRef<Selection | null>(null); selectionRef.current = selection;
   const [combinedSelection, setCombinedSelection] = useState<CombinedSelectionState | null>(null);
   const combinedSelectionRef = useRef<CombinedSelectionState | null>(null); combinedSelectionRef.current = combinedSelection;
+  const altSelectionActive = useRef(false);
   const [selectionTranslation, setSelectionTranslation] = useState<SelectionTranslationState | null>(null);
   const selectionTranslationRef = useRef<SelectionTranslationState | null>(null); selectionTranslationRef.current = selectionTranslation;
   const [annotationError, setAnnotationError] = useState("");
   const [clipboardFallback, setClipboardFallback] = useState<string | null>(null);
   const clipboardFallbackRef = useRef<HTMLTextAreaElement | null>(null);
   const [bibliography, setBibliography] = useState<{ rows: ReferenceEntry[]; active: string[]; side: "source" | "translated" } | null>(null);
+  const [bibliographyTranslations, setBibliographyTranslations] = useState<Record<string, BibliographyTranslation>>({});
   const annotationSavingRef = useRef(false);
   const annotationTokenRef = useRef(0);
   const previewRequestRef = useRef(0);
@@ -1370,6 +1383,10 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const clearSelectionTranslation = () => {
     const current = selectionTranslationRef.current;
     if (current?.requestId && current.loading) void api.aiAction("cancel", { request_id: current.requestId }).catch(() => undefined);
+    // Closing the side panel must also release the browser's native range.
+    // Otherwise the next click on a citation can still look like an active
+    // text selection and the PDF pane deliberately skips reference handling.
+    try { window.getSelection()?.removeAllRanges(); } catch { /* selection may be unavailable in a webview */ }
     selectionTranslationRef.current = null;
     setSelectionTranslation(null);
     setSelection(null);
@@ -1391,36 +1408,40 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     if (!selected) return;
     chooseActive(side);
     if (options?.append && options?.altHeld) {
+      altSelectionActive.current = true;
       const part = normalizeSelectedText(selected.quote);
       const existing = combinedSelectionRef.current;
       const prior = existing ?? (selectionRef.current ? { ...selectionRef.current } : null);
-      if (!prior) {
+      // The first Alt range seeds an append session. The native range itself
+      // remains intact, while later Alt ranges are merged as separate parts,
+      // matching Zotero's “add another passage” workflow.
+      if (prior) {
+        const baseParts = existing?.parts?.length ? existing.parts : [normalizeSelectedText(prior.quote)];
+        const parts = [...baseParts, part];
+        const extraSlices = [...(prior.extraSlices ?? [])];
+        const existingSlice = extraSlices.findIndex((slice) => slice.page === selected.page);
+        if (existingSlice >= 0) {
+          extraSlices[existingSlice] = {
+            page: selected.page,
+            rects: [...extraSlices[existingSlice].rects, ...selected.rects],
+          };
+        } else {
+          extraSlices.push({ page: selected.page, rects: selected.rects });
+        }
         const combined: CombinedSelectionState = {
-          ...selected, side, quote: part, parts: [part], copyText: part,
+          ...prior,
+          side: prior.side ?? side,
+          quote: parts.join(" "),
+          parts,
+          copyText: parts.join("\n"),
+          ...(extraSlices.length ? { extraSlices } : {}),
         };
         combinedSelectionRef.current = combined;
         setCombinedSelection(combined);
         return;
       }
-      const baseParts = existing?.parts?.length ? existing.parts : [normalizeSelectedText(prior.quote)];
-      const parts = [...baseParts, part];
-      const extraSlices = [...(prior.extraSlices ?? [])];
-      const existingSlice = extraSlices.findIndex((slice) => slice.page === selected.page);
-      if (existingSlice >= 0) {
-        extraSlices[existingSlice] = {
-          page: selected.page,
-          rects: [...extraSlices[existingSlice].rects, ...selected.rects],
-        };
-      } else {
-        extraSlices.push({ page: selected.page, rects: selected.rects });
-      }
       const combined: CombinedSelectionState = {
-        ...prior,
-        side: prior.side ?? side,
-        quote: parts.join(" "),
-        parts,
-        copyText: parts.join("\n"),
-        ...(extraSlices.length ? { extraSlices } : {}),
+        ...selected, side, quote: part, parts: [part], copyText: part,
       };
       combinedSelectionRef.current = combined;
       setCombinedSelection(combined);
@@ -1485,6 +1506,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   useEffect(() => {
     const finishAltSelection = (event: KeyboardEvent) => {
       if (event.key !== "Alt") return;
+      altSelectionActive.current = false;
       const combined = combinedSelectionRef.current;
       if (!combined) return;
       const parts = combined.parts?.length ? combined.parts : [normalizeSelectedText(combined.quote)];
@@ -2122,6 +2144,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   useEffect(() => {
     if (!selection) { autoTranslatedSelectionKeyRef.current = ""; return; }
     if (!autoTranslateSelection || selection.area) return;
+    if (altSelectionActive.current) return;
     const text = normalizeSelectedText(selection.quote);
     if (text.length < 2 || text.length > 1800) return;
     const key = `${selection.side}:${selection.page}:${JSON.stringify(selection.rects)}:${text}`;
@@ -2167,6 +2190,9 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         id: String((row as { id?: unknown }).id ?? `${row.page}:${row.number || row.text.slice(0, 24)}:${index}`),
         number: String(row.number ?? ""),
         text: String(row.text ?? ""),
+        fraction: Number.isFinite(Number((row as { fraction?: unknown }).fraction)) ? Number((row as { fraction?: unknown }).fraction) : undefined,
+        pageHeight: Number.isFinite(Number((row as { pageHeight?: unknown }).pageHeight)) ? Number((row as { pageHeight?: unknown }).pageHeight) : undefined,
+        bbox: Array.isArray((row as { bbox?: unknown }).bbox) ? (row as { bbox: number[] }).bbox : undefined,
       }));
     } catch { return []; }
   };
@@ -2183,20 +2209,79 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const openBibliographyForReference = async (reference: TextReference, side: "source" | "translated"): Promise<boolean> => {
     if (reference.kind !== "citation") return false;
     const rows = await loadReferenceEntries(side);
-    if (!rows.length) return false;
     const numbers = new Set(referenceNumbers(reference));
     const matches = rows.filter((row) => numbers.has(String(row.number ?? "").trim()) || (reference.queries ?? []).some((query) => query === `[${row.number}]`));
-    if (!matches.length) return false;
+    if (!matches.length) {
+      // Some PDFs expose a perfectly usable text layer but omit the
+      // bibliography's heading/line geometry. Fall back to the indexed blocks
+      // so a citation still opens the same side panel instead of silently
+      // degrading to a generic page preview.
+      const fallback: ReferenceEntry[] = [];
+      const pane = side === "translated" ? transApi.current : sourceApi.current;
+      const pageCache = new Map<number, Block[]>();
+      for (const number of numbers) {
+        let blocks: Block[] = [];
+        try { blocks = await api.searchBlocks(paper.id, `[${number}]`, 30, source?.versionId ?? initialSourceId, true); } catch { blocks = []; }
+        let block = pickReferenceBlock({ ...reference, number }, blocks, source?.pages ?? 0);
+        if (!block && pane?.parsePage) {
+          const totalPages = side === "translated" ? translated?.pages ?? 0 : source?.pages ?? 0;
+          for (let pageNumber = totalPages; pageNumber >= 1 && !block; pageNumber -= 1) {
+            let pageBlocks = pageCache.get(pageNumber) ?? [];
+            if (!pageCache.has(pageNumber)) {
+              try {
+                const parsed = await pane.parsePage(pageNumber) as unknown as Block[];
+                pageBlocks = parsed.map((entry) => ({ ...entry, page: pageNumber - 1 }));
+              } catch { pageBlocks = []; }
+              pageCache.set(pageNumber, pageBlocks);
+            }
+            block = pickReferenceBlock({ ...reference, number }, pageBlocks, totalPages);
+            if (!block && totalPages > 0 && pageNumber >= Math.ceil(totalPages * 0.6)) {
+              block = pageBlocks.find((entry) => new RegExp(`\\[\\s*${number}\\s*\\]`).test(String(entry.text ?? ""))) ?? null;
+            }
+          }
+        }
+        if (!block) continue;
+        const page = Math.max(1, Number(block.page) + 1);
+        const size = sourceApi.current?.pageSize?.(page) ?? { w: 612, h: 792 };
+        const top = Number(block.bbox?.[1]);
+        const bottom = Number(block.bbox?.[3]);
+        const fraction = Number.isFinite(top) && Number.isFinite(bottom) && size.h > 0
+          ? Math.max(0, Math.min(1, (top + bottom) / 2 / size.h)) : 0;
+        fallback.push({ id: `fallback:${number}`, number, text: String(block.text ?? "").trim(), page, fraction, bbox: block.bbox });
+      }
+      if (!fallback.length) return false;
+      setBibliographyTranslations({});
+      setBibliography({ rows: fallback, active: [fallback[0]!.id], side: "source" });
+      return true;
+    }
+    setBibliographyTranslations({});
     setBibliography({ rows, active: [matches[matches.length - 1].id], side });
     return true;
   };
   const handleInternalLink = async (side: "source" | "translated", page: number, fraction: number, anchor?: { x: number; y: number }, info?: { page?: number; fraction?: number; name?: string }) => {
-    if (info && typeof info.name === "string" && info.name) {
+    if (info) {
       const rows = await loadReferenceEntries(side);
-      const match = rows.find((row) => Array.isArray(row.destinations) && row.destinations.includes(info.name!));
+      const match = rows.find((row) => typeof info.name === "string" && info.name
+        ? Array.isArray(row.destinations) && row.destinations.includes(info.name)
+        : row.page === page && Math.abs(referenceFraction(row) - fraction) <= 0.05);
       if (match) {
+        setBibliographyTranslations({});
         setBibliography({ rows, active: [match.id], side });
         return;
+      }
+      // PDF link annotations often cover the visible `[13]` text. Their
+      // destination name is then the only click target, and publishers use
+      // names such as `cite13`, `ref:13`, or `bib_13` instead of exposing a
+      // separate text-layer event.
+      const citationNumber = typeof info.name === "string"
+        ? info.name.match(/(?:cite|citation|ref|reference|bibr|bib)[^0-9]{0,4}(\d{1,3})/i)?.[1]
+        : undefined;
+      if (citationNumber) {
+        const reference: TextReference = {
+          kind: "citation", label: `[${citationNumber}]`, number: citationNumber,
+          queries: [`[${citationNumber}]`], text: `[${citationNumber}]`, index: 0, length: citationNumber.length + 2,
+        };
+        if (await openBibliographyForReference(reference, side)) return;
       }
     }
     await openInternalPreview(page, fraction, anchor, side);
@@ -2208,7 +2293,25 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
    * the existing smart preview + pin portal.
    */
   const openTextReference = async (reference: TextReference, anchor?: { x: number; y: number }, side: "source" | "translated" = "source") => {
-    if (reference.kind === "citation" && await openBibliographyForReference(reference, side)) return;
+    if (reference.kind === "citation") {
+      // Open the side panel immediately. Bibliography extraction can scan a
+      // long PDF and must not make a citation click appear to do nothing.
+      const numbers = referenceNumbers(reference);
+      const placeholderRows: ReferenceEntry[] = numbers.map((number) => ({
+        id: `pending:${side}:${number}`, number, text: `引用 [${number}] · 正在获取完整条目…`, page: 1, fraction: 0,
+      }));
+      if (placeholderRows.length) {
+        setBibliographyTranslations({});
+        setBibliography({ rows: placeholderRows, active: [placeholderRows[0]!.id], side });
+      }
+      void openBibliographyForReference(reference, side).then((resolved) => {
+        if (resolved) return;
+        setBibliography((current) => current && current.rows.every((row) => row.id.startsWith("pending:"))
+          ? { ...current, rows: current.rows.map((row) => ({ ...row, text: `引用 [${row.number}] · 未找到完整参考文献条目` })) }
+          : current);
+      });
+      return;
+    }
     let block: Block | null = null;
     for (const query of reference.queries) {
       let rows: Block[] = [];
@@ -2232,6 +2335,56 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     const translatedPage = side === "translated" ? toTranslatedPage(pageOne) : null;
     const target: "source" | "translated" = side === "translated" && translatedPage != null ? "translated" : "source";
     await openInternalPreview(target === "translated" ? translatedPage! : pageOne, fraction, anchor, target);
+  };
+  const referenceFraction = (row: ReferenceEntry): number => {
+    if (Number.isFinite(row.fraction)) return Math.max(0, Math.min(1, Number(row.fraction)));
+    if (Number.isFinite(row.y) && Number.isFinite(row.pageHeight) && Number(row.pageHeight) > 0) {
+      return Math.max(0, Math.min(1, Number(row.y) / Number(row.pageHeight)));
+    }
+    return 0;
+  };
+  const jumpToBibliographyRow = (row: ReferenceEntry) => {
+    if (!bibliography) return;
+    const fraction = referenceFraction(row);
+    if (bibliography.side === "source") {
+      jumpTo(Math.max(1, Number(row.page) || 1), fraction);
+      chooseActive("source");
+      return;
+    }
+    const translatedPage = Math.max(1, Number(row.page) || 1);
+    const sourcePage = sourcePageForTranslated(pageMapRef.current, translatedPage - 1) + 1;
+    remember(sourcePage, fraction);
+    chooseActive("translated");
+    if (mode !== "translated" && mode !== "dual") setMode("translated");
+    transApi.current?.goTo(translatedPage, fraction);
+    if (mode === "dual" && syncLock) sourceApi.current?.goTo(sourcePage, fraction);
+  };
+  const translateBibliographyRow = async (row: ReferenceEntry) => {
+    const text = row.text.trim();
+    if (!text) return;
+    const requestId = newRequestId();
+    setBibliographyTranslations((current) => ({ ...current, [row.id]: { loading: true, text: "", error: "" } }));
+    try {
+      const result = await api.translateText(text, requestId);
+      const answer = String(result?.text ?? "").trim();
+      setBibliographyTranslations((current) => ({
+        ...current,
+        [row.id]: { loading: false, text: answer, error: answer ? "" : "未能翻译这条引用" },
+      }));
+    } catch (error) {
+      setBibliographyTranslations((current) => ({
+        ...current,
+        [row.id]: { loading: false, text: "", error: selectionTranslationError(error) },
+      }));
+    }
+  };
+  const copyBibliographyRow = async (row: ReferenceEntry) => {
+    try {
+      await writeClipboard(row.text);
+      onToast("引用已复制");
+    } catch {
+      onToast("复制引用失败");
+    }
   };
   const pinPreview = () => {
     if (!preview?.src) return;
@@ -2913,16 +3066,34 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         {active && bibliography && (
           <aside className="bibliography-panel" role="region" aria-label="参考文献">
             <header className="bibliography-head">
-              <strong>参考文献</strong>
+              <div>
+                <strong>参考文献</strong>
+                <span className="bibliography-side-label">{bibliography.side === "translated" ? "译文" : "原文"}</span>
+              </div>
               <button type="button" className="icon-btn" aria-label="关闭参考文献" onClick={() => setBibliography(null)}><X size={13} /></button>
             </header>
-            <ol>
-              {bibliography.rows.map((row) => (
-                <li key={row.id} className={bibliography.active.includes(row.id) ? "on" : ""}>
-                  {row.number && <span className="bibliography-number">[{row.number}]</span>}
-                  <span className="bibliography-text">{row.text}</span>
-                </li>
-              ))}
+            <p className="bibliography-hint">点击条目跳到参考文献原文，或复制、翻译这条引用。</p>
+            <ol className="bibliography-list">
+              {bibliography.rows.map((row) => {
+                const translation = bibliographyTranslations[row.id];
+                return (
+                  <li key={row.id} className={bibliography.active.includes(row.id) ? "on" : ""}>
+                    <button type="button" className="bibliography-row" onClick={() => jumpToBibliographyRow(row)}>
+                      {row.number && <span className="bibliography-number">[{row.number}]</span>}
+                      <span className="bibliography-text">{row.text}</span>
+                    </button>
+                    <div className="bibliography-actions">
+                      <button type="button" className="btn tiny" onClick={(event) => { event.stopPropagation(); void copyBibliographyRow(row); }}>复制引用</button>
+                      <button type="button" className="btn tiny" disabled={translation?.loading} onClick={(event) => { event.stopPropagation(); void translateBibliographyRow(row); }}>
+                        {translation?.loading ? "翻译中…" : translation?.text ? "重新翻译" : "翻译引用"}
+                      </button>
+                      {row.url && /^https?:\/\//i.test(row.url) && <a className="bibliography-link" href={row.url} target="_blank" rel="noreferrer" onClick={(event) => event.stopPropagation()}>打开来源</a>}
+                    </div>
+                    {translation?.error && <p className="bibliography-translation-error" role="alert">{translation.error}</p>}
+                    {translation?.text && <p className="bibliography-translation"><span>译文</span>{translation.text}</p>}
+                  </li>
+                );
+              })}
             </ol>
           </aside>
         )}
@@ -3166,6 +3337,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
                 <div className="ai-quick">
                   <button className={aiBusy ? "chip-action disabled" : "chip-action"} onClick={() => void ask("summary")} disabled={aiBusy}><FileText size={14} />总结本页</button>
                   <button className="chip-action" disabled={aiBusy} onClick={() => void ask("ask", "提炼这篇论文的核心贡献与创新点。")}><Lightbulb size={14} />提炼核心贡献</button>
+                  {onAutoTag && <button className="chip-action" disabled={aiBusy} onClick={() => onAutoTag(paper)}><Sparkles size={14} />AI 读全文打标签</button>}
                   <button ref={contextButton} className="icon-btn" aria-label="上下文设置" aria-expanded={!!contextAnchor} onClick={() => contextAnchor ? setContextAnchor(null) : contextAnchorOf()}><MoreHorizontal size={16} /></button>
                   <button className="icon-btn" aria-label="清空本篇对话" title="清空本篇对话" disabled={!aiHistory.length || aiBusy} onClick={() => void clearChat()}><Trash2 size={15} /></button>
                 </div>

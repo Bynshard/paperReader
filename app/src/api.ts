@@ -492,6 +492,9 @@ export const api = {
   /** Generate (or read the cached) one-page structured digest. */
   aiDigest: (paper_id: string, version_id?: string, force = false) =>
     bridge().call("ai_digest", { paper_id, version_id, force }, 300000) as Promise<{ markdown: string; generated_at: number; model?: string | null; version_id?: string | null }>,
+  /** Read the indexed source attachment end to end and persist concise AI tags. */
+  aiTagPaper: (paper_id: string, version_id?: string) =>
+    bridge().call("ai_tag_paper", { paper_id, version_id }, 600000) as Promise<{ tags: string[]; characters: number; chunks: number; version_id?: string }>,
   translateText: (text: string, requestId?: string) => bridge().call("translate_text", { text, ...(requestId ? { request_id: requestId } : {}) }, 300000) as Promise<{ text: string }>,
   zoteroProbe: (dataDir?:string) => bridge().call("zotero_probe", {data_dir:dataDir}, 60000) as Promise<any>,
   zoteroFiles: (id:string) => bridge().call("zotero_files", {paper_id:id}) as Promise<ImportedAttachment[]>,

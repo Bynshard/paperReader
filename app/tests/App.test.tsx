@@ -54,8 +54,12 @@ describe('library asynchronous requests',()=>{
     await screen.findByText('Research');
     fireEvent.click(screen.getByLabelText(/Research/));
     fireEvent.change(screen.getByLabelText('外链附件基础目录'),{target:{value:'/papers'}});
+    const pageReadsBeforeImport=mocks.paperPage.mock.calls.length;
+    const taxonomyReadsBeforeImport=mocks.taxonomy.mock.calls.length;
     fireEvent.click(screen.getByText('开始导入'));
     await waitFor(()=>expect(mocks.zoteroImport).toHaveBeenCalledWith({data_dir:'/custom/Zotero',collections:['1:COLL0001'],copy_attachments:true,linked_base_dir:'/papers'}));
+    await waitFor(()=>expect(mocks.paperPage.mock.calls.length).toBeGreaterThan(pageReadsBeforeImport));
+    await waitFor(()=>expect(mocks.taxonomy.mock.calls.length).toBeGreaterThan(taxonomyReadsBeforeImport));
     await screen.findByText(/需指定外链基础目录/);
     fireEvent.click(screen.getByText('保存完整迁移报告'));
     expect(mocks.saveText).toHaveBeenCalledWith('zotero-migration-report.json',expect.stringContaining('missing_attachments'));
@@ -76,6 +80,13 @@ describe('library asynchronous requests',()=>{
     // Batch G5 added a 星标 quick-filter pill, so scope the sidebar click.
     fireEvent.click(within(screen.getByRole('complementary',{name:'论文库导航'})).getByText('星标'));
     await waitFor(()=>expect(mocks.paperPage).toHaveBeenCalledWith(expect.objectContaining({favorite:true,limit:100,offset:0})));
+  });
+  it('parses search operators while preserving the remaining full-text query', async () => {
+    mocks.paperPage.mockResolvedValue({items:[paper('A')],total:1,offset:0,limit:100});
+    mount();
+    const input = await screen.findByRole('textbox', { name: '论文搜索' });
+    fireEvent.change(input, { target: { value: 'tag:MoE is:unread memory' } });
+    await waitFor(() => expect(mocks.paperPage).toHaveBeenCalledWith(expect.objectContaining({ query: 'memory', tag: 'MoE', status: 'unread', limit: 100, offset: 0 })));
   });
   it('opens the most recently selected paper when detail requests resolve out of order',async()=>{
     const first=deferred<any>(),second=deferred<any>();
