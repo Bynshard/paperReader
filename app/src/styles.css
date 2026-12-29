@@ -146,6 +146,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 /* ---------- library ---------- */
 .library { padding: 18px 22px 12px; overflow: hidden; height: 100%; display: flex; flex-direction: column; min-height: 0; min-width: 0; flex: 1; position: relative; }
 .library-head { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+.library-nav-toggle { display: none; flex: 0 0 auto; }
 .library-heading { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .library-heading h1 { font-size: 19px; margin: 0; letter-spacing: 0.01em; font-weight: 650; white-space: nowrap; }
 .count-badge { font-size: 11.5px; color: var(--muted); background: #ecebe5; border-radius: 999px; padding: 2px 8px; font-variant-numeric: tabular-nums; }
@@ -268,6 +269,10 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .table-title-cell .paper-title:hover { color: var(--accent); }
 .table-title-cell .paper-title.unread { font-weight: 650; }
 .table-authors { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
+.table-short-note-inline { display: block; width: 100%; margin-top: 6px; padding: 3px 7px; border-left: 3px solid var(--accent-line); border-radius: 3px; color: var(--muted); background: rgba(37, 99, 83, 0.04); text-align: left; font-size: 11.5px; line-height: 1.4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.table-short-note-inline:hover { color: var(--accent); background: var(--accent-soft); }
+.table-short-note-inline.filled { color: var(--ink); }
+.table-short-note-inline:disabled { opacity: 0.55; cursor: not-allowed; }
 .table-match, .card-match { display: flex; align-items: baseline; gap: 6px; margin-top: 3px; font-size: 10.8px; color: #5d5a52; min-width: 0; }
 .table-match { max-width: 100%; }
 .table-match mark, .card-match mark { background: rgba(247, 206, 75, 0.55); color: inherit; padding: 0 1px; border-radius: 2px; }
@@ -491,11 +496,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   padding: 7px 9px; border: 1px solid var(--accent-line); border-radius: 12px;
   background: rgba(255, 255, 255, 0.98); box-shadow: var(--shadow-lg);
 }
-.bibliography-panel {
-  position: absolute; z-index: 88; top: 54px; right: 0; bottom: 0;
-  width: min(520px, 92vw); display: flex; flex-direction: column; min-height: 0;
-  background: var(--panel); border-left: 1px solid var(--line); box-shadow: var(--shadow-lg);
-}
+.bibliography-sidebar { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; background: var(--panel); }
 .bibliography-head {
   display: flex; align-items: center; gap: 10px; padding: 12px 14px;
   border-bottom: 1px solid var(--line); flex: 0 0 auto;
@@ -519,6 +520,13 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .bibliography-translation { margin: 8px 0 0; padding: 8px 9px; border-radius: 7px; background: var(--bg); color: var(--ink); font-size: 12px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
 .bibliography-translation span { display: block; margin-bottom: 2px; color: var(--accent); font-size: 10.5px; font-weight: 700; }
 .bibliography-translation-error { margin: 7px 0 0; color: var(--danger); font-size: 11.5px; line-height: 1.5; }
+.bibliography-metadata { margin-top: 10px; padding: 10px 10px 11px; border-top: 1px solid var(--line); background: color-mix(in srgb, var(--panel) 86%, var(--accent-soft)); border-radius: 8px; }
+.bibliography-metadata h3 { margin: 0 0 5px; font-size: 13px; line-height: 1.45; }
+.bibliography-metadata-meta { margin: 0 0 9px; color: var(--muted); font-size: 11px; line-height: 1.5; }
+.bibliography-abstract-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--accent); font-size: 10.5px; font-weight: 700; }
+.bibliography-abstract { margin: 4px 0 0; color: var(--ink); font-size: 12px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
+.bibliography-metadata-status { margin: 8px 0 0; color: var(--muted); font-size: 11.5px; line-height: 1.5; }
+.bibliography-metadata-error { display: flex; align-items: center; gap: 8px; margin: 8px 0 0; color: var(--danger); font-size: 11.5px; line-height: 1.5; }
 .notes { flex: 1; overflow: auto; padding: 14px; }
 .hint { line-height: 1.7; font-size: 12px; }
 .note-item { border-bottom: 1px solid var(--line); padding: 11px 2px; }
@@ -552,7 +560,7 @@ button.note-comment.empty { color: var(--muted); border: 1px dashed var(--line);
 .note-editor:focus { outline: 2px solid var(--accent-line); border-color: var(--accent); }
 .note-conflict pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 12rem; overflow: auto; }
 @media (max-width: 720px) {
-  .bibliography-panel { top: 96px; width: min(100vw, 520px); }
+  .bibliography-sidebar { border-radius: 16px 16px 0 0; }
 }
 
 /* selection + annotation popovers */
@@ -756,6 +764,13 @@ button.note-comment.empty { color: var(--muted); border: 1px dashed var(--line);
 .zotero-collection:hover { background: #f5f3ee; }
 .zotero-collection span:nth-of-type(2) { margin-left: auto; white-space: nowrap; }
 .taxonomy-list { overflow: auto; position: relative; contain: strict; }
+.folder-tree-actions { height: 30px; display: flex; align-items: center; justify-content: space-between; padding: 0 2px 0 8px; box-sizing: border-box; border-bottom: 1px solid var(--line); }
+.folder-tree-actions > span:last-child { display: inline-flex; align-items: center; gap: 2px; }
+.folder-tree-actions .icon-btn { width: 24px; height: 24px; color: var(--muted); }
+.folder-tree-actions .icon-btn:hover { background: var(--accent-soft); color: var(--accent); }
+.folder-tree-actions.category-drop-root { color: var(--accent); background: var(--accent-soft); }
+.folder-tree[role="tree"] .folder-row[draggable="true"] { cursor: grab; }
+.folder-tree[role="tree"] .folder-row[draggable="true"]:active { cursor: grabbing; }
 .cloud-sync { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 8px; }
 .cloud-sync label { display: flex; flex-direction: column; gap: 4px; margin: 10px 0; font-size: 12.5px; }
 .cloud-sync .sync-check { flex-direction: row; align-items: center; }
@@ -770,6 +785,9 @@ button.note-comment.empty { color: var(--muted); border: 1px dashed var(--line);
 .folder-toggle { width: 24px; flex-shrink: 0; padding: 0; display: grid; place-items: center; color: var(--muted); }
 .folder-name { flex: 1; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 4px; font-size: 12.5px; }
 .folder-count { margin-left: 3px; margin-right: 2px; }
+.taxonomy-list .nav-item { min-width: 0; }
+.taxonomy-list .nav-label { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.taxonomy-list .nav-count { flex: 0 0 auto; margin-left: 6px; }
 .tag-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
 .drop-target { outline: 2px dashed var(--accent); outline-offset: -2px; background: var(--accent-soft); }
 .taxonomy-editor { display: flex; flex-direction: column; gap: 6px; padding: 4px 7px 6px; min-width: 190px; }
@@ -991,8 +1009,16 @@ button.note-comment.empty { color: var(--muted); border: 1px dashed var(--line);
   .find-bar input { width: 100%; }
   .selection-toolbar { max-width: calc(100vw - 16px); }
 
-  /* Keep the library usable when the drawer is closed on a portrait tablet. */
-  .app:not(.is-reading) .sidebar { width: 196px; flex: 0 0 196px; }
+  /* The library navigation becomes a drawer so the paper table retains a
+     useful width for row actions and drag-and-drop on narrow screens. */
+  .app:not(.is-reading) .sidebar {
+    position: fixed; inset: 0 auto 0 0; z-index: 90;
+    width: min(320px, 88vw); flex: 0 0 auto;
+    transform: translateX(-100%); transition: transform 0.16s ease;
+    box-shadow: var(--shadow-lg);
+  }
+  .app:not(.is-reading) .sidebar.open { transform: none; }
+  .app:not(.is-reading) .library-nav-toggle { display: inline-grid; place-items: center; }
   .app:not(.is-reading) .brand-sub { display: none; }
 }
 

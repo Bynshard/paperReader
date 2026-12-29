@@ -55,7 +55,7 @@ const rendererMethods = new Set([
   'list_duplicates', 'list_glossary', 'list_jobs', 'list_papers', 'list_papers_page',
   'list_taxonomy', 'merge_papers', 'organize_plan', 'purge_paper', 'refresh_citations',
   'refresh_metadata', 'restore_paper', 'save_category', 'save_glossary', 'save_paper',
-  'search_blocks', 'set_blocks', 'set_categories', 'set_reading_position', 'set_short_note',
+  'search_blocks', 'resolve_reference', 'set_blocks', 'set_categories', 'set_reading_position', 'set_short_note',
   'set_tags', 'start_translate', 'sync_cancel', 'sync_conflicts', 'sync_resolve',
   'sync_start', 'sync_status', 'sync_test', 'synthesis_matrix', 'tag_delete', 'tag_rename',
   'tag_set_color', 'translate_text', 'trash_paper', 'update_annotation', 'update_paper',

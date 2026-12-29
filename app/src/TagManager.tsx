@@ -8,7 +8,7 @@ import type { Tag as TagType } from "./types";
 const SWATCHES = ["#256353", "#8158a0", "#366ca0", "#97601f", "#9a4d63", "#4d6b34", "#a63b32", "#6b7076"];
 
 /** Rename, recolor and delete tags without touching the papers themselves. */
-export default function TagManager({ tags, onChanged, onClose }: { tags: TagType[]; onChanged: () => Promise<void>; onClose: () => void }) {
+export default function TagManager({ tags, onChanged, onClose, onSelectTag }: { tags: TagType[]; onChanged: () => Promise<void>; onClose: () => void; onSelectTag?: (name: string) => void }) {
   const askConfirm = useConfirm();
   const [filter, setFilter] = useState("");
   const [selected, setSelected] = useState<string>("");
@@ -55,11 +55,28 @@ export default function TagManager({ tags, onChanged, onClose }: { tags: TagType
       }, "标签已删除");
     });
   };
+  const removeAll = () => {
+    if (!tags.length) return;
+    void askConfirm({
+      title: `删除全部 ${tags.length} 个标签？`,
+      description: "只会解除所有论文与标签的关联，不会删除论文。这个操作不可撤销。",
+      confirmLabel: "删除全部标签",
+      danger: true,
+    }).then((ok) => {
+      if (!ok) return;
+      void run(async () => {
+        for (const tag of tags) await api.tagDelete(tag.id);
+        setSelected("");
+        return `已删除 ${tags.length} 个标签`;
+      }, "标签已删除");
+    });
+  };
 
   return <ModalBackdrop onClose={onClose} busy={busy}>
     <section className="modal tag-manager" onClick={(event) => event.stopPropagation()} aria-label="管理标签">
       <header className="modal-head">
-        <div><h2>管理标签</h2><p className="muted small">重命名、改色或删除标签；删除只解除论文关联。</p></div>
+        <div><h2>管理标签</h2><p className="muted small">重命名、改色、索引论文或删除标签；删除只解除论文关联。</p></div>
+        <button className="btn tiny danger" disabled={!!busy || tags.length === 0} onClick={removeAll}><Trash2 size={13} />全部删除</button>
         <button className="icon-btn" aria-label="关闭标签管理" disabled={!!busy} onClick={onClose}>×</button>
       </header>
       <div className="tag-manager-body">
@@ -85,6 +102,7 @@ export default function TagManager({ tags, onChanged, onClose }: { tags: TagType
             <p className="muted small">颜色会显示在论文标签胶囊上，保存后立即生效。</p>
             <div className="row-actions">
               <button className="btn primary" disabled={busy} onClick={save}>保存标签</button>
+              {onSelectTag && <button className="btn" disabled={busy} onClick={() => { onSelectTag(current.name); onClose(); }}>查看该标签论文</button>}
               <button className="btn danger" disabled={busy} onClick={remove}><Trash2 size={13} />删除标签</button>
             </div>
           </>}

@@ -79,6 +79,18 @@ export type Block = {
   text: string;
 };
 
+/** Metadata resolved for a bibliography entry without creating a library item. */
+export type ReferenceMetadata = {
+  source?: string | null;
+  title?: string | null;
+  authors?: string | null;
+  year?: string | null;
+  venue?: string | null;
+  doi?: string | null;
+  arxiv?: string | null;
+  abstract?: string | null;
+};
+
 export type PaperSummary = Omit<Paper, "versions" | "abstract" | "notes"> & {
   has_translation: boolean;
   /** 0-based page of the last reading position (Schema v3 `papers.last_read_page`). */

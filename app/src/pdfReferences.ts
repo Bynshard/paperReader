@@ -376,9 +376,20 @@ function buildRowsFromLines(
   anchors: DestinationAnchor[],
   numbered: boolean,
 ): RowDraft[] {
+  const splitNumberedLine = (line: RawLine): RawLine[] => {
+    if (!numbered) return [line];
+    const matches = [...line.text.matchAll(/(?:^|\s)\[(\d{1,4})\]\s*/g)];
+    if (matches.length < 2 || (matches[0]?.index ?? 0) > 0) return [line];
+    return matches.map((match, index) => {
+      const markerEnd = (match.index ?? 0) + match[0].length;
+      const nextStart = index + 1 < matches.length ? matches[index + 1]!.index ?? line.text.length : line.text.length;
+      return { ...line, text: `[${match[1]}] ${line.text.slice(markerEnd, nextStart).trim()}`, order: line.order * 100 + index };
+    }).filter((part) => part.text.length > 0);
+  };
+  const lines = numbered ? orderedLines.flatMap(splitNumberedLine) : orderedLines;
   const isAnchorStart = (line: RawLine) => anchors.some((anchor) => anchorMatchesLine(anchor, line));
   const starts: RawLine[] = [];
-  for (const line of orderedLines) {
+  for (const line of lines) {
     if (numbered) {
       if (extractReferenceNumber(line)) starts.push(line);
     } else if (looksLikeAuthorYearStart(line) || isAnchorStart(line)) {
@@ -389,7 +400,7 @@ function buildRowsFromLines(
   const startSet = new Set(starts.map((line) => `${line.page}:${line.order}`));
   const rows: RowDraft[] = [];
   let current: RowDraft | null = null;
-  for (const line of orderedLines) {
+  for (const line of lines) {
     const key = `${line.page}:${line.order}`;
     if (startSet.has(key)) {
       const numberedInfo = numbered ? extractReferenceNumber(line) : null;

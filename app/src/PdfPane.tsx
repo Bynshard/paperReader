@@ -1453,10 +1453,13 @@ export default function PdfPane(props: Props) {
     refPress.current = null;
     const moved = pressed ? Math.hypot(event.clientX - pressed.x, event.clientY - pressed.y) : 0;
     if (refDragged.current || moved > 6) { refDragged.current = false; return false; }
-    const selection = window.getSelection();
-    if (selection && !selection.isCollapsed && selection.toString().trim()) return false;
     const found = referenceAt(event);
     if (!found) return false;
+    const selection = window.getSelection();
+    // A previous text selection can remain active while the user clicks a
+    // citation. Citations take priority so the reference panel is reachable
+    // without first closing the selection-translation sidebar.
+    if (selection && !selection.isCollapsed && selection.toString().trim() && found.reference.kind !== "citation") return false;
     latest.current.onTextReference?.(found.reference, found.anchor);
     return true;
   };

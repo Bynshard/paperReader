@@ -821,7 +821,7 @@ export default function App() {
           </button>
         </div>
       </aside>
-      {reading && navOpen && <div className="drawer-backdrop" onClick={() => setNavOpen(false)} />}
+      {navOpen && <div className="drawer-backdrop" onClick={() => setNavOpen(false)} />}
 
       <main className="main">
         {tabs.length > 0 && (
@@ -861,6 +861,7 @@ export default function App() {
                 onExportTranslated={(paper) => void exportTranslated(paper)}
                 onReveal={desktopClient ? (paper) => void revealPaper(paper) : undefined}
                 onOpen={open} onInspect={inspectPaper} inspectedId={inspect?.summary.id}
+                onToggleNav={() => setNavOpen((value) => !value)}
                 onCloseInspect={() => { void closeInspector(); }}
                 onImport={doImport} onImportBibliography={importBibliography} onZotero={openZotero}
                 onToggleFavorite={toggleFavorite} onTrash={trash} onRestore={restore} onPurge={localImport ? purge : undefined}
@@ -909,7 +910,7 @@ export default function App() {
         onOpenSettings={(tab) => { setShowTasks(false); openSettings(tab); }}
         onPickBabeldoc={() => { setShowTasks(false); openSettings("translation"); }} />}
       {showFolders && <FolderManager items={taxonomy.categories} onChanged={reload} onClose={() => setShowFolders(false)} />}
-      {showTags && <TagManager tags={taxonomy.tags} onChanged={reload} onClose={() => setShowTags(false)} />}
+      {showTags && <TagManager tags={taxonomy.tags} onChanged={reload} onClose={() => setShowTags(false)} onSelectTag={(name) => { setShowTags(false); void changeFilter({ kind: "tag", name }); }} />}
       {organizeIds && <OrganizePapers ids={organizeIds} categories={taxonomy.categories} tags={taxonomy.tags} onSaved={reload} onClose={() => setOrganizeIds(null)} />}
       {synthesis && synthesisHidden && <button className="btn synthesis-reopen" onClick={() => setSynthesisHidden(false)}>查看跨论文分析</button>}
       {synthesis && <div hidden={synthesisHidden}><SynthesisModal paperIds={synthesis.ids} mode={synthesis.mode}

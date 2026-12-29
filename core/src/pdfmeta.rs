@@ -9,6 +9,7 @@
 //! network access is an injected parameter so tests never touch the network.
 
 use crate::library::{now_ms, Library};
+use crate::citations::{arxiv, doi, valid_arxiv, valid_doi};
 use anyhow::{anyhow, ensure, Result};
 use lopdf::{Document, Object};
 use regex::Regex;
@@ -693,6 +694,113 @@ fn lookup(fetch: &impl Fn(&str) -> Result<String>, doi_id: Option<&str>, arxiv_i
         return parse_crossref_work(&json!({"message": hit}), None);
     }
     Err(anyhow!("标准元数据补全失败：{}；可稍后重试或手动编辑资料", failures.join("；")))
+}
+
+fn reference_title(raw: &str) -> String {
+    let cleaned = Regex::new(r"(?i)\b(?:doi\s*:\s*)?10\.\d{4,9}/[-._;()/:A-Za-z0-9]+|https?://\S+|arxiv\s*:\s*\S+")
+        .map(|re| re.replace_all(raw, " ").into_owned())
+        .unwrap_or_else(|_| raw.to_string());
+    let cleaned = Regex::new(r"^\s*(?:\[\s*\d+(?:\s*[-–]\s*\d+)?\]|\d+[.)])\s*")
+        .map(|re| re.replace(&cleaned, "").into_owned())
+        .unwrap_or(cleaned);
+    let mut candidates = cleaned
+        .split(|character| matches!(character, '.' | '?' | '!'))
+        .map(str::trim)
+        .filter(|part| {
+            let words = part.split_whitespace().count();
+            let has_year = Regex::new(r"\b(?:19|20)\d{2}\b").map(|re| re.is_match(part)).unwrap_or(false);
+            (3..=22).contains(&words) && part.chars().count() >= 18 && !has_year
+        })
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|part| {
+        let initials = part.matches(',').count() + part.matches(" et al").count();
+        (initials as i32 * 40 + (part.chars().count() as i32 - 90).abs(), part.clone())
+    });
+    candidates.into_iter().next().unwrap_or_else(|| cleaned.trim().to_string())
+}
+
+fn standard_meta_json(meta: &StandardMeta) -> Value {
+    json!({
+        "source": meta.source,
+        "title": meta.title,
+        "authors": meta.authors,
+        "year": meta.year,
+        "venue": meta.venue,
+        "doi": meta.doi,
+        "arxiv": meta.arxiv,
+        "abstract": meta.abstract_text,
+    })
+}
+
+fn local_reference(lib: &Library, doi_id: Option<&str>, arxiv_id: Option<&str>, title: &str) -> Result<Option<Value>> {
+    let conn = lib.conn();
+    let mut statement = conn.prepare("SELECT title,authors,year,venue,doi,arxiv,abstract FROM papers WHERE deleted_at IS NULL")?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?, row.get::<_, Option<String>>(4)?, row.get::<_, Option<String>>(5)?,
+            row.get::<_, Option<String>>(6)?,
+        ))
+    })?;
+    let wanted_title = normalize_title(title);
+    for row in rows {
+        let (row_title, authors, year, venue, row_doi, row_arxiv, abstract_text) = row?;
+        let same_identifier = doi_id.is_some_and(|value| row_doi.as_deref().map(crate::citations::doi) == Some(value.to_string()))
+            || arxiv_id.is_some_and(|value| row_arxiv.as_deref().map(crate::citations::arxiv) == Some(value.to_string()));
+        let same_title = !wanted_title.is_empty() && normalize_title(&row_title) == wanted_title;
+        if same_identifier || same_title {
+            return Ok(Some(json!({
+                "source": "library",
+                "title": row_title,
+                "authors": authors,
+                "year": year,
+                "venue": venue,
+                "doi": row_doi,
+                "arxiv": row_arxiv,
+                "abstract": abstract_text,
+            })));
+        }
+    }
+    Ok(None)
+}
+
+/// Resolve a bibliography row without creating a paper in the local library.
+/// Existing metadata is preferred, then the same arXiv/Crossref registries used
+/// by the paper metadata editor are queried. The result is read-only and safe
+/// to call from a citation click.
+pub fn resolve_reference(lib: &Library, params: &Value) -> Result<Value> {
+    let text = params.get("text").and_then(Value::as_str).unwrap_or("").trim();
+    ensure!(!text.is_empty(), "引用内容为空，无法获取摘要");
+    ensure!(text.chars().count() <= 20_000, "引用内容过长，无法获取摘要");
+    let supplied_doi = params.get("doi").and_then(Value::as_str).unwrap_or("");
+    let supplied_arxiv = params.get("arxiv").and_then(Value::as_str).unwrap_or("");
+    let combined = format!("{} {}", text, params.get("url").and_then(Value::as_str).unwrap_or(""));
+    let doi_id = if valid_doi(&doi(supplied_doi)) {
+        Some(doi(supplied_doi))
+    } else {
+        Regex::new(r"(?i)\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+")
+            .ok()
+            .and_then(|re| re.find(&combined).map(|found| doi(found.as_str()).trim_end_matches(['.', ',', ';', ')']).to_string()))
+            .filter(|value| valid_doi(value))
+    };
+    let arxiv_id = if valid_arxiv(&arxiv(supplied_arxiv)) {
+        Some(arxiv(supplied_arxiv))
+    } else {
+        Regex::new(r"(?i)(?:arxiv\s*:\s*|arxiv\.org/(?:abs|pdf)/)(\d{4}\.\d{4,5}(?:v\d+)?)")
+            .ok()
+            .and_then(|re| re.captures(&combined).and_then(|capture| capture.get(1)).map(|found| arxiv(found.as_str())))
+            .filter(|value| valid_arxiv(value))
+    };
+    let title = params.get("title").and_then(Value::as_str).map(str::trim).filter(|value| !value.is_empty())
+        .map(str::to_string).unwrap_or_else(|| reference_title(text));
+    if let Some(local) = local_reference(lib, doi_id.as_deref(), arxiv_id.as_deref(), &title)? {
+        return Ok(local);
+    }
+    let fetch = |url: &str| crate::citations::fetch_text(url);
+    let meta = lookup(&fetch, doi_id.as_deref(), arxiv_id.as_deref(), &title)
+        .map_err(|error| anyhow!("无法获取该引用的摘要：{error}"))?;
+    Ok(standard_meta_json(&meta))
 }
 
 fn bounded(column: &str, value: &str) -> Result<()> {

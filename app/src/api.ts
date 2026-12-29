@@ -1,4 +1,4 @@
-import type { Annotation, AppInfo, Block, ImportedAttachment, JobEvent, Paper, PaperPage, PaperPageOptions, PdfBytes, PdfExportResult, ProviderPreset, RevealVersionResult, Source, VersionTarget } from "./types";
+import type { Annotation, AppInfo, Block, ImportedAttachment, JobEvent, Paper, PaperPage, PaperPageOptions, PdfBytes, PdfExportResult, ProviderPreset, ReferenceMetadata, RevealVersionResult, Source, VersionTarget } from "./types";
 import type {SyncProfile,SyncSettings,SyncStatus,SyncConflict} from './types';
 
 type MoonlightBridge = {
@@ -476,6 +476,8 @@ export const api = {
     ...(version_id ? { version_id } : {}),
     ...(typeof includeAllVersions === "boolean" ? { include_all_versions: includeAllVersions } : {}),
   }) as Promise<Block[]>,
+  resolveReference: (input: { text: string; url?: string; title?: string; doi?: string; arxiv?: string }) =>
+    bridge().call("resolve_reference", input, 90000) as Promise<ReferenceMetadata>,
   setBlocks: (paperId: string, versionId: string, page: number, blocks: { bbox: number[]; text: string;kind?:string }[]) =>
     bridge().call("set_blocks", { paper_id: paperId, version_id: versionId, page, blocks }),
   blocks: (paperId: string, versionId: string, page: number) => bridge().call("blocks", { paper_id: paperId, version_id: versionId, page }) as Promise<Block[]>,

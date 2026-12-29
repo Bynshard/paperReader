@@ -6,7 +6,7 @@ import {
   FolderOpen, Hand, Keyboard, Languages, Lightbulb, ListTree, Loader2, Lock, Maximize2, Menu, MessageSquareQuote, Minimize2, Minus, Moon, MoreHorizontal, MoveHorizontal, NotebookPen, Palette, PanelRightClose,
   PanelRightOpen, Pencil, Plus, RotateCcw, RotateCw, ScanText, Search, Send, Settings, Sparkles, Square, Sun, Trash2, Undo2, Redo2, Unlock, X,
 } from "lucide-react";
-import type { Annotation, Block, ImportedAttachment, JobEvent, Paper, PdfBytes, Source } from "./types";
+import type { Annotation, Block, ImportedAttachment, JobEvent, Paper, PdfBytes, ReferenceMetadata, Source } from "./types";
 import PaperEditor from "./PaperEditor";
 import MarkdownAnswer from "./MarkdownAnswer";
 import DocumentParsing from "./DocumentParsing";
@@ -377,6 +377,20 @@ type BibliographyTranslation = {
   error: string;
 };
 
+type BibliographyMetadataState = {
+  loading: boolean;
+  metadata: ReferenceMetadata | null;
+  error: string;
+  abstractTranslation?: BibliographyTranslation;
+};
+
+function likelyEnglish(text: string): boolean {
+  const value = String(text ?? "");
+  const latin = (value.match(/[A-Za-z]/g) ?? []).length;
+  const cjk = (value.match(/[\u3400-\u9fff]/g) ?? []).length;
+  return latin >= 20 && latin > cjk * 2;
+}
+
 type SelectionTranslationState = {
   selection: Selection;
   quote: string;
@@ -618,6 +632,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const clipboardFallbackRef = useRef<HTMLTextAreaElement | null>(null);
   const [bibliography, setBibliography] = useState<{ rows: ReferenceEntry[]; active: string[]; side: "source" | "translated" } | null>(null);
   const [bibliographyTranslations, setBibliographyTranslations] = useState<Record<string, BibliographyTranslation>>({});
+  const [bibliographyMetadata, setBibliographyMetadata] = useState<Record<string, BibliographyMetadataState>>({});
   const annotationSavingRef = useRef(false);
   const annotationTokenRef = useRef(0);
   const previewRequestRef = useRef(0);
@@ -710,6 +725,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   });
   const sideWidthRef = useRef(sideWidth); sideWidthRef.current = sideWidth;
   const [sideOpen, setSideOpen] = useState(true);
+  const [sideView, setSideView] = useState<"workspace" | "bibliography">("workspace");
   const [navTab, setNavTab] = useState<"outline" | "pages" | "figures" | null>(null);
   /** First-run guidance banner when a credential / BabelDOC error is actionable. */
   const [settingsHint, setSettingsHint] = useState<{ message: string; tab: "translation" | "ai" } | null>(null);
@@ -1353,6 +1369,8 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const beginSelectionTranslation = (selected: Selection, textOverride?: string) => {
     const text = normalizeSelectedText(textOverride ?? selected.quote);
     if (!text) return;
+    setSideView("workspace");
+    setSideOpen(true);
     const requestId = newRequestId();
     const snapshot: Selection = { ...selected, quote: text };
     const nextState: SelectionTranslationState = {
@@ -2196,6 +2214,28 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       }));
     } catch { return []; }
   };
+  const resolveBibliographyMetadata = async (row: ReferenceEntry) => {
+    const resolver = (api as unknown as {
+      resolveReference?: (input: { text: string; url?: string }) => Promise<ReferenceMetadata>;
+    }).resolveReference;
+    if (!resolver || !row.text.trim() || row.id.startsWith("pending:")) return;
+    setBibliographyMetadata((current) => ({
+      ...current,
+      [row.id]: { ...(current[row.id] ?? { metadata: null, error: "" }), loading: true },
+    }));
+    try {
+      const metadata = await resolver({ text: row.text, ...(row.url ? { url: row.url } : {}) });
+      setBibliographyMetadata((current) => ({
+        ...current,
+        [row.id]: { loading: false, metadata: metadata ?? null, error: "" },
+      }));
+    } catch (error) {
+      setBibliographyMetadata((current) => ({
+        ...current,
+        [row.id]: { loading: false, metadata: null, error: String((error as Error)?.message || error || "无法获取摘要") },
+      }));
+    }
+  };
   const referenceNumbers = (reference: TextReference): string[] => {
     const values = new Set<string>();
     for (const query of reference.queries ?? []) {
@@ -2251,12 +2291,34 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       }
       if (!fallback.length) return false;
       setBibliographyTranslations({});
+      setBibliographyMetadata({});
+      setSideView("bibliography");
+      setSideOpen(true);
       setBibliography({ rows: fallback, active: [fallback[0]!.id], side: "source" });
+      resolveBibliographyMetadata(fallback[0]!);
       return true;
     }
     setBibliographyTranslations({});
+    setBibliographyMetadata({});
+    setSideView("bibliography");
+    setSideOpen(true);
     setBibliography({ rows, active: [matches[matches.length - 1].id], side });
+    resolveBibliographyMetadata(matches[matches.length - 1]!);
     return true;
+  };
+  const openBibliographyPanel = async (side: "source" | "translated" = activeSide) => {
+    const pending: ReferenceEntry = { id: `pending:scan:${side}`, number: "", text: "正在扫描参考文献…", page: 1, fraction: 0 };
+    setBibliographyTranslations({});
+    setBibliographyMetadata({});
+    setSideView("bibliography");
+    setSideOpen(true);
+    setBibliography({ rows: [pending], active: [pending.id], side });
+    const rows = await loadReferenceEntries(side);
+    if (!rows.length) {
+      setBibliography({ rows: [{ ...pending, text: "当前 PDF 未识别到参考文献列表" }], active: [pending.id], side });
+      return;
+    }
+    setBibliography({ rows, active: [rows[0]!.id], side });
   };
   const handleInternalLink = async (side: "source" | "translated", page: number, fraction: number, anchor?: { x: number; y: number }, info?: { page?: number; fraction?: number; name?: string }) => {
     if (info) {
@@ -2266,7 +2328,11 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         : row.page === page && Math.abs(referenceFraction(row) - fraction) <= 0.05);
       if (match) {
         setBibliographyTranslations({});
+        setBibliographyMetadata({});
+        setSideView("bibliography");
+        setSideOpen(true);
         setBibliography({ rows, active: [match.id], side });
+        resolveBibliographyMetadata(match);
         return;
       }
       // PDF link annotations often cover the visible `[13]` text. Their
@@ -2294,6 +2360,10 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
    */
   const openTextReference = async (reference: TextReference, anchor?: { x: number; y: number }, side: "source" | "translated" = "source") => {
     if (reference.kind === "citation") {
+      // Citation clicks should always take over the existing selection panel.
+      // This is especially important when the citation is clicked immediately
+      // after a translated text selection.
+      clearSelectionTranslation();
       // Open the side panel immediately. Bibliography extraction can scan a
       // long PDF and must not make a citation click appear to do nothing.
       const numbers = referenceNumbers(reference);
@@ -2302,6 +2372,9 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       }));
       if (placeholderRows.length) {
         setBibliographyTranslations({});
+        setBibliographyMetadata({});
+        setSideView("bibliography");
+        setSideOpen(true);
         setBibliography({ rows: placeholderRows, active: [placeholderRows[0]!.id], side });
       }
       void openBibliographyForReference(reference, side).then((resolved) => {
@@ -2378,6 +2451,37 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       }));
     }
   };
+  const translateBibliographyAbstract = async (row: ReferenceEntry, abstract: string) => {
+    const text = abstract.trim();
+    if (!text) return;
+    const requestId = newRequestId();
+    setBibliographyMetadata((current) => ({
+      ...current,
+      [row.id]: {
+        ...(current[row.id] ?? { loading: false, metadata: null, error: "" }),
+        abstractTranslation: { loading: true, text: "", error: "" },
+      },
+    }));
+    try {
+      const result = await api.translateText(text, requestId);
+      const answer = String(result?.text ?? "").trim();
+      setBibliographyMetadata((current) => ({
+        ...current,
+        [row.id]: {
+          ...(current[row.id] ?? { loading: false, metadata: null, error: "" }),
+          abstractTranslation: { loading: false, text: answer, error: answer ? "" : "未能翻译摘要" },
+        },
+      }));
+    } catch (error) {
+      setBibliographyMetadata((current) => ({
+        ...current,
+        [row.id]: {
+          ...(current[row.id] ?? { loading: false, metadata: null, error: "" }),
+          abstractTranslation: { loading: false, text: "", error: selectionTranslationError(error) },
+        },
+      }));
+    }
+  };
   const copyBibliographyRow = async (row: ReferenceEntry) => {
     try {
       await writeClipboard(row.text);
@@ -2386,6 +2490,62 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       onToast("复制引用失败");
     }
   };
+  const bibliographyView = bibliography && (
+    <section className="bibliography-sidebar" role="region" aria-label="参考文献">
+      <div className="side-tabs bibliography-switcher">
+        <button onClick={() => { setSideView("workspace"); setTab("ai"); }}><Sparkles size={14} />阅读助手</button>
+        <button onClick={() => { setSideView("workspace"); setTab("notes"); }}><NotebookPen size={14} />笔记</button>
+        <button className="on" onClick={() => setSideView("bibliography")}><BookOpen size={14} />参考文献</button>
+      </div>
+      <header className="bibliography-head">
+        <div>
+          <strong>参考文献</strong>
+          <span className="bibliography-side-label">{bibliography.side === "translated" ? "译文" : "原文"}</span>
+        </div>
+        <button type="button" className="icon-btn" aria-label="关闭参考文献" onClick={() => { setBibliography(null); setSideView("workspace"); }}><X size={13} /></button>
+      </header>
+      <p className="bibliography-hint">点击文内引用会在这里获取摘要。条目可定位到参考文献原文，也可以复制或翻译引用。</p>
+      <ol className="bibliography-list">
+        {bibliography.rows.map((row) => {
+          const translation = bibliographyTranslations[row.id];
+          const metadataState = bibliographyMetadata[row.id];
+          const metadata = metadataState?.metadata;
+          const abstract = String(metadata?.abstract ?? "").trim();
+          const showAbstractTranslation = !!abstract && likelyEnglish(abstract);
+          return (
+            <li key={row.id} className={bibliography.active.includes(row.id) ? "on" : ""}>
+              <button type="button" className="bibliography-row" onClick={() => { void resolveBibliographyMetadata(row); jumpToBibliographyRow(row); }}>
+                {row.number && <span className="bibliography-number">[{row.number}]</span>}
+                <span className="bibliography-text">{row.text}</span>
+              </button>
+              <div className="bibliography-actions">
+                <button type="button" className="btn tiny" onClick={(event) => { event.stopPropagation(); void copyBibliographyRow(row); }}>复制引用</button>
+                <button type="button" className="btn tiny" disabled={translation?.loading} onClick={(event) => { event.stopPropagation(); void translateBibliographyRow(row); }}>
+                  {translation?.loading ? "翻译中…" : translation?.text ? "重新翻译" : "翻译引用"}
+                </button>
+                {!metadataState?.loading && !metadata && !row.id.startsWith("pending:") && <button type="button" className="btn tiny" onClick={(event) => { event.stopPropagation(); void resolveBibliographyMetadata(row); }}>获取摘要</button>}
+                {row.url && /^https?:\/\//i.test(row.url) && <a className="bibliography-link" href={row.url} target="_blank" rel="noreferrer" onClick={(event) => event.stopPropagation()}>打开来源</a>}
+              </div>
+              {translation?.error && <p className="bibliography-translation-error" role="alert">{translation.error}</p>}
+              {translation?.text && <p className="bibliography-translation"><span>译文</span>{translation.text}</p>}
+              {metadataState?.loading && <p className="bibliography-metadata-status">正在获取论文摘要…</p>}
+              {metadataState?.error && <div className="bibliography-metadata-error" role="alert"><span>{metadataState.error}</span><button type="button" className="btn tiny" onClick={(event) => { event.stopPropagation(); void resolveBibliographyMetadata(row); }}>重试</button></div>}
+              {metadata && <section className="bibliography-metadata" aria-label="论文摘要">
+                {metadata.title && <h3>{metadata.title}</h3>}
+                {(metadata.authors || metadata.year || metadata.venue) && <p className="bibliography-metadata-meta">{[metadata.authors, metadata.year, metadata.venue].filter(Boolean).join(" · ")}</p>}
+                {abstract ? <>
+                  <div className="bibliography-abstract-head"><span>摘要</span>{showAbstractTranslation && <button type="button" className="btn tiny" disabled={metadataState?.abstractTranslation?.loading} onClick={(event) => { event.stopPropagation(); void translateBibliographyAbstract(row, abstract); }}>{metadataState?.abstractTranslation?.loading ? "翻译中…" : metadataState?.abstractTranslation?.text ? "重新翻译摘要" : "翻译摘要"}</button>}</div>
+                  <p className="bibliography-abstract">{abstract}</p>
+                  {metadataState?.abstractTranslation?.error && <p className="bibliography-translation-error" role="alert">{metadataState.abstractTranslation.error}</p>}
+                  {metadataState?.abstractTranslation?.text && <p className="bibliography-translation"><span>摘要译文</span>{metadataState.abstractTranslation.text}</p>}
+                </> : <p className="bibliography-metadata-status">未找到摘要，可打开来源查看论文。</p>}
+              </section>}
+            </li>
+          );
+        })}
+      </ol>
+    </section>
+  );
   const pinPreview = () => {
     if (!preview?.src) return;
     setPinned({ page: preview.page, fraction: preview.fraction, src: preview.src, x: Math.max(20, window.innerWidth - 360), y: Math.max(80, window.innerHeight - 280), side: preview.side });
@@ -2925,6 +3085,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
           {theme.resolved === "dark" && <button className={theme.effectivePdfNight ? "pill-toggle on pdf-night-btn reader-extra-tool" : "pill-toggle pdf-night-btn reader-extra-tool"} aria-label="PDF 夜间反色" aria-pressed={theme.effectivePdfNight}
             title="Zotero 7 同款 PDF 柔光反色（仅深色主题；高亮颜色不受影响）" onClick={theme.togglePdfNight}><Moon size={13} /><span>PDF 夜间</span></button>}
           <button className="icon-btn" aria-label={sideOpen ? "收起侧栏" : "展开侧栏"} title={sideOpen ? "收起侧栏" : "展开侧栏"} onClick={() => setSideOpen((value) => !value)}>{sideOpen ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}</button>
+          <button className="icon-btn" aria-label="参考文献" title="打开参考文献面板" onClick={() => void openBibliographyPanel()}><BookOpen size={15} /></button>
           {onOpenSettings && <button className="icon-btn reader-extra-tool" aria-label="打开设置" title="设置：模型与 API" onClick={() => onOpenSettings("translation")}><Settings size={16} /></button>}
           <button ref={moreBtnRef} className={moreOpen ? "btn tiny on" : "btn tiny"} aria-label="更多工具" aria-expanded={moreOpen} title="更多工具：文内查找 / 阅读回溯 / 裁白边 / 框选 / OCR / 编辑资料 / 导出译文" onClick={openMoreMenu}><MoreHorizontal size={15} /><span>更多</span></button>
         </div>
@@ -3062,40 +3223,6 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
             <button type="button" className="btn tiny" onClick={() => void writeClipboard(combinedSelection.copyText ?? combinedSelection.parts?.join("\n") ?? normalizeSelectedText(combinedSelection.quote))}>复制合并选段</button>
             <button type="button" className="btn tiny" onClick={quoteCombinedSelection}>引用合并选段提问</button>
           </div>
-        )}
-        {active && bibliography && (
-          <aside className="bibliography-panel" role="region" aria-label="参考文献">
-            <header className="bibliography-head">
-              <div>
-                <strong>参考文献</strong>
-                <span className="bibliography-side-label">{bibliography.side === "translated" ? "译文" : "原文"}</span>
-              </div>
-              <button type="button" className="icon-btn" aria-label="关闭参考文献" onClick={() => setBibliography(null)}><X size={13} /></button>
-            </header>
-            <p className="bibliography-hint">点击条目跳到参考文献原文，或复制、翻译这条引用。</p>
-            <ol className="bibliography-list">
-              {bibliography.rows.map((row) => {
-                const translation = bibliographyTranslations[row.id];
-                return (
-                  <li key={row.id} className={bibliography.active.includes(row.id) ? "on" : ""}>
-                    <button type="button" className="bibliography-row" onClick={() => jumpToBibliographyRow(row)}>
-                      {row.number && <span className="bibliography-number">[{row.number}]</span>}
-                      <span className="bibliography-text">{row.text}</span>
-                    </button>
-                    <div className="bibliography-actions">
-                      <button type="button" className="btn tiny" onClick={(event) => { event.stopPropagation(); void copyBibliographyRow(row); }}>复制引用</button>
-                      <button type="button" className="btn tiny" disabled={translation?.loading} onClick={(event) => { event.stopPropagation(); void translateBibliographyRow(row); }}>
-                        {translation?.loading ? "翻译中…" : translation?.text ? "重新翻译" : "翻译引用"}
-                      </button>
-                      {row.url && /^https?:\/\//i.test(row.url) && <a className="bibliography-link" href={row.url} target="_blank" rel="noreferrer" onClick={(event) => event.stopPropagation()}>打开来源</a>}
-                    </div>
-                    {translation?.error && <p className="bibliography-translation-error" role="alert">{translation.error}</p>}
-                    {translation?.text && <p className="bibliography-translation"><span>译文</span>{translation.text}</p>}
-                  </li>
-                );
-              })}
-            </ol>
-          </aside>
         )}
         {active && selection && selectionToolbarEnabled && (
           <FloatingLayer panelRef={selectionToolbarRef} x={selectionToolbarAnchor.x} y={selectionToolbarAnchor.y} placement={selectionToolbarAnchor.placement} anchorRect={selection.anchorRect} boundsTop={56} onClose={quickResult ? undefined : () => { setSelection(null); setAnnotating(false); }} className="selection-toolbar" label="选区操作">
@@ -3241,7 +3368,8 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
             {narrow
               ? <div className="sheet-grip" aria-hidden="true" onPointerDown={(event) => { sheetDrag.current = { y0: event.clientY }; }} />
               : <div className="side-resizer" role="separator" aria-label="拖动调整侧栏宽度" onPointerDown={() => { dragging.current = true; }} />}
-            {selectionTranslation && (
+            {sideView === "bibliography" && bibliography ? bibliographyView : <>
+            {selectionTranslation && sideView === "workspace" && (
               <section className="selection-translation" role="region" aria-label="选段翻译">
                 <header className="selection-translation-head">
                   <strong>选段翻译</strong>
@@ -3267,8 +3395,9 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
               </section>
             )}
             <div className="side-tabs">
-              <button className={tab === "ai" ? "on" : ""} onClick={() => setTab("ai")}><Sparkles size={14} />阅读助手</button>
-              <button className={tab === "notes" ? "on" : ""} onClick={() => setTab("notes")}><NotebookPen size={14} />笔记 {annotations.length > 0 && <span className="badge">{annotations.length}</span>}</button>
+              <button className={sideView === "workspace" && tab === "ai" ? "on" : ""} onClick={() => { setSideView("workspace"); setTab("ai"); }}><Sparkles size={14} />阅读助手</button>
+              <button className={sideView === "workspace" && tab === "notes" ? "on" : ""} onClick={() => { setSideView("workspace"); setTab("notes"); }}><NotebookPen size={14} />笔记 {annotations.length > 0 && <span className="badge">{annotations.length}</span>}</button>
+              {bibliography && <button className={sideView === "bibliography" ? "on" : ""} onClick={() => { setSideOpen(true); setSideView("bibliography"); }}><BookOpen size={14} />参考文献</button>}
               {narrow && <button className="icon-btn sheet-toggle" aria-label={sheetFull ? "收起为半屏" : "展开为全屏"} title={sheetFull ? "收起为半屏" : "展开为全屏"} onClick={() => setSheetFull((value) => !value)}>{sheetFull ? <Minimize2 size={15} /> : <Maximize2 size={15} />}</button>}
             </div>
 
@@ -3419,6 +3548,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
                 )}
               </div>
             )}
+            </>}
           </aside>
         )}
         {!sideOpen && <button className="side-reopen icon-btn" aria-label="展开侧栏" onClick={() => setSideOpen(true)}><PanelRightOpen size={16} /></button>}

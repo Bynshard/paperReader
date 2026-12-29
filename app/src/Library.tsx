@@ -1,7 +1,7 @@
 import { hasOpenDialog } from "./ModalBackdrop";
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { CheckCircle2, ChevronDown, Columns3, FileDown, FileUp, Inbox, LayoutGrid, MoreHorizontal, Search, Star, Table2, Trash2, Undo2, Upload, X } from "lucide-react";
+import { CheckCircle2, ChevronDown, Columns3, FileDown, FileUp, Inbox, LayoutGrid, Menu, MoreHorizontal, Search, Star, Table2, Trash2, Undo2, Upload, X } from "lucide-react";
 import PaperTable, { COLUMN_LABELS, DEFAULT_COLUMN_VISIBILITY, HIDEABLE_COLUMNS, type JobProgress, type PaperTableActions } from "./PaperTable";
 import type { ColumnSizingState, VisibilityState } from "@tanstack/react-table";
 import FloatingLayer from "./FloatingLayer";
@@ -43,6 +43,7 @@ type Props = {
   /** Batch G6: per-paper translation progress (App job tracker). */
   jobProgress?: Record<string, JobProgress>;
   onOpen: (p: PaperSummary, jump?: { page: number; query?: string; versionId?: string }) => void;
+  onToggleNav?: () => void;
   onInspect?: (p: PaperSummary) => void;
   inspectedId?: string;
   /** Closes the Inspector drawer from the table keyboard shortcuts (FEAT-UX-05). */
@@ -343,6 +344,7 @@ export default function Library(props: Props) {
   return (
     <div className="library">
       <header className="library-head">
+        {props.onToggleNav && <button className="icon-btn library-nav-toggle" aria-label="打开论文库导航" title="打开论文库导航" onClick={props.onToggleNav}><Menu size={18} /></button>}
         <div className="library-heading">
           <h1>{props.title || "论文库"}</h1>
           <span className="count-badge" title={`${total.toLocaleString()} 篇论文`}>{total.toLocaleString()}</span>

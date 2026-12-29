@@ -134,6 +134,7 @@ fn allowed_lan_method(method: &str) -> bool {
             | "organize_plan"
             | "explain"
             | "translate_text"
+            | "resolve_reference"
             | "update_paper"
             | "save_paper"
             | "append_note"
@@ -406,7 +407,7 @@ enum Executor {
 fn executor_for(method: &str) -> Option<Executor> {
     match method {
         // 网络往返为主、不写本地库（`explain` 只把问答结果追加进 chats）。
-        "explain" | "translate_text" | "ai_digest" | "ai_tag_paper" | "claim_verify" | "organize_plan" | "synthesis_matrix" | "translation_probe" | "refresh_citations"
+        "explain" | "translate_text" | "ai_digest" | "ai_tag_paper" | "claim_verify" | "organize_plan" | "synthesis_matrix" | "translation_probe" | "refresh_citations" | "resolve_reference"
         | "refresh_metadata" | "check_babeldoc" | "fetch_models" => Some(Executor::Network),
         // 会批量写库或搬运大文件的本地重任务，必须串行。
         "import_pdfs" | "import_pdf_with_metadata" | "capture_web" | "zotero_import" | "zotero_api_import" | "export" | "export_annotated_pdf"
@@ -609,6 +610,7 @@ fn dispatch(lib: &Arc<Library>, method: &str, params: &Value) -> Result<Value> {
         "set_short_note" => organization::short_note(lib,params),
         "refresh_citations" => citations::refresh(lib,params),
         "refresh_metadata" => lib.refresh_metadata(params),
+        "resolve_reference" => pdfmeta::resolve_reference(lib, params),
         "add_category" => lib.add_category(&param_str(params, "name")?),
         "list_annotations" => Ok(Value::Array(lib.list_annotations(&param_str(params, "paper_id")?)?)),
         "add_annotation" => lib.add_annotation_with_slices(
