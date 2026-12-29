@@ -125,30 +125,38 @@ try {
     await page.getByRole('button', { name: '阅读 Attention Is All You Need' }).click();
     await page.getByRole('button', { name: '返回论文库' }).waitFor({ state: 'visible', timeout: 15000 });
     await page.waitForTimeout(2000);
-    // The stable attn.pdf fixture contains its real [5] citation marker on
-    // page 11. Navigate through the reader's user-visible page control before
-    // locating the text-layer span so this remains an end-to-end click test.
+    // The real attn.pdf contains an inline [5] citation on page 2 and the
+    // matching bibliography row on page 11. Navigate through the user-visible
+    // page control, then click the actual rendered numeric glyph. PDF.js may
+    // split the bracket, number and closing bracket into separate spans, so a
+    // literal getByText('[5]') lookup is not a valid interaction assertion.
     const pageInput = page.getByLabel('跳转页码');
-    await pageInput.fill('11');
+    await pageInput.fill('2');
     await pageInput.press('Enter');
-    await page.waitForFunction(() => document.querySelector('input[aria-label="跳转页码"]')?.value === '11', null, { timeout: 5000 });
-    await page.waitForTimeout(1400);
-    const refs = page.getByText('[5]', { exact: true });
-    const cnt = await refs.count();
-    let clicked = false;
-    if (cnt > 0) {
-      await refs.first().click({ timeout: 3000 }).catch(() => {});
-      clicked = true;
-    }
+    await page.waitForFunction(() => document.querySelector('input[aria-label="跳转页码"]')?.value === '2', null, { timeout: 5000 });
     await page.waitForTimeout(1800);
+    const citationBox = await page.locator('.page-holder .textLayer span').evaluateAll((spans) => spans.map((span) => {
+      const text = (span.textContent || '').trim();
+      const rect = span.getBoundingClientRect();
+      const holderText = span.closest('.page-holder')?.textContent || '';
+      return { text, holderText, box: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } };
+    }).find((entry) => entry.text === '5' && entry.holderText.includes('transduction problems')
+      && entry.box.width > 0 && entry.box.height > 0 && entry.box.y > 0 && entry.box.y < window.innerHeight) ?? null);
+    if (!citationBox) throw new Error('真实 attn.pdf 的正文 [5] 可见数字 glyph 未找到');
+    await page.mouse.click(citationBox.box.x + citationBox.box.width / 2, citationBox.box.y + citationBox.box.height / 2);
+    await page.waitForFunction(() => document.querySelector('input[aria-label="跳转页码"]')?.value === '11', null, { timeout: 15000 });
     const panel = page.getByRole('region', { name: '参考文献' });
     const panelVisible = await panel.isVisible().catch(() => false);
     const panelText = panelVisible ? await panel.innerText() : '';
     const bibliographyRowCount = panelVisible ? await panel.locator('button.bibliography-row').count() : 0;
+    const activeRows = panelVisible ? panel.locator('li[aria-current="true"]') : null;
+    const activeRowText = activeRows ? (await activeRows.allTextContents()).join(' ').replace(/\s+/g, ' ').trim() : '';
+    const activeCorrect = /\[5\].*Kyunghyun Cho.*Learning phrase representations/i.test(activeRowText);
     const emptyState = /当前 PDF 未识别到参考文献列表|未找到完整参考文献条目/.test(panelText);
+    const previewCount = await page.getByText(/位置预览/).count();
     await shot(page, '03-citation-text-click');
-    record('F-03', '点击 PDF 文内引用可见文本 [5]', panelVisible && bibliographyRowCount > 0 && !emptyState ? 'passed' : (panelVisible ? 'partial' : 'failed'),
-      { citationTextInstances: cnt, clicked, panelVisible, bibliographyRowCount, emptyState, panelText: panelText.slice(0, 700) }, ['screenshots/lead-focus/03-citation-text-click.png']);
+    record('F-03', '点击真实 attn.pdf 文内引用 [5] 并激活正确条目', panelVisible && bibliographyRowCount > 0 && activeCorrect && !emptyState && previewCount === 0 ? 'passed' : 'failed',
+      { citationBox, destinationPage: await pageInput.inputValue(), panelVisible, bibliographyRowCount, activeCorrect, activeRowText: activeRowText.slice(0, 500), emptyState, previewCount, panelText: panelText.slice(0, 700) }, ['screenshots/lead-focus/03-citation-text-click.png']);
     if (panelVisible) await page.getByRole('button', { name: '关闭参考文献' }).click().catch(() => {});
     await page.waitForTimeout(300);
     await page.getByRole('button', { name: '返回论文库' }).click().catch(() => {});

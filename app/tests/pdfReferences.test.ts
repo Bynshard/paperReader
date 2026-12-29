@@ -49,6 +49,17 @@ describe("PDF bibliography", () => {
     expect(matchNumberedReferences(rows, citationNumbers("1–3")).map((row) => row.number)).toEqual(["1", "2"]);
   });
 
+  it("resolves PDF.js indirect destination references through getPageIndex", async () => {
+    const document = testDocument([
+      [line("Body [5]", 50, 85)],
+      [line("References", 50, 60, 14), line("[5] A cited paper", 50, 128)],
+    ], { "cite.five": [{ num: 99, gen: 0 }, { name: "XYZ" }, 50, 672] });
+    (document as any).getPageIndex = async () => 1;
+    const rows = await extractPdfReferences(document, readLines, () => true);
+    expect(rows[0]?.destinations).toEqual(["cite.five"]);
+    expect(matchLinkedReference(rows, { page: 2, fraction: 0.16, name: "cite.five" })?.number).toBe("5");
+  });
+
   it("joins marker-only text items with the following bibliography lines", async () => {
     const rows = await extractPdfReferences(testDocument([[
       line("References", 50, 65),

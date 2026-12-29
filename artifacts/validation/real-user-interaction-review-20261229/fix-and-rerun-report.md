@@ -8,7 +8,7 @@
 - **Mode & Surface:** `Scope: full` | `Action Policy: fix-and-rerun` | `surface_profile: desktop` | `audience_mode: general`
 - **Contract & Git State:** `SPEC: None` | `UX-CONTRACT: None` | `Git SHA / dirty state: existing dirty working tree retained, application files and validation artifacts modified`
 - **Pass A Isolation:** `contaminated-session (code-aware)`
-- **Technical DoD Precheck:** `cd app && npm run build -> exit 0; cd app && npm test -- --run -> exit 0, 47 files / 485 Vitest tests + 158 Node TAP tests; cd core && cargo test -> exit 0, 242 passed / 4 ignored; prior Python compileall, scripts unittest and complex PDF fixture checks remained green; cargo fmt check remains unavailable because cargo-fmt is missing`
+- **Technical DoD Precheck:** `cd app && npm run build -> exit 0; cd app && npm test -- --run -> exit 0, 47 files / 486 Vitest tests + 158 Node TAP tests; cd core && cargo test -> exit 0, 242 passed / 4 ignored; prior Python compileall, scripts unittest and complex PDF fixture checks remained green; cargo fmt check remains unavailable because cargo-fmt is missing`
 - **Live Launch & Target:** `real Electron launched under DISPLAY=:188 with isolated library/profile/config directories. Final lead-e2e.mjs completed 27 recorded cases with 27 passed. Final lead-e2e-focus.mjs completed 7 focused cases with 7 passed. TC-10a, TC-10b and F-03 all passed against corpus/raw/attn.pdf. Additional stable fixtures passed NUM-01 numeric citation navigation, F-03a author-year citation navigation and IMG-01 / SEC-01 direct Figure and Section navigation. No page errors or console errors were recorded.`
 - **Execution Accounting:** `P0: 1/1 executed` | `P1: 0/0 executed` | `P2/P3: 0/0 executed` | `Fix rounds used: 2`
 - **Artifacts:** `/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/lead-e2e-report.json`, `/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/lead-e2e-focus-report.json`, `/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/passA/passA-result.json`, `/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/lead-e2e.log`, `/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/lead-e2e-focus.log`
@@ -93,18 +93,18 @@
 - **Severity & Dimension:** `P1` — navigation / interaction consistency
 - **Taxonomy:** `navigation`
 - **Hard Blocker:** `yes`
-- **Triggered Case & Location:** 用户截图、F-03a、IMG-01、SEC-01 — `app/src/PdfPane.tsx`, `app/src/Reader.tsx`
-- **Observed:** 作者年份引用没有进入参考文献解析，原生 PDF 内链因此回退到通用“位置预览”。图、表和章节内部链接也走了预览渲染，点击后没有直接改变阅读器页码。
+- **Triggered Case & Location:** 用户截图、F-03、F-03a、NUM-01、IMG-01、SEC-01 — `app/src/PdfPane.tsx`, `app/src/Reader.tsx`, `app/src/pdfReferences.ts`
+- **Observed:** 作者年份引用没有进入参考文献解析，原生 PDF 内链因此回退到通用“位置预览”。真实 `attn.pdf` 的数字引用原生目的地使用 PDF.js 间接对象引用，旧代码把对象编号误当页码，导致阅读器跳到参考文献页却没有激活右侧对应条目。图、表和章节内部链接也走了预览渲染，点击后没有直接改变阅读器页码。
 - **Decision:** 采用 Zotero 阅读器式的目标解析路径。引用点击解析正文作者与年份，打开参考文献面板并激活匹配条目后跳到参考文献原文。所有普通 PDF 内部目的地和图、表、章节文字引用直接调用阅读器导航，关闭已有预览，不生成区域图片。
-- **Fix:** `PdfPane` 增加作者年份解析和原生链路同一行文本合并。`Reader` 增加统一内部目的地导航，引用行通过作者与年份匹配，普通内部链接和图表文字引用直接跳页。增加 `author-year-citation.pdf` 与 `internal-destinations.pdf` 稳定 fixture 以及对应 Lead 脚本。
-- **Fix & Rerun Verification (`fix-and-rerun` only):** `lead-e2e-numeric-citation.mjs` 的 NUM-01 通过，正文 `[5]` 从第 1 页跳到第 2 页，匹配行 `aria-current=true`，`previewCount=0`。`lead-e2e-citation-jump.mjs` 的 F-03a 通过，正文作者年份引用从第 1 页跳到第 2 页，匹配行 `aria-current=true`，`previewCount=0`。`lead-e2e-internal-destinations.mjs` 的 IMG-01 从第 1 页跳到第 2 页、SEC-01 从第 1 页跳到第 3 页，两者 `previewCount=0`。完整 Lead E2E 27/27、Lead Focus 7/7、应用 485 Vitest + 158 Node TAP、core 242/242 通过。
-- **Evidence Artifact:** `lead-e2e-numeric-citation-report.json`, `lead-e2e-citation-jump-report.json`, `lead-e2e-internal-destinations-report.json`, `lead-e2e-report.json`, `lead-e2e-focus-report.json`, `screenshots/lead-numeric-citation/numeric-jump.png`, `screenshots/lead-citation-jump/author-year-jump.png`, `screenshots/lead-internal-destinations/figure-direct-jump.png`, `screenshots/lead-internal-destinations/section-direct-jump.png`
+- **Fix:** `PdfPane` 增加作者年份解析和原生链路同一行文本合并。`pdfReferences` 通过 `getPageIndex` 解析 PDF.js 间接目的地引用。`Reader` 增加统一内部目的地导航，引用行通过作者、年份或命名目的地匹配，普通内部链接和图表文字引用直接跳页。增加真实 `attn.pdf` 的正文数字引用断言、稳定 `author-year-citation.pdf`、`numeric-citation.pdf` 与 `internal-destinations.pdf` fixture。
+- **Fix & Rerun Verification (`fix-and-rerun` only):** Lead Focus F-03 真实点击 `attn.pdf` 第 2 页正文 `[5]`，跳到第 11 页，右侧激活行是 `[5] Kyunghyun Cho...`，`previewCount=0`。`lead-e2e-numeric-citation.mjs` 的 NUM-01 通过，稳定 fixture 的 `[5]` 从第 1 页跳到第 2 页并激活正确行。`lead-e2e-citation-jump.mjs` 的 F-03a 通过，正文作者年份引用从第 1 页跳到第 2 页。`lead-e2e-internal-destinations.mjs` 的 IMG-01 从第 1 页跳到第 2 页、SEC-01 从第 1 页跳到第 3 页，两者 `previewCount=0`。完整 Lead E2E 27/27、Lead Focus 7/7、应用 486 Vitest + 158 Node TAP、core 242/242 通过。
+- **Evidence Artifact:** `lead-e2e-focus-report.json` F-03, `lead-e2e-numeric-citation-report.json`, `lead-e2e-citation-jump-report.json`, `lead-e2e-internal-destinations-report.json`, `lead-e2e-report.json`, `screenshots/lead-focus/03-citation-text-click.png`, `screenshots/lead-numeric-citation/numeric-jump.png`, `screenshots/lead-citation-jump/author-year-jump.png`, `screenshots/lead-internal-destinations/figure-direct-jump.png`, `screenshots/lead-internal-destinations/section-direct-jump.png`
 
 ## 3. 原始 TC 保留与回归结果
 
 - **通过的关键用例:** 冷启动与导入、重复导入、损坏 PDF 错误恢复、Reader 翻页、整篇笔记自动保存、搜索恢复、星标与阅读状态、目录和标签管理、速记保存与搜索、删除确认焦点、行菜单删除确认、回收站扫描、重启持久化、设置弹窗、任务中心、目录树批量展开/折叠。
 - **保留的部分结果:** 原始失败报告、JSON、日志和截图全部保留。最终 Lead E2E 与 Lead Focus 的所有记录均为 `passed`。
-- **原始报告与脚本:** 未删除 Pass A、Lead E2E、Lead Focus 的原始 JSON、日志和截图。验证脚本保留原始交互步骤，并修正了 TC-08b、TC-08c 的硬编码失败记录、参考文献行按钮定位、TC-07d 的表格行范围断言，以及 F-04b 的确认框后续流程。F-03 增加了对稳定 fixture 实际引用页的用户可见页码导航。
+- **原始报告与脚本:** 未删除 Pass A、Lead E2E、Lead Focus 的原始 JSON、日志和截图。验证脚本保留原始交互步骤，并修正了 TC-08b、TC-08c 的硬编码失败记录、参考文献行按钮定位、TC-07d 的表格行范围断言，以及 F-04b 的确认框后续流程。F-03 现在通过用户可见页码控件进入真实 `attn.pdf` 正文引用页，点击可见数字 glyph，并断言正确参考文献行和目标页码。
 
 ## 4. Limitations
 

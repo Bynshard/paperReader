@@ -296,8 +296,16 @@ async function parseDestinations(document: any): Promise<DestinationAnchor[]> {
     if (!Array.isArray(dest) || dest.length < 2) continue;
     const [reference, kind] = dest;
     let pageNumber = -1;
-    if (reference && typeof reference === "object" && Number.isInteger((reference as { num?: unknown }).num)) {
-      pageNumber = Number((reference as { num: number }).num);
+    if (reference && typeof reference === "object") {
+      // PDF.js page references are indirect object ids. `num` is an object
+      // number, not a page number. Resolve it through the document whenever
+      // the real PDF.js document exposes getPageIndex. Keep the num fallback
+      // for the lightweight document doubles used by legacy callers.
+      if (typeof document.getPageIndex === "function") {
+        try { pageNumber = (await document.getPageIndex(reference)) + 1; } catch { pageNumber = -1; }
+      } else if (Number.isInteger((reference as { num?: unknown }).num)) {
+        pageNumber = Number((reference as { num: number }).num);
+      }
     } else if (typeof reference === "number" && Number.isFinite(reference)) {
       pageNumber = reference + 1;
     }
