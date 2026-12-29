@@ -162,9 +162,9 @@ export default function PaperTable(props: Props) {
               <span className="job-progress-text">{percent == null ? (JOB_LABEL[job.status] || job.status) : `${percent}%`}</span>
             </span>}
           </div>
-          <button type="button" className={`table-short-note-inline${paper.short_note ? " filled" : ""}`} disabled={paper.deleted} title={paper.short_note || "填写这篇论文的一句话总结"} onClick={(event) => { event.stopPropagation(); latest.current.onNote(paper); }}>
-            {paper.short_note || "＋ 添加一句话速记"}
-          </button>
+          {paper.short_note?.trim() && <button type="button" className="table-short-note-inline filled" disabled={paper.deleted} title={paper.short_note} onClick={(event) => { event.stopPropagation(); latest.current.onNote(paper); }}>
+            {paper.short_note}
+          </button>}
           {paper.match_snippet && <div className="table-match" title={paper.match_snippet.text}>
             <span className="match-source">{matchSourceLabel(paper.match_snippet.source ?? paper.match_source)}</span>
             <Snippet text={paper.match_snippet.text} query={latest.current.query} />
