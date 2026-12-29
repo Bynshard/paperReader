@@ -1,0 +1,150 @@
+{
+  "scope": "Synthetic fixtures and real Rust core; no external model/BabelDOC network calls",
+  "fixtures": {
+    "complex-layout.pdf": {
+      "path": "samples/generated/complex-layout.pdf",
+      "bytes": 10880,
+      "sha256": "bb5aa013920632e378f707dd2104334ed2679ed6b238f1c11a958bcff0859680"
+    },
+    "multipage-ranges.pdf": {
+      "path": "samples/generated/multipage-ranges.pdf",
+      "bytes": 12894,
+      "sha256": "404da98e3c8821290da1b88a2f4da0f0c7d568d49a7f4e344d125c6862c586b6"
+    },
+    "rotated-cropbox.pdf": {
+      "path": "samples/generated/rotated-cropbox.pdf",
+      "bytes": 1150,
+      "sha256": "8afd2e98d7c273f7f83e1e4a344906cfd35333cec2a7da17853993c255488611"
+    },
+    "narrow-column.pdf": {
+      "path": "samples/generated/narrow-column.pdf",
+      "bytes": 1463,
+      "sha256": "2ac2ce4dca3c2d3fa1178179d362ee3d76bb72266cb16c180500aa0f9982caec"
+    },
+    "scanned-page.pdf": {
+      "path": "samples/generated/scanned-page.pdf",
+      "bytes": 11223576,
+      "sha256": "1629dd132e73f80c2145a4af1c1e8a12dbd579515041cd4111cad48b410de616"
+    },
+    "encrypted.pdf": {
+      "path": "samples/generated/encrypted.pdf",
+      "bytes": 1732,
+      "sha256": "902abca37b99cd32a1471f30e098f38a3a1ed690f45c93e90ac576a0a290696d"
+    },
+    "corrupt.pdf": {
+      "path": "samples/generated/corrupt.pdf",
+      "bytes": 37,
+      "sha256": "8cc28ba81e11bb769a0cf53b89c40711b628d033db1d230c01ca6ed859774d9a"
+    }
+  },
+  "limitations": [
+    "All complex-layout/multipage fixtures are synthetic with known markers; they verify parsing, geometry, status classification, ranges and persistence, not publisher-PDF layout or translation semantic quality.",
+    "Real BabelDOC translation quality and remote model behavior are NOT_RUN; the translation engine here is a local sleeping stub used only to test cancellation.",
+    "scanned-page.pdf is raster-only; offline OCR is verified separately with local Tesseract assets.",
+    "Generated PDFs are deterministic with PyMuPDF no_new_id=True; SHA256 values above pin the exact inputs used."
+  ],
+  "checks": [
+    {
+      "name": "deterministic_complex_generators",
+      "status": "pass",
+      "seconds": 0.036,
+      "detail": {
+        "regenerated_sha256": {
+          "complex-layout.pdf": "bb5aa013920632e378f707dd2104334ed2679ed6b238f1c11a958bcff0859680",
+          "multipage-ranges.pdf": "404da98e3c8821290da1b88a2f4da0f0c7d568d49a7f4e344d125c6862c586b6"
+        }
+      }
+    },
+    {
+      "name": "edge_pdf_fixtures_import_or_reject",
+      "status": "pass",
+      "seconds": 0.109,
+      "detail": {
+        "imported": [
+          "rotated-cropbox.pdf",
+          "narrow-column.pdf",
+          "scanned-page.pdf"
+        ]
+      }
+    },
+    {
+      "name": "complex_layout_text_and_status_classification",
+      "status": "pass",
+      "seconds": 0.53,
+      "detail": {
+        "paper_id": "c97bc913-e649-47f0-b5de-321860b56dd0",
+        "blocks": 20,
+        "kinds": [
+          "algorithm_line:False",
+          "body:True",
+          "caption:True",
+          "formula_label:False",
+          "metadata:False",
+          "reference_item:False",
+          "table_cell:False"
+        ]
+      }
+    },
+    {
+      "name": "search_covers_body_notes_and_annotations_with_source",
+      "status": "pass",
+      "seconds": 0.028,
+      "detail": {
+        "sources": {
+          "TABLECAPTION004": "body",
+          "COMPLEXNOTE4501": "notes",
+          "实验细节": "notes",
+          "COMPLEXANNOT5502": "annotation",
+          "表格实验批注": "annotation"
+        }
+      }
+    },
+    {
+      "name": "multipage_ranges_and_cross_page_annotation",
+      "status": "pass",
+      "seconds": 0.087,
+      "detail": {
+        "annotation_ids": [
+          "e58b50fb-0248-4a4b-ac23-2f92b972e84e",
+          "6ebb587d-e61b-4a10-8404-d63229fdd612"
+        ],
+        "pages": [
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "name": "noncontiguous_reversed_and_out_of_range_selectors",
+      "status": "pass",
+      "seconds": 0.094,
+      "detail": {
+        "rejected": [
+          "0",
+          "13",
+          "1-13",
+          "abc",
+          "1-",
+          "1-99999999"
+        ],
+        "cancelled_valid": [
+          "3,9",
+          "8-5",
+          "1"
+        ]
+      }
+    },
+    {
+      "name": "long_document_index_and_silent_engine_cancel",
+      "status": "pass",
+      "seconds": 3.901,
+      "detail": {
+        "long_300_page_import_ms": 929.5,
+        "scan_12_fixture": "scanned-12.pdf",
+        "vector_6_fixture": "vectors-6.pdf",
+        "cancel_ms": 70.8
+      }
+    }
+  ],
+  "completed": true
+}

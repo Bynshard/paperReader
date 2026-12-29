@@ -595,6 +595,7 @@ fn dispatch(lib: &Arc<Library>, method: &str, params: &Value) -> Result<Value> {
         "folder_merge" => organization::folder_merge(lib,params),
         "tag_rename" => organization::tag_rename(lib,params),
         "tag_set_color" => organization::tag_set_color(lib,params),
+        "tag_create" => organization::tag_create(lib,params),
         "tag_delete" => organization::tag_delete(lib,params),
         "bulk_assign" => organization::bulk_assign(lib,params),
         "bulk_unassign" => organization::bulk_unassign(lib,params),

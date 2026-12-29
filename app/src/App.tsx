@@ -3,7 +3,7 @@ import ModalBackdrop, { hasOpenDialog } from "./ModalBackdrop";
 import ShortcutsModal from "./ShortcutsModal";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Circle, FileText, LibraryBig, ListChecks, MailOpen, Moon, Settings, Star, Trash2, UploadCloud, X } from "lucide-react";
+import { Circle, FileText, LibraryBig, ListChecks, Moon, Settings, Trash2, UploadCloud, X } from "lucide-react";
 import Library, { type LibraryFilterKind } from "./Library";
 import FolderTreeView from "./FolderTree";
 import FolderManager from "./FolderManager";
@@ -22,7 +22,7 @@ import { api } from "./api";
 import type { CitationFormat } from "./PaperMenu";
 import type { JobProgress } from "./PaperTable";
 import { jobPercent } from "./PaperTable";
-import type { AppInfo, Paper, PaperPageOptions, PaperSort, PaperSummary } from "./types";
+import type { AppInfo, Paper, PaperPage, PaperPageOptions, PaperSort, PaperSummary } from "./types";
 
 import type { ReaderDraftStatus } from "./Reader";
 
@@ -106,6 +106,7 @@ export default function App() {
   const [showTags, setShowTags] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [organizeIds, setOrganizeIds] = useState<string[] | null>(null);
+  const [organizeMode, setOrganizeMode] = useState<"add" | "remove">("add");
   /** FEAT-AI-02: cross-paper question / comparison matrix over the batch selection. */
   const [synthesis, setSynthesis] = useState<{ ids: string[]; mode: "matrix" | "ask" } | null>(null);
   const [synthesisHidden, setSynthesisHidden] = useState(false);
@@ -133,6 +134,7 @@ export default function App() {
   if (parsedSearch.tag) opts.tag = parsedSearch.tag;
   if (parsedSearch.status) opts.status = parsedSearch.status;
   if (parsedSearch.favorite) opts.favorite = true;
+  if (parsedSearch.trashed) opts.trashed = true;
   const pageQuery = useQuery({ queryKey: ["papers", opts], queryFn: () => api.paperPage(opts), enabled: activeTabId === "library" });
   const taxQuery = useQuery({ queryKey: ["taxonomy"], queryFn: api.taxonomy, staleTime: 300_000 });
   const syncQuery = useQuery({ queryKey: ["sync-status"], queryFn: api.syncStatus, enabled: desktopClient, refetchInterval: 5000, retry: false });
@@ -240,6 +242,15 @@ export default function App() {
       client.refetchQueries({ queryKey: ["papers"], type: "all" }),
       client.refetchQueries({ queryKey: ["taxonomy"], type: "all" }),
     ]);
+    const inspectionId = inspect?.summary.id;
+    if (inspectionId) {
+      try {
+        const fresh = await api.getPaper(inspectionId);
+        setInspect((current) => current && current.summary.id === inspectionId
+          ? { ...current, paper: fresh, loading: false, error: undefined }
+          : current);
+      } catch { /* Keep the open detail panel usable when a background refresh races deletion. */ }
+    }
   };
 
   /** FEAT-UX-01: open settings directly on a specific pane (translation/AI CTA). */
@@ -538,8 +549,15 @@ export default function App() {
     } catch (e) { setToast(`批量更新失败：${(e as Error).message}`); }
   };
   const trashMany = async (ids: string[]) => {
+    const ok = await askConfirm({
+      title: `将所选的 ${ids.length} 篇论文移入回收站？`,
+      description: "可以在回收站中恢复。",
+      confirmLabel: "移到回收站",
+      danger: true,
+    });
+    if (!ok) return;
     if (inspect && ids.includes(inspect.summary.id) && !await closeInspector()) return;
-    try { const result = await api.bulkTrash(ids); setToast(`已移入回收站 ${result.updated} 篇`); await reload(); }
+    try { const result = await api.bulkTrash(ids); removeTabs(ids); setToast(`已移入回收站 ${result.updated} 篇`); await reload(); }
     catch (e) { setToast(`批量移入回收站失败：${(e as Error).message}`); }
   };
   const restoreMany = async (ids: string[]) => {
@@ -672,6 +690,15 @@ export default function App() {
   };
 
   const updatePaper = (paper: Paper) => {
+    client.setQueriesData<PaperPage>({ queryKey: ["papers"] }, (data) => {
+      if (!data) return data;
+      return {
+        ...data,
+        items: data.items.map((item) => item.id === paper.id
+          ? { ...item, ...paper, has_translation: item.has_translation, total_pages: item.total_pages }
+          : item),
+      };
+    });
     void client.invalidateQueries({ queryKey: ["papers"] });
     setTabs((current) => current.map((tab) => tab.paper.id === paper.id ? { ...tab, paper } : tab));
     setInspect((current) => current && current.summary.id === paper.id ? { ...current, paper, loading: false, error: undefined } : current);
@@ -687,8 +714,14 @@ export default function App() {
     catch (e) { setToast(`更新阅读状态失败：${(e as Error).message}`); }
   };
   const trash = async (paper: PaperSummary) => {
+    const ok = await askConfirm({
+      title: `将《${paper.title}》移入回收站？`,
+      description: "可以在回收站中恢复。",
+      confirmLabel: "移到回收站",
+    });
+    if (!ok) return;
     if (inspect?.summary.id === paper.id && !await closeInspector()) return;
-    try { await api.trash(paper.id); setToast(`已移到回收站：${paper.title.slice(0, 40)}`); await reload(); }
+    try { await api.trash(paper.id); removeTabs([paper.id]); setToast(`已移到回收站：${paper.title.slice(0, 40)}`); await reload(); }
     catch (e) { setToast(`移入回收站失败：${(e as Error).message}`); }
   };
   const restore = async (paper: PaperSummary) => {
@@ -771,8 +804,6 @@ export default function App() {
 
   const navItems: { key: string; label: string; filter: Filter; icon: ReactNode }[] = [
     { key: "all", label: "全部论文", filter: { kind: "all" }, icon: <Circle size={15} /> },
-    { key: "favorite", label: "星标", filter: { kind: "favorite" }, icon: <Star size={15} /> },
-    { key: "unread", label: "未读", filter: { kind: "unread" }, icon: <MailOpen size={15} /> },
     { key: "trash", label: "回收站", filter: { kind: "trash" }, icon: <Trash2 size={15} /> },
   ];
 
@@ -867,7 +898,8 @@ export default function App() {
                 onToggleFavorite={toggleFavorite} onTrash={trash} onRestore={restore} onPurge={localImport ? purge : undefined}
                 onExport={exportPaper} onCopyCitation={(paper, format) => void copyCitation(paper, format)} onBulkExport={exportMany}
                 onEdit={(paper) => { void api.getPaper(paper.id).then(setEditPaper).catch((e) => setToast(e.message)); }}
-                onOrganize={(ids) => setOrganizeIds(ids)}
+                onOrganize={(ids) => { setOrganizeMode("add"); setOrganizeIds(ids); }}
+                onOrganizeRemove={(ids) => { setOrganizeMode("remove"); setOrganizeIds(ids); }}
                 onSynthesize={(ids, mode) => { setSynthesisHidden(false); setSynthesis({ ids, mode }); }}
                 onAgent={(ids) => setAgentIds(ids)}
                 onShortNote={async (paper, text) => { await api.setShortNote(paper.id, text, paper.updated_at); await reload(); }}
@@ -911,7 +943,7 @@ export default function App() {
         onPickBabeldoc={() => { setShowTasks(false); openSettings("translation"); }} />}
       {showFolders && <FolderManager items={taxonomy.categories} onChanged={reload} onClose={() => setShowFolders(false)} />}
       {showTags && <TagManager tags={taxonomy.tags} onChanged={reload} onClose={() => setShowTags(false)} onSelectTag={(name) => { setShowTags(false); void changeFilter({ kind: "tag", name }); }} />}
-      {organizeIds && <OrganizePapers ids={organizeIds} categories={taxonomy.categories} tags={taxonomy.tags} onSaved={reload} onClose={() => setOrganizeIds(null)} />}
+      {organizeIds && <OrganizePapers ids={organizeIds} categories={taxonomy.categories} tags={taxonomy.tags} initialMode={organizeMode} onSaved={reload} onClose={() => setOrganizeIds(null)} />}
       {synthesis && synthesisHidden && <button className="btn synthesis-reopen" onClick={() => setSynthesisHidden(false)}>查看跨论文分析</button>}
       {synthesis && <div hidden={synthesisHidden}><SynthesisModal paperIds={synthesis.ids} mode={synthesis.mode}
         onClose={() => setSynthesis(null)}
@@ -1016,23 +1048,28 @@ function sameFilter(a: Filter, b: Filter) {
  * full-text query intact while letting a researcher combine it with the
  * filters they already use in the sidebar, for example `tag:MoE is:unread`.
  */
-function parseLibrarySearch(raw: string): { text: string; tag?: string; status?: "unread" | "reading" | "read"; favorite?: boolean } {
+function parseLibrarySearch(raw: string): { text: string; tag?: string; status?: "unread" | "reading" | "read"; favorite?: boolean; trashed?: boolean } {
   const tokens = raw.trim().split(/\s+/).filter(Boolean);
   const text: string[] = [];
   let tag: string | undefined;
   let status: "unread" | "reading" | "read" | undefined;
   let favorite = false;
+  let trashed = false;
   for (const token of tokens) {
     const tagMatch = token.match(/^tag:(.+)$/i);
-    const stateMatch = token.match(/^is:(unread|reading|read|favorite)$/i);
+    const stateMatch = token.match(/^is:(unread|reading|read|favorite|trash|trashed|deleted)$/i);
+    const deletedMatch = token.match(/^(?:trashed|deleted):true$/i);
     if (tagMatch) { tag = tagMatch[1]; continue; }
+    if (token === "回收站") { trashed = true; continue; }
+    if (deletedMatch) { trashed = true; continue; }
     if (stateMatch) {
       const state = stateMatch[1].toLowerCase();
       if (state === "favorite") favorite = true;
+      else if (["trash", "trashed", "deleted"].includes(state)) trashed = true;
       else status = state as "unread" | "reading" | "read";
       continue;
     }
     text.push(token);
   }
-  return { text: text.join(" "), tag, status, favorite: favorite || undefined };
+  return { text: text.join(" "), tag, status, favorite: favorite || undefined, trashed: trashed || undefined };
 }

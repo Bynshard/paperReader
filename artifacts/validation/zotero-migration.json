@@ -1,0 +1,41 @@
+{
+  "tests": 12,
+  "source": "official Zotero userdata.sql, schema 130; synthetic records and PDFs",
+  "results": {
+    "copy_report": {
+      "annotations": 2,
+      "archive": "/tmp/moonlight-zotero-test-0a2pqrlh/library/imports/zotero/c54ee10b3a3286724964ac6a8c5491df718e50abdb0c9eb02576b38eabbf3909",
+      "attachments": 5,
+      "collections": 2,
+      "data_dir": "/tmp/moonlight-zotero-test-0a2pqrlh/Zotero",
+      "duplicates": 1,
+      "duration_ms": 99,
+      "errors": [],
+      "imported": 4,
+      "items": 5,
+      "missing_attachments": [
+        {
+          "attachment": "ATTACH03",
+          "item": "PAPER001",
+          "path": "storage:missing.pdf",
+          "reason": "not_available_locally"
+        }
+      ],
+      "source": "sqlite",
+      "updated": 0,
+      "warnings": [
+        {
+          "annotation": "ANNOT003",
+          "reason": "annotation_type_archived_only",
+          "type": "4"
+        }
+      ],
+      "without_pdf": 3
+    },
+    "metadata_1000": {
+      "duration_seconds": 1.3408550919848494,
+      "items": 1005,
+      "errors": []
+    }
+  }
+}

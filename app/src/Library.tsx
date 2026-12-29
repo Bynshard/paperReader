@@ -11,6 +11,7 @@ import { matchVenueTier } from "./venueTier";
 import { setPaperDragData } from "./drag";
 import Snippet, { matchSourceLabel } from "./Snippet";
 import type { AppInfo, PaperSort, PaperSummary } from "./types";
+import { useConfirm } from "./ConfirmDialog";
 
 /** Batch G5: the one-click status/translation pills above the list. */
 export type LibraryFilterKind = "all" | "unread" | "reading" | "read" | "has_translation" | "favorite";
@@ -61,6 +62,7 @@ type Props = {
   onBulkExport?: (ids: string[], fmt: "bibtex" | "ris") => void;
   onEdit?: (p: PaperSummary) => void;
   onOrganize?: (ids: string[]) => void;
+  onOrganizeRemove?: (ids: string[]) => void;
   /** FEAT-AI-02: cross-paper question / comparison matrix for 2–20 papers. */
   onSynthesize?: (ids: string[], mode: "matrix" | "ask") => void;
   /** FEAT-AI-04: previewable library-organising agent (Plan → Apply). */
@@ -114,7 +116,8 @@ const PRESETS: Record<string, Record<string, boolean>> = {
 };
 
 export default function Library(props: Props) {
-  const { papers, total, loading, error, sort, onSort, offset, pageSize, onOffset, query, onQuery, onOpen, onInspect, inspectedId, onCloseInspect, onImport, onImportBibliography, onImported, onZotero, onToggleFavorite, onTrash, onRestore, onPurge, onExport, onCopyCitation, onBulkExport, onEdit, onOrganize, onSynthesize, onAgent, onAutoTag, onAutoTagMany, onShortNote, onRefreshCitations, onTag, onCycleStatus, onMarkMany, onTranslateMany, onTrashMany, onRestoreMany, onPurgeMany, onEmptyTrash, trashed, importing, importProgress } = props;
+  const askConfirm = useConfirm();
+  const { papers, total, loading, error, sort, onSort, offset, pageSize, onOffset, query, onQuery, onOpen, onInspect, inspectedId, onCloseInspect, onImport, onImportBibliography, onImported, onZotero, onToggleFavorite, onTrash, onRestore, onPurge, onExport, onCopyCitation, onBulkExport, onEdit, onOrganize, onOrganizeRemove, onSynthesize, onAgent, onAutoTag, onAutoTagMany, onShortNote, onRefreshCitations, onTag, onCycleStatus, onMarkMany, onTranslateMany, onTrashMany, onRestoreMany, onPurgeMany, onEmptyTrash, trashed, importing, importProgress } = props;
   const { filterKind, onFilter, appInfo, onConfigureApiKey, jobProgress } = props;
   const resultQuery = props.resultQuery ?? query;
   /** PAD-02: browser/LAN/unpaired clients must not offer the desktop-only picker. */
@@ -311,7 +314,9 @@ export default function Library(props: Props) {
     onTranslateQuick: props.onTranslateQuick, onExportTranslated: props.onExportTranslated, onReveal: props.onReveal, onAutoTag,
   };
   const menuActions: PaperMenuActions = {
-    onInspect, onOpen, onEdit, onOrganize, onExport, onCopyCitation, onTrash, onRestore, onPurge,
+    onInspect, onOpen, onEdit, onOrganize, onExport, onCopyCitation,
+    onTrash: (paper) => { void askConfirm({ title: `将《${paper.title}》移入回收站？`, description: "可以在回收站中恢复。", confirmLabel: "移到回收站", danger: true }).then((ok) => { if (ok) onTrash(paper); }); },
+    onRestore, onPurge,
     onTranslateQuick: props.onTranslateQuick, onExportTranslated: props.onExportTranslated, onReveal: props.onReveal,
   };
 
@@ -352,7 +357,9 @@ export default function Library(props: Props) {
         </div>
         <div className="search-box">
           <Search size={16} className="search-icon" />
-          <input ref={search} className="search" aria-label="论文搜索" placeholder="搜索全文、标题、作者、DOI、笔记…（支持 tag: / is:）" value={query} onChange={(event) => onQuery(event.target.value)} />
+          <input ref={search} className="search" aria-label="论文搜索" placeholder="搜索全文、标题、作者、DOI、笔记…（支持 tag: / is:）" value={query} onChange={(event) => onQuery(event.target.value)} onKeyDown={(event) => {
+            if (event.key === "Escape") { event.preventDefault(); onQuery(""); }
+          }} />
           {query && <button className="icon-btn clear-search" aria-label="清除搜索" onClick={() => onQuery("")}><X size={14} /></button>}
         </div>
         <select aria-label="论文排序" value={sort} onChange={(event) => onSort(event.target.value as PaperSort)} className="select compact">
@@ -547,6 +554,7 @@ export default function Library(props: Props) {
             {/* Batch G5: four高频 primary actions keep the floating bar one line tall. */}
             <button className="btn tiny primary" disabled={!onTranslateMany} onClick={() => onTranslateMany?.([...selected])}>批量翻译</button>
             <button className="btn tiny" disabled={!onOrganize} onClick={() => onOrganize?.([...selected])}>分类 / 标签</button>
+            <button className="btn tiny" disabled={!onOrganizeRemove} onClick={() => onOrganizeRemove?.([...selected])}>移除分类 / 标签</button>
             {onAutoTagMany && <button className="btn tiny" onClick={() => onAutoTagMany([...selected])}>AI 全文打标签</button>}
             <button ref={statusButton} className="btn tiny icon-text" disabled={!onMarkMany} aria-haspopup="menu" aria-expanded={!!statusMenu} onClick={() => setStatusMenu(statusMenu ? null : anchorOf(statusButton.current))}>标记状态<ChevronDown size={12} /></button>
             <button className="btn tiny danger" disabled={!onTrashMany} onClick={() => onTrashMany?.([...selected])}><Trash2 size={13} />移到回收站</button>

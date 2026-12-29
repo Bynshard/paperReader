@@ -1,7 +1,7 @@
 import { act, fireEvent, render, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import PdfPane, {extractFiguresFromPage, getEffectiveViewport, matchTextReference, resolvePdfDestination, rotateRectFromDisplay, rotateRectToDisplay, type PaneApi, pixelBudget} from '../src/PdfPane';
-const {pdf}=vi.hoisted(()=>({pdf:{getPage:vi.fn(),destroy:vi.fn(),cancel:vi.fn(),cleanup:vi.fn(),textCancel:vi.fn(),getDocument:vi.fn(),numPages:500}}));
+const {pdf,nativeLink,textLayer}=vi.hoisted(()=>({pdf:{getPage:vi.fn(),destroy:vi.fn(),cancel:vi.fn(),cleanup:vi.fn(),textCancel:vi.fn(),getDocument:vi.fn(),numPages:500},nativeLink:{current:null as any},textLayer:{current:'see Fig. 2'}}));
 vi.mock('pdfjs-dist',()=>({
   GlobalWorkerOptions:{},Util:{transform:(_a:any,b:any)=>b},
   getDocument:(options:any)=>pdf.getDocument(options) ?? {promise:Promise.resolve({numPages:pdf.numPages,getPage:pdf.getPage}),destroy:pdf.destroy},
@@ -13,7 +13,7 @@ vi.mock('pdfjs-dist',()=>({
       const container:HTMLElement|undefined=this.options?.container;
       if(container&&!container.querySelector('span')){
         const span=document.createElement('span');
-        span.textContent='see Fig. 2';
+        span.textContent=textLayer.current;
         container.append(span);
       }
     }
@@ -22,12 +22,15 @@ vi.mock('pdfjs-dist',()=>({
 }));
 beforeEach(()=>{
   vi.clearAllMocks();
+  nativeLink.current=null;
+  textLayer.current='see Fig. 2';
   pdf.numPages=500;
   vi.spyOn(HTMLCanvasElement.prototype,'getContext').mockReturnValue({} as CanvasRenderingContext2D);
   pdf.getPage.mockImplementation(async()=>({
-    getViewport:({scale}:any)=>({width:600*scale,height:800*scale,transform:[scale,0,0,-scale,0,800*scale]}),
+    getViewport:({scale}:any)=>({width:600*scale,height:800*scale,transform:[scale,0,0,-scale,0,800*scale],convertToViewportRectangle:(rect:number[])=>rect}),
     render:()=>({promise:Promise.resolve(),cancel:pdf.cancel}),
-    getTextContent:async()=>({items:[{str:'Page source text',transform:[1,0,0,10,10,700],width:80}]}),
+    getTextContent:async()=>({items:[{str:textLayer.current,transform:[1,0,0,10,10,700],width:80}]}),
+    getAnnotations:async()=>nativeLink.current ? [nativeLink.current] : [],
     cleanup:pdf.cleanup,
   }));
 });
@@ -339,6 +342,21 @@ describe('in-text reference matching (FEAT-AI-01)',()=>{
       expect(found).toHaveBeenCalledTimes(1);
       expect(found.mock.calls[0][0]).toMatchObject({kind:'figure',label:'Figure 2',number:'2',text:'Fig. 2'});
       expect(found.mock.calls[0][1]).toEqual({x:120,y:340});
+    } finally { view.unmount(); }
+  });
+  it('routes a native PDF citation annotation to the bibliography instead of a location preview',async()=>{
+    nativeLink.current={subtype:'Link',rect:[10,700,90,720],dest:[0,{name:'Fit'}]};
+    textLayer.current='prior work [5]';
+    const found=vi.fn();
+    const view=render(<PdfPane bytes={new Uint8Array([1])} scale={1} annotations={[]} side="source" onTextReference={found}/>);
+    try {
+      await waitFor(()=>expect(view.container.querySelector('.pdf-link')).not.toBeNull());
+      const link=view.container.querySelector<HTMLButtonElement>('.pdf-link')!;
+      Object.defineProperty(link,'getBoundingClientRect',{value:()=>({left:10,top:10,right:90,bottom:30,width:80,height:20})});
+      const span=view.container.querySelector<HTMLElement>('.textLayer span')!;
+      Object.defineProperty(span,'getBoundingClientRect',{value:()=>({left:10,top:10,right:90,bottom:30,width:80,height:20})});
+      fireEvent.click(link,{clientX:40,clientY:20});
+      expect(found).toHaveBeenCalledWith(expect.objectContaining({kind:'citation',number:'5'}),{x:40,y:20});
     } finally { view.unmount(); }
   });
   it('never resolves a reference while a text selection or a pan gesture is in progress',async()=>{

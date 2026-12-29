@@ -121,6 +121,15 @@ pub fn bulk_unassign(lib:&Library,p:&Value)->Result<Value> {
     }
     tx.commit()?;Ok(json!({"updated":unique.len(),"removed":removed}))
 }
+pub fn tag_create(lib:&Library,p:&Value)->Result<Value> {
+    let name=p["name"].as_str().unwrap_or("").trim();
+    ensure!(!name.is_empty()&&name.chars().count()<=100,"标签应为 1–100 字");
+    let id=uuid::Uuid::new_v4().to_string();
+    let conn=lib.conn();
+    ensure!(!conn.query_row("SELECT EXISTS(SELECT 1 FROM tags WHERE name=? COLLATE NOCASE)",[name],|r|r.get::<_,bool>(0))?,"已有同名标签");
+    conn.execute("INSERT INTO tags(id,name) VALUES(?,?)",params![id,name])?;
+    Ok(json!({"id":id,"name":name,"color":Value::Null}))
+}
 // Tags are addressed by id (what the taxonomy returns) or by their current
 // name, so both sidebar clicks and typed commands work.
 fn tag_lookup(tx:&rusqlite::Transaction,p:&Value)->Result<(String,String)> {

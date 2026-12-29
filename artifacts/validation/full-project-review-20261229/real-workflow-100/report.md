@@ -1,0 +1,105 @@
+# Real Electron workflow 100
+
+Passed 89
+Failed 11
+
+- 1. PASSED 01 真实桌面启动
+- 2. PASSED 02 userData 隔离
+- 3. PASSED 03 真实 PDF 导入
+- 4. PASSED 04 导入行可见
+- 5. PASSED 05 native list RPC
+- 6. PASSED 06 标题渲染
+- 7. PASSED 07 作者渲染
+- 8. PASSED 08 星标按钮
+- 9. PASSED 09 星标写库
+- 10. PASSED 10 重复导入去重
+- 11. PASSED 搜索场景 11 Attention
+- 12. PASSED 搜索场景 12 Vaswani
+- 13. PASSED 搜索场景 13 1706.03762
+- 14. PASSED 搜索场景 14 attention
+- 15. PASSED 搜索场景 15 Transformer
+- 16. PASSED 搜索场景 16 tag:Transformer
+- 17. PASSED 搜索场景 17 is:unread
+- 18. PASSED 搜索场景 18 is:favorite
+- 19. PASSED 搜索场景 19 pipeline
+- 20. PASSED 搜索场景 20 NO_RESULT_100
+- 21. PASSED 21 清除搜索
+- 22. PASSED 导航筛选 22 全部论文
+- 23. FAILED 导航筛选 23 未读 — locator.click: Timeout 15000ms exceeded.
+- 24. FAILED 导航筛选 24 星标 — locator.click: Timeout 15000ms exceeded.
+- 25. FAILED 导航筛选 25 回收站 — locator.click: Timeout 15000ms exceeded.
+- 26. PASSED 导航筛选 26 全部论文
+- 27. PASSED 27 目录管理入口
+- 28. PASSED 28 标签管理入口
+- 29. PASSED 29 显示列入口
+- 30. PASSED 30 批量选择栏
+- 31. PASSED 31 双击进入阅读器
+- 32. PASSED 32 原文 canvas
+- 33. PASSED 33 页码跳转
+- 34. PASSED 34 下一页
+- 35. PASSED 35 上一页
+- 36. PASSED 36 适应页宽
+- 37. PASSED 37 缩放选择
+- 38. PASSED 38 返回库
+- 39. PASSED 39 重新打开
+- 40. PASSED 40 选区工具栏
+- 41. PASSED 高亮颜色 41 黄色高亮
+- 42. PASSED 高亮颜色 42 绿色高亮
+- 43. PASSED 高亮颜色 43 蓝色高亮
+- 44. PASSED 高亮颜色 44 红色高亮
+- 45. PASSED 45 跨段选区
+- 46. PASSED 46 大范围选区
+- 47. PASSED 47 长选段翻译
+- 48. PASSED 长译文滚动 48
+- 49. PASSED 长译文滚动 49
+- 50. PASSED 长译文滚动 50
+- 51. PASSED 长译文滚动 51
+- 52. PASSED 长译文滚动 52
+- 53. PASSED 53 关闭选段翻译
+- 54. PASSED 54 左 Alt 追加
+- 55. PASSED 55 合并选段操作
+- 56. PASSED 56 合并翻译按钮可点击
+- 57. PASSED 57 合并源文可复制
+- 58. PASSED 58 清除合并翻译
+- 59. PASSED 59 翻译全文入口
+- 60. PASSED 60 翻译任务栏
+- 61. PASSED 61 译文 canvas
+- 62. PASSED 62 对照模式
+- 63. PASSED 63 译文 pane 可见
+- 64. PASSED 64 任务中心
+- 65. PASSED 65 返回论文库
+- 66. PASSED 66 AI 标签按钮
+- 67. PASSED 67 AI 标签生成
+- 68. PASSED 68 taxonomy 有 AI 标签
+- 69. PASSED 69 AI 回答入口
+- 70. PASSED 70 AI Markdown 表格
+- 71. PASSED 71 AI 公式
+- 72. PASSED 72 PDF 引用跳转、获取与翻译
+- 73. PASSED 73 返回库标签行
+- 74. PASSED 74 标签行显示
+- 75. PASSED 75 标签搜索
+- 76. PASSED 76 清除标签搜索
+- 77. PASSED 77 回收站移入
+- 78. FAILED 78 回收站筛选 — locator.click: Timeout 15000ms exceeded.
+- 79. FAILED 79 恢复论文 — locator.click: Timeout 15000ms exceeded.
+- 80. FAILED 80 恢复后回库 — AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:
+- 81. PASSED 81 扫描 PDF 导入
+- 82. PASSED 82 扫描 PDF 打开
+- 83. PASSED 83 强制 OCR
+- 84. PASSED 84 OCR 完成反馈
+- 85. PASSED 85 OCR 文本层
+- 86. PASSED 86 OCR 论文正文可查
+- 87. PASSED 87 返回扫描库
+- 88. PASSED 88 重启桌面端
+- 89. FAILED 89 重启后两篇论文 — AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:
+- 90. FAILED 90 重启后打开原文 — locator.dblclick: Timeout 15000ms exceeded.
+- 91. FAILED 91 重启后批注 — AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:
+- 92. PASSED 92 返回库
+- 93. FAILED 93 论文列表无空状态 — AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:
+- 94. PASSED 94 搜索清空稳定
+- 95. PASSED 95 页面无 JS error
+- 96. FAILED 96 流程状态完整 — AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:
+- 97. PASSED 97 报告累计用例数
+- 98. PASSED 98 失败记录含原因
+- 99. PASSED 99 真实 Electron 标记
+- 100. PASSED 100 结果可复现

@@ -32,12 +32,13 @@ describe('virtual paper library',()=>{
 describe('library organization controls',()=>{
   it('selects the current page for classification and edits a short note without opening a PDF',async()=>{
     const first={...paper(1),short_note:'旧速记',citation_count:0,citation_source:'Crossref'},second=paper(2);
-    const p={...props([first,second]),onOrganize:vi.fn(),onShortNote:vi.fn().mockResolvedValue(undefined)};
+    const p={...props([first,second]),onOrganize:vi.fn(),onOrganizeRemove:vi.fn(),onShortNote:vi.fn().mockResolvedValue(undefined)};
     render(<Library {...p}/>);
     fireEvent.click(screen.getByRole('button',{name:'卡片',exact:true}));
     await screen.findByText('Paper 1');
     fireEvent.click(screen.getByLabelText('选择当前页论文'));
     fireEvent.click(within(screen.getByRole('toolbar',{name:'批量操作'})).getByRole('button',{name:'分类 / 标签',exact:true}));expect(p.onOrganize).toHaveBeenCalledWith(['1','2']);
+    fireEvent.click(within(screen.getByRole('toolbar',{name:'批量操作'})).getByRole('button',{name:'移除分类 / 标签',exact:true}));expect(p.onOrganizeRemove).toHaveBeenCalledWith(['1','2']);
     fireEvent.click(screen.getAllByRole('button',{name:'速记',exact:true})[0]);
     fireEvent.change(screen.getByLabelText('一句话速记 Paper 1'),{target:{value:'一句话记住关键贡献'}});fireEvent.click(screen.getByRole('button',{name:'保存速记'}));
     await waitFor(()=>expect(p.onShortNote).toHaveBeenCalledWith(expect.objectContaining({id:'1',updated_at:1}),'一句话记住关键贡献'));

@@ -364,7 +364,7 @@ export default function Inspector({ paper, loading, error, categories = [], onCl
           </section>
 
           <section className="inspector-section">
-            <div className="inspector-section-title"><Tag size={14} />分类与标签</div>
+            <div className="inspector-section-title"><Tag size={14} />分类（目录）</div>
             <div className="pill-list">
               {rows.length === 0 && <span className="muted small">还没有分类</span>}
               {rows.map((row) => <label key={row.id} className={`pill ${categoryIds.includes(row.id) ? "on" : ""}`} title={row.path}>
@@ -373,7 +373,7 @@ export default function Inspector({ paper, loading, error, categories = [], onCl
                 <span>{row.path}</span>
               </label>)}
             </div>
-            <label>标签（逗号分隔）<input aria-label="详情标签" value={tags} readOnly={filling} onChange={(e) => changeTags(e.target.value)} /></label>
+            <label>标签（逗号分隔）<input aria-label="详情标签" value={tags} readOnly={filling} placeholder="没有标签" onChange={(e) => changeTags(e.target.value)} /></label>
           </section>
 
           <section className="inspector-section">

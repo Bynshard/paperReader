@@ -382,6 +382,7 @@ export const api = {
   folderMerge: (source_id:string,target_id:string) => bridge().call('folder_merge',{source_id,target_id}) as Promise<{ok:boolean;papers_moved:number;reparented:number}>,
   tagRename: (tag_id:string,new_name:string) => bridge().call('tag_rename',{tag_id,new_name}) as Promise<import('./types').Tag>,
   tagSetColor: (tag_id:string,color:string) => bridge().call('tag_set_color',{tag_id,color}) as Promise<import('./types').Tag>,
+  tagCreate: (name:string) => bridge().call('tag_create',{name}) as Promise<import('./types').Tag>,
   tagDelete: (tag_id:string) => bridge().call('tag_delete',{tag_id}) as Promise<{ok:boolean;deleted:string;papers_unassigned:number}>,
   listDuplicates: () => bridge().call('list_duplicates',{}) as Promise<{count:number;groups:{kind:string;key:string;paper_ids:string[];count:number}[]}>,
   refreshMetadata: (paper_id:string,force=false,arxiv_only=false) => bridge().call('refresh_metadata',{paper_id,force,...(arxiv_only ? { arxiv_only } : {})},90000) as Promise<Paper & {metadata_source?:string;updated_fields?:string[]}>,

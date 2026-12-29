@@ -545,7 +545,7 @@ const PageView = memo(function PageView({ doc, index, scale, rotation, annotatio
   focus?: number[];
   onNativeText?: (index: number, hasText: boolean) => void;
   onHighlightClick?: (annotation: Annotation, x: number, y: number) => void;
-  onLink?: (dest: unknown, anchor?: { x: number; y: number }) => void;
+  onLink?: (dest: unknown, anchor?: { x: number; y: number }, reference?: TextReference) => void;
   findHits?: { bbox: number[]; globalIndex: number }[];
   activeMatchIndex?: number;
   alignedBox?: number[] | null;
@@ -559,6 +559,31 @@ const PageView = memo(function PageView({ doc, index, scale, rotation, annotatio
   const [crop, setCrop] = useState<Crop | null>(null);
   const [error, setError] = useState("");
   const [links, setLinks] = useState<LinkBox[]>([]);
+
+  /**
+   * Native PDF annotations often cover the visible citation glyph. In that
+   * case the click never reaches the text layer, so recover the text whose
+   * rendered boxes overlap the annotation before falling back to a page
+   * preview. This keeps ordinary internal links unchanged while making
+   * `[5]` behave exactly like a plain text citation click.
+   */
+  const citationInLink = (event: React.MouseEvent<HTMLButtonElement>): TextReference | null => {
+    const button = event.currentTarget;
+    const linkRect = button.getBoundingClientRect();
+    if (linkRect.width <= 0 || linkRect.height <= 0) return null;
+    const spans = Array.from(mount.current?.querySelectorAll<HTMLElement>(".textLayer span") ?? [])
+      .map((span) => ({ span, rect: span.getBoundingClientRect() }))
+      .filter(({ rect }) => {
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        const overlapX = Math.min(linkRect.right, rect.right) - Math.max(linkRect.left, rect.left);
+        const overlapY = Math.min(linkRect.bottom, rect.bottom) - Math.max(linkRect.top, rect.top);
+        return overlapX > 0 && overlapY > 0 && overlapX * overlapY >= rect.width * rect.height * 0.2;
+      })
+      .sort((a, b) => a.rect.top - b.rect.top || a.rect.left - b.rect.left);
+    const text = spans.map(({ span }) => (span.textContent || "").replace(/\s+/g, " ").trim()).filter(Boolean).join(" ");
+    const match = matchTextReference(text);
+    return match?.kind === "citation" ? match : null;
+  };
 
   useEffect(() => () => {
     const mountEl = mount.current;
@@ -746,7 +771,11 @@ const PageView = memo(function PageView({ doc, index, scale, rotation, annotatio
     {links.length > 0 && <div className="linkLayer">
       {links.map((box, key) => box.url
         ? <a key={key} className="pdf-link" href={box.url} target="_blank" rel="noopener noreferrer" title={box.url} style={{ left: box.left, top: box.top, width: box.width, height: box.height }} />
-        : <button key={key} type="button" className="pdf-link" title="预览并跳转到文中位置" onClick={(event) => onLink?.(box.dest, { x: event.clientX, y: event.clientY })} style={{ left: box.left, top: box.top, width: box.width, height: box.height }} />)}
+        : <button key={key} type="button" className="pdf-link" title="预览并跳转到文中位置" onClick={(event) => {
+          const reference = citationInLink(event);
+          if (reference) event.stopPropagation();
+          onLink?.(box.dest, { x: event.clientX, y: event.clientY }, reference ?? undefined);
+        }} style={{ left: box.left, top: box.top, width: box.width, height: box.height }} />)}
     </div>}
     <div className="highlightLayer">
       {annotations.flatMap((a) => a.rects.map((r, i) => {
@@ -1029,9 +1058,13 @@ export default function PdfPane(props: Props) {
   };
   const onNativeText = useCallback((index: number, hasText: boolean) => { latest.current.onNativeText?.(index, hasText); }, []);
   const onHighlightClick = useCallback((annotation: Annotation, x: number, y: number) => { latest.current.onHighlightClick?.(annotation, { x, y }); }, []);
-  const resolveDest = useCallback(async (dest: unknown, anchor?: { x: number; y: number }) => {
+  const resolveDest = useCallback(async (dest: unknown, anchor?: { x: number; y: number }, reference?: TextReference) => {
     const document = state.current.doc;
     if (!document || dest == null) return;
+    if (reference?.kind === "citation") {
+      latest.current.onTextReference?.(reference, anchor);
+      return;
+    }
     try {
       const target = await resolvePdfDestination(document, dest);
       if (target && state.current.doc === document) latest.current.onInternalLink?.(target.page, target.fraction, anchor, {

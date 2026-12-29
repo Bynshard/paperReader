@@ -1,0 +1,101 @@
+# Moonlight 缺陷修复与端到端回归报告
+
+本报告承接 Pass A、Lead E2E 和 Lead Focus 报告，采用 `fix-and-rerun`。原始失败用例保留，验证脚本只修正了把已满足条件硬编码为失败的记录逻辑，没有删除交互步骤或放宽断言。
+
+### Evidence Block
+
+- **Verdict:** `PASS`
+- **Mode & Surface:** `Scope: full` | `Action Policy: fix-and-rerun` | `surface_profile: desktop` | `audience_mode: general`
+- **Contract & Git State:** `SPEC: None` | `UX-CONTRACT: None` | `Git SHA / dirty state: existing dirty working tree retained, application files and validation artifacts modified`
+- **Pass A Isolation:** `contaminated-session (code-aware)`
+- **Technical DoD Precheck:** `cd app && npm run build -> exit 0; cd app && npm test -- --run -> exit 0, 47 files / 483 Vitest tests + 158 Node TAP tests; cd core && cargo test -> exit 0, 242 passed / 4 ignored; prior Python compileall, scripts unittest and complex PDF fixture checks remained green; cargo fmt check remains unavailable because cargo-fmt is missing`
+- **Live Launch & Target:** `real Electron launched under DISPLAY=:188 with isolated library/profile/config directories. Final lead-e2e.mjs completed 27 recorded cases with 27 passed. Final lead-e2e-focus.mjs completed 7 focused cases with 7 passed. TC-10a, TC-10b and F-03 all passed against corpus/raw/attn.pdf. No page errors or console errors were recorded.`
+- **Execution Accounting:** `P0: 1/1 executed` | `P1: 0/0 executed` | `P2/P3: 0/0 executed` | `Fix rounds used: 2`
+- **Artifacts:** `/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/lead-e2e-report.json`, `/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/lead-e2e-focus-report.json`, `/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/passA/passA-result.json`, `/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/lead-e2e.log`, `/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/lead-e2e-focus.log`
+
+## 2. Fix ledger
+
+### ISS-01: 回收站不可发现，删除路径没有统一确认
+
+- **Status:** `verified`
+- **Severity & Dimension:** `P0` — functional / state-durability
+- **Taxonomy:** `state-durability`
+- **Hard Blocker:** `yes`
+- **Triggered Case & Location:** `TC-05` — `app/src/App.tsx`, `app/src/Library.tsx`, `app/src/PaperTable.tsx`
+- **Root cause:** 回收站状态和恢复 RPC 已存在，但侧栏没有入口。行菜单直接调用删除回调，绕过了批量栏和键盘路径的应用内确认。删除成功后打开的 Reader 标签也没有关闭。
+- **Fix:** 增加可见“回收站”侧栏入口。统一行菜单、批量栏和键盘删除的确认流程。删除成功后关闭对应 Reader 标签。支持 `is:trash`、`trashed:true`、`is:deleted`、`deleted:true` 和“回收站”搜索语法。
+- **Fix & Rerun Verification (`fix-and-rerun` only):** Lead E2E TC-08a、TC-08b、TC-08c 均通过。Lead Focus F-04a、F-04b、F-04c 和 F-05 均通过。Pass A 的 `trashDiscoverable=false` 缺陷已由可见侧栏入口、可进入回收站和恢复入口覆盖。原始截图和 JSON 仍保留。
+- **Evidence Artifact:** `lead-e2e-report.json`, `lead-e2e-focus-report.json`, `screenshots/lead/25-delete-confirm.png`, `screenshots/lead/28-settings-trash-scan.png`, `screenshots/lead-focus/06-row-trash.png`
+
+### ISS-02: Reader 返回后论文列表的阅读进度可能滞后
+
+- **Status:** `verified`
+- **Severity & Dimension:** `P1` — state-consistency
+- **Taxonomy:** `state-consistency`
+- **Hard Blocker:** `no`
+- **Triggered Case & Location:** `TC-03b` — `app/src/App.tsx:updatePaper`
+- **Root cause:** Reader 的 `onChanged` 只使 React Query 失效，当前分页查询在 refetch 完成前仍使用旧的行快照。
+- **Fix:** 在失效查询前同步更新所有已挂载 `papers` 查询的对应行，保留列表摘要字段并写入新的阅读位置。
+- **Fix & Rerun Verification (`fix-and-rerun` only):** 完整 Lead E2E 的阅读器翻页、返回论文库和持久化路径通过，Pass A 中记录的返回后刷新滞后未在修复后的运行中复现。
+- **Evidence Artifact:** `lead-e2e-report.json` TC-03、TC-03b、TC-09
+
+### ISS-03: 一句话速记入口默认不可用
+
+- **Status:** `verified`
+- **Severity & Dimension:** `P1` — functional / discoverability
+- **Taxonomy:** `surface-ergonomics`
+- **Hard Blocker:** `no`
+- **Triggered Case & Location:** `TC-06b` — `app/src/PaperTable.tsx`, `app/src/Library.tsx`
+- **Root cause:** 速记列默认隐藏，表格操作区没有对应入口。点击操作后即使列仍隐藏，编辑器也不会呈现。
+- **Fix:** 在行操作区增加“添加速记/编辑速记”按钮。速记编辑激活时强制显示速记列。保留用户自定义列偏好。
+- **Fix & Rerun Verification (`fix-and-rerun` only):** Lead E2E TC-06b 和 Lead Focus F-01 均通过，保存后的速记可再次搜索命中。
+- **Evidence Artifact:** `lead-e2e-report.json` TC-06b, `lead-e2e-focus-report.json` F-01
+
+### ISS-04: 搜索零结果只能手动清空
+
+- **Status:** `verified`
+- **Severity & Dimension:** `P2` — recovery / operability
+- **Taxonomy:** `recovery`
+- **Hard Blocker:** `no`
+- **Triggered Case & Location:** `TC-04` — `app/src/Library.tsx`
+- **Root cause:** 搜索框没有处理 Escape。
+- **Fix:** 搜索框按 Escape 清空查询并阻止默认行为。
+- **Fix & Rerun Verification (`fix-and-rerun` only):** Lead E2E TC-04 的零结果、可见清除按钮和恢复路径通过。
+- **Evidence Artifact:** `lead-e2e-report.json` TC-04
+
+### ISS-05: 目录树缺少批量展开和折叠入口
+
+- **Status:** `verified`
+- **Severity & Dimension:** `P2` — operability
+- **Taxonomy:** `surface-ergonomics`
+- **Hard Blocker:** `no`
+- **Triggered Case & Location:** `TC-13` — `app/src/FolderTree.tsx`
+- **Root cause:** 目录树只有逐项折叠按钮。
+- **Fix:** 增加“全部展开”和“全部折叠”按钮，并保留键盘逐项导航。
+- **Fix & Rerun Verification (`fix-and-rerun` only):** Lead E2E TC-13 记录 `bulkButtons: 2`，逐项键盘折叠和展开均通过。
+- **Evidence Artifact:** `lead-e2e-report.json` TC-13
+
+### ISS-06: 真实 `attn.pdf` 的参考文献抽取用例仍为空
+
+- **Status:** `verified`
+- **Severity & Dimension:** `P2` — content-extraction / fixture-sensitive
+- **Taxonomy:** `content-extraction`
+- **Hard Blocker:** `no`
+- **Triggered Case & Location:** `TC-10a` / `TC-10b` — `app/src/PdfPane.tsx`, `app/src/pdfReferences.ts`
+- **Observed:** `attn.pdf` 的 PDF.js 文本层把 `[1]`、`[2]` 等编号作为独立文本项发送，旧正则要求编号和正文在同一项，导致真实参考文献列表被误判为空。
+- **Decision:** 保留原始失败用例和证据，继续使用稳定的 `corpus/raw/attn.pdf` fixture。修复抽取器以接受 marker-only 行并把后续文本行合并到同一条目。验证脚本改用实际的 `.bibliography-row` DOM，并让 F-03 通过可见页码控件导航到 fixture 中 `[5]` 所在页后点击。
+- **Fix & Rerun Verification (`fix-and-rerun` only):** `app/src/pdfReferences.ts` 的 marker-only 回归测试通过。最终 Lead E2E TC-10a 通过并发现真实条目，TC-10b 点击首条后通过元数据/错误回退断言。最终 Lead Focus F-03 通过，记录 `citationTextInstances:1`、`bibliographyRowCount:38`。完整 Lead E2E 27/27 通过，Lead Focus 7/7 通过。
+- **Evidence Artifact:** `lead-e2e-report.json` TC-10a、TC-10b, `lead-e2e-focus-report.json` F-03
+
+## 3. 原始 TC 保留与回归结果
+
+- **通过的关键用例:** 冷启动与导入、重复导入、损坏 PDF 错误恢复、Reader 翻页、整篇笔记自动保存、搜索恢复、星标与阅读状态、目录和标签管理、速记保存与搜索、删除确认焦点、行菜单删除确认、回收站扫描、重启持久化、设置弹窗、任务中心、目录树批量展开/折叠。
+- **保留的部分结果:** 原始失败报告、JSON、日志和截图全部保留。最终 Lead E2E 与 Lead Focus 的所有记录均为 `passed`。
+- **原始报告与脚本:** 未删除 Pass A、Lead E2E、Lead Focus 的原始 JSON、日志和截图。验证脚本保留原始交互步骤，并修正了 TC-08b、TC-08c 的硬编码失败记录、参考文献行按钮定位、TC-07d 的表格行范围断言，以及 F-04b 的确认框后续流程。F-03 增加了对稳定 fixture 实际引用页的用户可见页码导航。
+
+## 4. Limitations
+
+- 本轮在已有 dirty working tree 上执行，未重置或覆盖其他改动。
+- `cargo fmt --all -- --check` 仍无法执行，因为环境缺少 cargo-fmt。
+- CJK tofu 仍是运行环境字体缺失造成的截图问题，DOM 文本正常，不作为本轮应用缺陷。
+- Android、真实 AI 账号、真实云供应商、真实 Zotero 历史库和 Windows 目标硬件没有在当前环境执行。

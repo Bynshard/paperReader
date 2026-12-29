@@ -1,0 +1,716 @@
+{
+  "total": 100,
+  "passed": 100,
+  "failed": 0,
+  "cases": [
+    {
+      "id": 1,
+      "name": "01 真实桌面启动",
+      "status": "passed",
+      "duration_ms": 0.17,
+      "result": null
+    },
+    {
+      "id": 2,
+      "name": "02 userData 隔离",
+      "status": "passed",
+      "duration_ms": 4.63,
+      "result": null
+    },
+    {
+      "id": 3,
+      "name": "03 真实 PDF 导入",
+      "status": "passed",
+      "duration_ms": 528.27,
+      "result": null
+    },
+    {
+      "id": 4,
+      "name": "04 导入行可见",
+      "status": "passed",
+      "duration_ms": 3.89,
+      "result": null
+    },
+    {
+      "id": 5,
+      "name": "05 native list RPC",
+      "status": "passed",
+      "duration_ms": 11.31,
+      "result": null
+    },
+    {
+      "id": 6,
+      "name": "06 标题渲染",
+      "status": "passed",
+      "duration_ms": 4.61,
+      "result": null
+    },
+    {
+      "id": 7,
+      "name": "07 作者渲染",
+      "status": "passed",
+      "duration_ms": 3.67,
+      "result": null
+    },
+    {
+      "id": 8,
+      "name": "08 星标按钮",
+      "status": "passed",
+      "duration_ms": 50.84,
+      "result": null
+    },
+    {
+      "id": 9,
+      "name": "09 星标写库",
+      "status": "passed",
+      "duration_ms": 16.34,
+      "result": null
+    },
+    {
+      "id": 10,
+      "name": "10 重复导入去重",
+      "status": "passed",
+      "duration_ms": 218.16,
+      "result": null
+    },
+    {
+      "id": 11,
+      "name": "搜索场景 11 Attention",
+      "status": "passed",
+      "duration_ms": 277.01,
+      "result": null
+    },
+    {
+      "id": 12,
+      "name": "搜索场景 12 Vaswani",
+      "status": "passed",
+      "duration_ms": 312.23,
+      "result": null
+    },
+    {
+      "id": 13,
+      "name": "搜索场景 13 1706.03762",
+      "status": "passed",
+      "duration_ms": 319.48,
+      "result": null
+    },
+    {
+      "id": 14,
+      "name": "搜索场景 14 attention",
+      "status": "passed",
+      "duration_ms": 334.64,
+      "result": null
+    },
+    {
+      "id": 15,
+      "name": "搜索场景 15 Transformer",
+      "status": "passed",
+      "duration_ms": 329.7,
+      "result": null
+    },
+    {
+      "id": 16,
+      "name": "搜索场景 16 tag:Transformer",
+      "status": "passed",
+      "duration_ms": 296.88,
+      "result": null
+    },
+    {
+      "id": 17,
+      "name": "搜索场景 17 is:unread",
+      "status": "passed",
+      "duration_ms": 297.63,
+      "result": null
+    },
+    {
+      "id": 18,
+      "name": "搜索场景 18 is:favorite",
+      "status": "passed",
+      "duration_ms": 304.45,
+      "result": null
+    },
+    {
+      "id": 19,
+      "name": "搜索场景 19 pipeline",
+      "status": "passed",
+      "duration_ms": 319.02,
+      "result": null
+    },
+    {
+      "id": 20,
+      "name": "搜索场景 20 NO_RESULT_100",
+      "status": "passed",
+      "duration_ms": 87.2,
+      "result": null
+    },
+    {
+      "id": 21,
+      "name": "21 清除搜索",
+      "status": "passed",
+      "duration_ms": 320.55,
+      "result": null
+    },
+    {
+      "id": 22,
+      "name": "导航筛选 22 全部论文",
+      "status": "passed",
+      "duration_ms": 45.09,
+      "result": null
+    },
+    {
+      "id": 23,
+      "name": "导航筛选 23 未读",
+      "status": "passed",
+      "duration_ms": 57.99,
+      "result": null
+    },
+    {
+      "id": 24,
+      "name": "导航筛选 24 星标",
+      "status": "passed",
+      "duration_ms": 113.96,
+      "result": null
+    },
+    {
+      "id": 25,
+      "name": "导航筛选 25 回收站",
+      "status": "passed",
+      "duration_ms": 120.01,
+      "result": null
+    },
+    {
+      "id": 26,
+      "name": "导航筛选 26 全部论文",
+      "status": "passed",
+      "duration_ms": 124.47,
+      "result": null
+    },
+    {
+      "id": 27,
+      "name": "27 目录管理入口",
+      "status": "passed",
+      "duration_ms": 122.37,
+      "result": null
+    },
+    {
+      "id": 28,
+      "name": "28 标签管理入口",
+      "status": "passed",
+      "duration_ms": 110.64,
+      "result": null
+    },
+    {
+      "id": 29,
+      "name": "29 显示列入口",
+      "status": "passed",
+      "duration_ms": 116.7,
+      "result": null
+    },
+    {
+      "id": 30,
+      "name": "30 批量选择栏",
+      "status": "passed",
+      "duration_ms": 317.7,
+      "result": null
+    },
+    {
+      "id": 31,
+      "name": "31 双击进入阅读器",
+      "status": "passed",
+      "duration_ms": 353.35,
+      "result": null
+    },
+    {
+      "id": 32,
+      "name": "32 原文 canvas",
+      "status": "passed",
+      "duration_ms": 1.46,
+      "result": null
+    },
+    {
+      "id": 33,
+      "name": "33 页码跳转",
+      "status": "passed",
+      "duration_ms": 23.47,
+      "result": null
+    },
+    {
+      "id": 34,
+      "name": "34 下一页",
+      "status": "passed",
+      "duration_ms": 48.42,
+      "result": null
+    },
+    {
+      "id": 35,
+      "name": "35 上一页",
+      "status": "passed",
+      "duration_ms": 55.32,
+      "result": null
+    },
+    {
+      "id": 36,
+      "name": "36 适应页宽",
+      "status": "passed",
+      "duration_ms": 44,
+      "result": null
+    },
+    {
+      "id": 37,
+      "name": "37 缩放选择",
+      "status": "passed",
+      "duration_ms": 20.37,
+      "result": [
+        "1.25"
+      ]
+    },
+    {
+      "id": 38,
+      "name": "38 返回库",
+      "status": "passed",
+      "duration_ms": 108.48,
+      "result": null
+    },
+    {
+      "id": 39,
+      "name": "39 重新打开",
+      "status": "passed",
+      "duration_ms": 170.74,
+      "result": null
+    },
+    {
+      "id": 40,
+      "name": "40 选区工具栏",
+      "status": "passed",
+      "duration_ms": 123.29,
+      "result": null
+    },
+    {
+      "id": 41,
+      "name": "高亮颜色 41 黄色高亮",
+      "status": "passed",
+      "duration_ms": 155.46,
+      "result": null
+    },
+    {
+      "id": 42,
+      "name": "高亮颜色 42 绿色高亮",
+      "status": "passed",
+      "duration_ms": 58.52,
+      "result": null
+    },
+    {
+      "id": 43,
+      "name": "高亮颜色 43 蓝色高亮",
+      "status": "passed",
+      "duration_ms": 61.33,
+      "result": null
+    },
+    {
+      "id": 44,
+      "name": "高亮颜色 44 红色高亮",
+      "status": "passed",
+      "duration_ms": 69.52,
+      "result": null
+    },
+    {
+      "id": 45,
+      "name": "45 跨段选区",
+      "status": "passed",
+      "duration_ms": 8.55,
+      "result": null
+    },
+    {
+      "id": 46,
+      "name": "46 大范围选区",
+      "status": "passed",
+      "duration_ms": 9.6,
+      "result": null
+    },
+    {
+      "id": 47,
+      "name": "47 长选段翻译",
+      "status": "passed",
+      "duration_ms": 65.9,
+      "result": null
+    },
+    {
+      "id": 48,
+      "name": "长译文滚动 48",
+      "status": "passed",
+      "duration_ms": 9.79,
+      "result": null
+    },
+    {
+      "id": 49,
+      "name": "长译文滚动 49",
+      "status": "passed",
+      "duration_ms": 6.94,
+      "result": null
+    },
+    {
+      "id": 50,
+      "name": "长译文滚动 50",
+      "status": "passed",
+      "duration_ms": 7.83,
+      "result": null
+    },
+    {
+      "id": 51,
+      "name": "长译文滚动 51",
+      "status": "passed",
+      "duration_ms": 5.58,
+      "result": null
+    },
+    {
+      "id": 52,
+      "name": "长译文滚动 52",
+      "status": "passed",
+      "duration_ms": 5.73,
+      "result": null
+    },
+    {
+      "id": 53,
+      "name": "53 关闭选段翻译",
+      "status": "passed",
+      "duration_ms": 41.56,
+      "result": null
+    },
+    {
+      "id": 54,
+      "name": "54 左 Alt 追加",
+      "status": "passed",
+      "duration_ms": 619.91,
+      "result": null
+    },
+    {
+      "id": 55,
+      "name": "55 合并选段操作",
+      "status": "passed",
+      "duration_ms": 9.18,
+      "result": null
+    },
+    {
+      "id": 56,
+      "name": "56 合并翻译按钮可点击",
+      "status": "passed",
+      "duration_ms": 85.96,
+      "result": null
+    },
+    {
+      "id": 57,
+      "name": "57 合并源文可复制",
+      "status": "passed",
+      "duration_ms": 50.53,
+      "result": null
+    },
+    {
+      "id": 58,
+      "name": "58 清除合并翻译",
+      "status": "passed",
+      "duration_ms": 36.53,
+      "result": null
+    },
+    {
+      "id": 59,
+      "name": "59 翻译全文入口",
+      "status": "passed",
+      "duration_ms": 97.87,
+      "result": null
+    },
+    {
+      "id": 60,
+      "name": "60 翻译任务栏",
+      "status": "passed",
+      "duration_ms": 32.23,
+      "result": null
+    },
+    {
+      "id": 61,
+      "name": "61 译文 canvas",
+      "status": "passed",
+      "duration_ms": 216.96,
+      "result": null
+    },
+    {
+      "id": 62,
+      "name": "62 对照模式",
+      "status": "passed",
+      "duration_ms": 35.19,
+      "result": null
+    },
+    {
+      "id": 63,
+      "name": "63 译文 pane 可见",
+      "status": "passed",
+      "duration_ms": 1.86,
+      "result": null
+    },
+    {
+      "id": 64,
+      "name": "64 任务中心",
+      "status": "passed",
+      "duration_ms": 172.12,
+      "result": null
+    },
+    {
+      "id": 65,
+      "name": "65 返回论文库",
+      "status": "passed",
+      "duration_ms": 8.97,
+      "result": null
+    },
+    {
+      "id": 66,
+      "name": "66 AI 标签按钮",
+      "status": "passed",
+      "duration_ms": 186.39,
+      "result": null
+    },
+    {
+      "id": 67,
+      "name": "67 AI 标签生成",
+      "status": "passed",
+      "duration_ms": 77.12,
+      "result": null
+    },
+    {
+      "id": 68,
+      "name": "68 taxonomy 有 AI 标签",
+      "status": "passed",
+      "duration_ms": 5.46,
+      "result": null
+    },
+    {
+      "id": 69,
+      "name": "69 AI 回答入口",
+      "status": "passed",
+      "duration_ms": 118.62,
+      "result": null
+    },
+    {
+      "id": 70,
+      "name": "70 AI Markdown 表格",
+      "status": "passed",
+      "duration_ms": 99.42,
+      "result": null
+    },
+    {
+      "id": 71,
+      "name": "71 AI 公式",
+      "status": "passed",
+      "duration_ms": 2.12,
+      "result": null
+    },
+    {
+      "id": 72,
+      "name": "72 PDF 引用跳转、获取与翻译",
+      "status": "passed",
+      "duration_ms": 1114.18,
+      "result": null
+    },
+    {
+      "id": 73,
+      "name": "73 返回库标签行",
+      "status": "passed",
+      "duration_ms": 62.53,
+      "result": null
+    },
+    {
+      "id": 74,
+      "name": "74 标签行显示",
+      "status": "passed",
+      "duration_ms": 1.93,
+      "result": null
+    },
+    {
+      "id": 75,
+      "name": "75 标签搜索",
+      "status": "passed",
+      "duration_ms": 309.79,
+      "result": null
+    },
+    {
+      "id": 76,
+      "name": "76 清除标签搜索",
+      "status": "passed",
+      "duration_ms": 25.94,
+      "result": null
+    },
+    {
+      "id": 77,
+      "name": "77 回收站移入",
+      "status": "passed",
+      "duration_ms": 169.47,
+      "result": null
+    },
+    {
+      "id": 78,
+      "name": "78 回收站筛选",
+      "status": "passed",
+      "duration_ms": 47.87,
+      "result": null
+    },
+    {
+      "id": 79,
+      "name": "79 恢复论文",
+      "status": "passed",
+      "duration_ms": 186.42,
+      "result": null
+    },
+    {
+      "id": 80,
+      "name": "80 恢复后回库",
+      "status": "passed",
+      "duration_ms": 92.64,
+      "result": null
+    },
+    {
+      "id": 81,
+      "name": "81 扫描 PDF 导入",
+      "status": "passed",
+      "duration_ms": 279.17,
+      "result": null
+    },
+    {
+      "id": 82,
+      "name": "82 扫描 PDF 打开",
+      "status": "passed",
+      "duration_ms": 227.7,
+      "result": null
+    },
+    {
+      "id": 83,
+      "name": "83 强制 OCR",
+      "status": "passed",
+      "duration_ms": 187.53,
+      "result": null
+    },
+    {
+      "id": 84,
+      "name": "84 OCR 完成反馈",
+      "status": "passed",
+      "duration_ms": 4838.33,
+      "result": null
+    },
+    {
+      "id": 85,
+      "name": "85 OCR 文本层",
+      "status": "passed",
+      "duration_ms": 2.95,
+      "result": null
+    },
+    {
+      "id": 86,
+      "name": "86 OCR 论文正文可查",
+      "status": "passed",
+      "duration_ms": 15.15,
+      "result": null
+    },
+    {
+      "id": 87,
+      "name": "87 返回扫描库",
+      "status": "passed",
+      "duration_ms": 66.35,
+      "result": null
+    },
+    {
+      "id": 88,
+      "name": "88 重启桌面端",
+      "status": "passed",
+      "duration_ms": 471.76,
+      "result": null
+    },
+    {
+      "id": 89,
+      "name": "89 重启后两篇论文",
+      "status": "passed",
+      "duration_ms": 3.33,
+      "result": null
+    },
+    {
+      "id": 90,
+      "name": "90 重启后打开原文",
+      "status": "passed",
+      "duration_ms": 410.14,
+      "result": null
+    },
+    {
+      "id": 91,
+      "name": "91 重启后批注",
+      "status": "passed",
+      "duration_ms": 1.76,
+      "result": null
+    },
+    {
+      "id": 92,
+      "name": "92 返回库",
+      "status": "passed",
+      "duration_ms": 99.37,
+      "result": null
+    },
+    {
+      "id": 93,
+      "name": "93 论文列表无空状态",
+      "status": "passed",
+      "duration_ms": 1.4,
+      "result": null
+    },
+    {
+      "id": 94,
+      "name": "94 搜索清空稳定",
+      "status": "passed",
+      "duration_ms": 82.35,
+      "result": null
+    },
+    {
+      "id": 95,
+      "name": "95 页面无 JS error",
+      "status": "passed",
+      "duration_ms": 0.1,
+      "result": null
+    },
+    {
+      "id": 96,
+      "name": "96 流程状态完整",
+      "status": "passed",
+      "duration_ms": 0.05,
+      "result": null
+    },
+    {
+      "id": 97,
+      "name": "97 报告累计用例数",
+      "status": "passed",
+      "duration_ms": 0.04,
+      "result": null
+    },
+    {
+      "id": 98,
+      "name": "98 失败记录含原因",
+      "status": "passed",
+      "duration_ms": 0.12,
+      "result": null
+    },
+    {
+      "id": 99,
+      "name": "99 真实 Electron 标记",
+      "status": "passed",
+      "duration_ms": 0.12,
+      "result": null
+    },
+    {
+      "id": 100,
+      "name": "100 结果可复现",
+      "status": "passed",
+      "duration_ms": 0.05,
+      "result": null
+    }
+  ],
+  "page_errors": [],
+  "meta": {
+    "actual_electron": true,
+    "fixture": "/home/bynshard/paperReader/corpus/raw/attn.pdf",
+    "scan": "/tmp/moonlight-workflow-100-g6pI6p/scan.pdf"
+  },
+  "finished_at": "2026-12-29T03:04:28.491Z"
+}

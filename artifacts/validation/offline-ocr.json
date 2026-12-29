@@ -1,0 +1,60 @@
+{
+  "scope": "Vendored browser OCR assets plus real local Tesseract WASM recognition of samples/generated/scanned-page.pdf; no network, no remote model",
+  "assets": {
+    "app/public/ocr": {
+      "worker.min.js": {
+        "bytes": 111307,
+        "sha256": "576b7df7e3393e137e51849357c9adb53fe7ac1bb69bfa06cf3d61520f182c6d"
+      },
+      "eng.traineddata.gz": {
+        "bytes": 10923060,
+        "sha256": "ed350f3752f81ee8f38769edc14d92d997dababe23b565c59879372cc46a2468"
+      },
+      "chi_sim.traineddata.gz": {
+        "bytes": 20159757,
+        "sha256": "59388039851e4d1293d729c183fd8c1fa9bbbb959eed996e945024671e68c1d6"
+      },
+      "tesseract-core-lstm.wasm": {
+        "bytes": 2855361,
+        "sha256": "66b17df6e20c5329a17ffa9c202a47eaa3e32500b253d4c7f38e7f2bc01457c3"
+      }
+    },
+    "app/dist/ocr": {
+      "worker.min.js": {
+        "bytes": 111307,
+        "sha256": "576b7df7e3393e137e51849357c9adb53fe7ac1bb69bfa06cf3d61520f182c6d"
+      },
+      "eng.traineddata.gz": {
+        "bytes": 10923060,
+        "sha256": "ed350f3752f81ee8f38769edc14d92d997dababe23b565c59879372cc46a2468"
+      },
+      "chi_sim.traineddata.gz": {
+        "bytes": 20159757,
+        "sha256": "59388039851e4d1293d729c183fd8c1fa9bbbb959eed996e945024671e68c1d6"
+      },
+      "tesseract-core-lstm.wasm": {
+        "bytes": 2855361,
+        "sha256": "66b17df6e20c5329a17ffa9c202a47eaa3e32500b253d4c7f38e7f2bc01457c3"
+      }
+    }
+  },
+  "checks": [
+    {
+      "name": "vendored_assets_present_and_identical",
+      "status": "pass",
+      "count": 4
+    },
+    {
+      "name": "local_tesseract_recognizes_scanned_fixture",
+      "status": "pass",
+      "confidence": 95,
+      "text_sha256": "14061df7651be8148d0440bfda17c5540f85339c1c8d02cf4c9142f13f911b88",
+      "characters": 349
+    }
+  ],
+  "limitations": [
+    "Synthetic English scanned page only; Chinese OCR accuracy, tables/formulas and real publisher scans are not assessed.",
+    "Node worker loads WASM through tesseract.js-core while browser uses the verified dist/ocr assets; both language files and the same vendored asset set are checked."
+  ],
+  "completed": true
+}

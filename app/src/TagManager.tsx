@@ -11,6 +11,7 @@ const SWATCHES = ["#256353", "#8158a0", "#366ca0", "#97601f", "#9a4d63", "#4d6b3
 export default function TagManager({ tags, onChanged, onClose, onSelectTag }: { tags: TagType[]; onChanged: () => Promise<void>; onClose: () => void; onSelectTag?: (name: string) => void }) {
   const askConfirm = useConfirm();
   const [filter, setFilter] = useState("");
+  const [newTag, setNewTag] = useState("");
   const [selected, setSelected] = useState<string>("");
   const [name, setName] = useState("");
   const [color, setColor] = useState("");
@@ -71,6 +72,11 @@ export default function TagManager({ tags, onChanged, onClose, onSelectTag }: { 
       }, "标签已删除");
     });
   };
+  const create = () => {
+    const value = newTag.trim();
+    if (!value) return;
+    void run(async () => { await api.tagCreate(value); setNewTag(""); return `标签「${value}」已创建`; }, "标签已创建");
+  };
 
   return <ModalBackdrop onClose={onClose} busy={busy}>
     <section className="modal tag-manager" onClick={(event) => event.stopPropagation()} aria-label="管理标签">
@@ -81,6 +87,7 @@ export default function TagManager({ tags, onChanged, onClose, onSelectTag }: { 
       </header>
       <div className="tag-manager-body">
         <div className="tag-list">
+          <div className="tag-create"><input aria-label="新标签名称" placeholder="新建标签…" value={newTag} disabled={busy} onChange={(event) => setNewTag(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); create(); } }} /><button className="btn tiny" disabled={busy || !newTag.trim()} onClick={create}>新建</button></div>
           <input aria-label="筛选标签" placeholder="筛选标签…" value={filter} onChange={(event) => setFilter(event.target.value)} />
           <div className="tag-list-scroll">
             {visible.length === 0 && <p className="muted small">没有匹配的标签。</p>}

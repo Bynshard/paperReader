@@ -1,0 +1,426 @@
+{
+  "product": "Moonlight",
+  "surfaceProfile": "desktop",
+  "audienceMode": "general (non-technical researcher)",
+  "runAt": "2026-12-29T08:01:57.156Z",
+  "env": {
+    "display": ":188",
+    "window": "1408x880 inside 1600x1000",
+    "profileDir": "passA/run1",
+    "libraryDir": "passA/run1/library",
+    "userDataDir": "passA/run1/userdata",
+    "configDir": "passA/run1/config"
+  },
+  "steps": [
+    {
+      "step": "1-cold-start",
+      "status": "passed",
+      "observed": "Visible welcome card \"欢迎使用 Moonlight\" with 3 numbered steps (1 配置 DeepSeek API Key / 2 导入第一篇论文 / 3 体验原位翻译与 AI 伴读); primary import actions: top-right \"导入\" (aria-label 导入论文), welcome buttons \"拖入或选择 PDF\", \"导入 PDF\", \"粘贴 DOI 或 arXiv\". Sidebar has \"全部论文\", \"目录\" with 5 defaults (待读/精读/已读/方法/实验) and \"新建 / 管理\", \"标签\" with \"管理\", \"任务中心\", \"设置与状态\". First action (import PDF) is obvious. NOTE: screenshots show tofu boxes for CJK due to missing CJK fonts in runtime; DOM/ARIA text is correct.",
+      "screenshot": "screenshots/01-cold-start.png",
+      "issues": [
+        "Environment: no CJK font installed, Chinese UI renders as tofu boxes in screenshots (DOM text intact)."
+      ]
+    },
+    {
+      "step": "2-import-pdf",
+      "status": "passed",
+      "observed": "Clicked \"导入\" (aria 导入论文) -> popup menu with 4 choices (导入本地 PDF / 从 Zotero 导入 / 通过 DOI / arXiv 导入 / 导入 BibTeX / RIS 文献清单). Clicked \"导入本地 PDF\"; mocked OS file dialog returned attn.pdf. Row appeared: title \"Attention Is All You Need\", authors, year 2017, status 未读, actions 阅读/AI 生成标签/更多操作. Sidebar count 全部论文 1.",
+      "screenshot": "screenshots/02-import-entry.png, screenshots/03-imported.png",
+      "issues": []
+    },
+    {
+      "step": "3-reader-page-turn-back",
+      "status": "partial",
+      "observed": "Reader opened via row \"阅读 Attention Is All You Need\". PDF canvas rendered ([[997,1290],[997,1290]]) with text layer (Abstract/first-page text visible). Toolbar has tabs 原文/对照/译文 (对照/译文 disabled until translated), 上一页/下一页 arrows, 跳转页码 input, zoom select, 适应页宽, reader tools, right panel tabs 阅读助手/笔记. Clicked aria-label \"下一页\": page input 1 -> 2; screenshot 05 shows page 2. Returned via visible aria \"返回论文库\" button. IMPORTANT: immediately after returning, the library row still showed status \"未读\" and no progress (row=\"Attention Is All You Need Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N. Gomez, Łukasz Kaiser, Illia Polosukhin 2017 — 未读\"); the updated status \"在读\" + \"p.2/15\" appeared only after the next list refresh (typing a search query in step 4). Reading progress was saved and became visible after the next list refresh (step 4), not immediately on return. Also note the reader stays open as a top tab (\"论文库 | Attention Is All You Need\") on the library screen.",
+      "screenshot": "screenshots/04-reader.png, screenshots/05-reader-page2.png, screenshots/06-back-library.png",
+      "issues": [
+        "Library row did not refresh reading status/progress immediately on returning from reader; it updated only after a subsequent list refresh (search)."
+      ]
+    },
+    {
+      "step": "4-search-filter",
+      "status": "passed",
+      "observed": "Search input (aria 论文搜索, placeholder \"搜索全文、标题、作者、DOI、笔记…（支持 tag: / is:）\"): typing \"Attention\" narrowed list to the paper (1–1 / 1). Query \"zzz-no-such-paper-9876\" showed empty state \"没有匹配的论文 — 导入 PDF 后即可离线阅读；翻译、解释与问答按需调用已配置的模型。\" plus \"导入 PDF\" button. A visible clear-search × button (aria-label 清除搜索) is present inside the search box whenever the query is non-empty (visible in 08-zero-result dump/screenshot); it was not clicked in the scripted run. Pressing Esc in the search field did not clear the query (value after Esc: \"zzz-no-such-paper-9876\"); recovery in the run used manual clearing of the query, after which the full list returned (09-search-recovered). Sidebar category \"方法\" (default, empty) showed empty state \"当前分类没有论文\" without papers; returned via \"全部论文\". Quick filter \"在读\" shows the in-progress paper; \"全部\" restores. Also, after this search refreshed the list, the row now showed \"在读\" + \"p.2/15\" (true).",
+      "screenshot": "screenshots/07-search-match.png, screenshots/08-zero-result.png, screenshots/09-search-recovered.png, screenshots/10-filter-category-empty.png, screenshots/10b-filter-inprogress.png",
+      "issues": [
+        "Esc does not clear the search query; a visible clear-search × (aria-label 清除搜索) is available and was observed, but scripted recovery used manual clearing instead of clicking it."
+      ]
+    },
+    {
+      "step": "5-category-tag-assign",
+      "status": "passed",
+      "observed": "Category dialog \"管理论文目录\" opened via \"新建 / 管理\": select 编辑目录 options before=[\"新建目录\",\"待读\",\"精读\",\"已读\",\"方法\",\"实验\"]; filled \"目录名称\"=ReadingList; clicked \"新建目录\" -> select options after=[\"新建目录\",\"待读\",\"精读\",\"已读\",\"方法\",\"实验\",\"ReadingList\"]. Tag dialog \"管理标签\" opened via sidebar \"管理\": filled aria \"新标签名称\"=priority, clicked \"新建\"; dialog body includes tag=\"true\". Row 更多操作 (dialog 论文操作) includes 快速预览/打开阅读器/编辑资料/分类 / 标签/翻译全文（快速）/打开文件位置/导出 BibTeX/导出 RIS/复制 GB/T 7714 引文/复制 BibTeX/移到回收站. Opened \"分类 / 标签\", selected 添加到目录=ReadingList (ok=true), typed 批量标签=priority, clicked \"保存分类与标签\". After save, dialog remaining? 0. After save the assign dialog closed; sidebar showed ReadingList 1 and priority 1, row showed ReadingList #priority. Sidebar/body text after assign: Moonlight 论文库 · 原位翻译 全部论文 1 目录 新建 / 管理 目录 · 6 待读 精读 已读 方法 实验 ReadingList 1 标签 管理 priority 1 任务中心 设置与状态 论文库 Attention Is All You Need 论文库 1 最近导入 标题 年份 引用量（从高到低） 导入 显示列 全部 未读 在读 已读 已有译文 星标 标题 年份 引用量 阅读状态 操作 Attention Is All You Need Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N. Gomez, Łukasz Kaiser, Illia Polosukhin ReadingList #priority 2017 —",
+      "screenshot": "screenshots/11-category-create.png, screenshots/12-category-created.png, screenshots/13-tag-create.png, screenshots/14-tag-created.png, screenshots/15-row-more-menu.png, screenshots/16-assign-filled.png, screenshots/17-assigned.png",
+      "issues": []
+    },
+    {
+      "step": "6-note",
+      "status": "passed",
+      "observed": "Reader right panel tab \"笔记\" opened. Textarea aria-label \"整篇阅读笔记\" (placeholder \"边读边写…支持 Markdown，停止输入 600ms 后自动保存\"); typed note and waited 1.8s; value remains \"Key idea: self-attention replaces recurrence. (passA note)\". Panel also shows \"+ 套用精读模板\", \"+ 引用当前页 p.2\", \"预览\", \"导出精读笔记 .md\", annotation search and category chips 核心结论/方法与公式/实验与数据/存疑与局限.",
+      "screenshot": "screenshots/18-note.png",
+      "issues": []
+    },
+    {
+      "step": "7-second-paper-import-assign-note",
+      "status": "passed",
+      "observed": "Supplemental (so persistence can still be checked after deleting the first paper): imported hybridflow.pdf as 2nd paper (rows=2); row open aria-labels=[\"阅读 HybridFlow: A Flexible and Efficient RLHF Framework\",\"阅读 Attention Is All You Need\"]. Assigned it to ReadingList/priority (ok=true); opened reader, page input 1->2, added note value=\"HybridFlow note: persistence check. (passA note)\". Library before delete: title/counts visible in dump.",
+      "screenshot": "screenshots/19-imported-second.png, screenshots/20-second-assigned.png, screenshots/20b-second-note.png",
+      "issues": []
+    },
+    {
+      "step": "8-delete-and-trash-restore",
+      "status": "failed",
+      "observed": "Row 更多操作 (dialog 论文操作) -> clicked \"移到回收站\". NO confirmation dialog appeared (modal dialogs=0). Immediately after deletion a bottom toast appeared: \"已移到回收站：Attention Is All You Need\" (tag=DIV, role=null, clickableAncestor=false); toast is plain text, no undo/restore action. Clicking the toast text: clicked, row restored=false; pressing Ctrl+Z restored row=false. Toast faded after ~3.5s. Library row list after delete: rows=[\"HybridFlow: A Flexible and Efficient RLHF Framework Guangming Sheng, Chi Zhang, Zilingfeng Ye, Xibin Wu, Wang Zhang, Ru Zhang, Yanghua Peng, Haibin Lin, Chuan Wu ReadingList #priority 2024 — 未读 在读 p.2/19\"] (Attention row removed=true); remaining second paper row=true. Note: the open reader tab \"Attention Is All You Need\" stays in the top tab strip after deletion (open tabs=[\"论文库\",\"Attention Is All You Need\",\"HybridFlow: A Flexible and Efficient RLHF Framework\"]), so page text still contains the title; the library row itself is gone. Trash/restore hunt: see passA-result.json trashHunt; no visible 回收站/trash entry, no restore action found anywhere (sidebar, toolbar, menus, 管理论文目录, 管理标签, 任务中心, all 6 settings tabs, search is:trash / is:deleted, 22-stop Tab traversal). RESTORE FAILED / BLOCKED because the entry is undiscoverable.",
+      "screenshot": "screenshots/21-delete-menu.png, screenshots/22-delete-toast.png, screenshots/23-after-delete.png, screenshots/24-trash-settings-backup.png, screenshots/25-trash-search-attempt.png",
+      "issues": [
+        "No confirmation dialog before deletion (single click in row menu deletes immediately; no undo).",
+        "No visible trash/recycle-bin entry; toast mentions 回收站 but is plain non-interactive text and fades in ~3s.",
+        "No restore/undo action found; clicking toast and Ctrl+Z do not restore the paper; deleted paper unrecoverable through visible UI.",
+        "After deletion, the deleted paper remains open in a reader tab in the tab strip until closed/relaunch."
+      ]
+    },
+    {
+      "step": "9-relaunch-persistence",
+      "status": "passed",
+      "observed": "Closed app and relaunched with SAME MOONLIGHT_LIBRARY/MOONLIGHT_USER_DATA/XDG_CONFIG_HOME. Post-relaunch: sidebar shows category ReadingList and tag priority (cat=true, tag=true); library has 1 paper (remaining hybridflow, restored deleted paper absent: true); row shows reading progress (true); opening remaining paper shows page input=2 and note textarea=\"HybridFlow note: persistence check. (passA note)\". The deleted Attention paper is not restored (no trash UI to restore it).",
+      "screenshot": "screenshots/26-post-relaunch.png, screenshots/27-relaunch-note.png",
+      "issues": [
+        "Deleted paper not restored because trash/restore UI was not discoverable in step 8; cannot verify note/position persistence for deleted paper."
+      ]
+    },
+    {
+      "step": "10-layout-keyboard-console",
+      "status": "passed",
+      "observed": "Window 1408x880 inside 1600x1000 display; library doc scroll 1408x880, no horizontal overflow observed (docW==winW). Dialog overlays (category/tag/assign/settings) fit within 1408x880; settings dialog content scrolls when tabs are long (screenshots). Keyboard: search/category/tag/note inputs accept typing; 22-stop Tab traversal in library (starting from 论文排序 after blur/blank click) visited 论文排序 -> 导入 -> 表格/卡片/显示列 -> quick filters (全部/未读/在读/已读/已有译文/星标) -> table -> column headers (标题/年份/引用量) -> row checkbox/星标/title/tag/刷新引用量/阅读状态, with no trash/restore control (see trashHunt Tab order); dialogs were closed via their visible ×/关闭 buttons (Esc dismissal was exercised during exploratory probes). Console errors=0, warnings=0, dialogs=0.",
+      "screenshot": "screenshots/01-cold-start.png, screenshots/16-assign-dialog.png, screenshots/24-trash-settings-backup.png",
+      "issues": []
+    }
+  ],
+  "consoleErrors": [],
+  "consoleWarnings": [],
+  "trashDiscoverable": false,
+  "trashDiscoverabilityReason": "No visible recycle-bin / trash entry anywhere in the library UI: sidebar has only 全部论文/目录(5 defaults + 新建/管理)/标签(管理)/任务中心/设置与状态; library toolbar has 导入/表格/卡片/显示列 and quick filters (全部/未读/在读/已读/已有译文/星标); row 更多操作 contains only \"移到回收站\" (no restore); delete has no confirmation dialog, only a transient, non-clickable toast \"已移到回收站：Attention Is All You Need\" (~3s, no undo/restore button); 管理论文目录/管理标签/任务中心/all six 设置与状态 tabs contain no trash/restore entry (only 备份与恢复 = full-library backup, not trash); search \"is:trash\"/\"is:deleted\" returns 没有匹配的论文; 22-stop Tab traversal finds no trash control. Restore is therefore undiscoverable/impossible via visible UI.",
+  "relaunchPersistence": {
+    "deletedPaperStillInTrashNotVisible": true,
+    "deletedPaperRestored": false,
+    "remainingPaperPresent": true,
+    "remainingPaperReaderLabels": [
+      "阅读 HybridFlow: A Flexible and Efficient RLHF Framework"
+    ],
+    "categoryPersisted": true,
+    "tagPersisted": true,
+    "remainingPaperNotePersisted": true,
+    "remainingPaperNoteValue": "HybridFlow note: persistence check. (passA note)",
+    "remainingPaperReadingPositionPersisted": true,
+    "remainingPaperReadingPositionValue": "2",
+    "libraryProgressLabelShown": true,
+    "explanation": "Paper deleted in step 8 could not be restored (no visible trash UI), so after relaunch only the 2nd paper exists; its category ReadingList, tag priority, note and reading position persisted across relaunch. Sidebar still shows ReadingList and priority after relaunch."
+  },
+  "mockUsed": "OS-boundary dialog mock: electron dialog.showOpenDialog overridden via electronApp.evaluate to return the chosen PDF path (showOpenDialogSync also stubbed). No app state/DB/IPC injection.",
+  "dialogCalls": [
+    {
+      "fn": "showOpenDialog",
+      "opts": {
+        "title": "导入论文 PDF",
+        "filters": [
+          {
+            "name": "PDF",
+            "extensions": [
+              "pdf"
+            ]
+          }
+        ],
+        "properties": [
+          "openFile",
+          "multiSelections"
+        ]
+      },
+      "returned": "/home/bynshard/paperReader/corpus/raw/attn.pdf"
+    },
+    {
+      "mockedWith": "/home/bynshard/paperReader/corpus/raw/hybridflow.pdf"
+    }
+  ],
+  "trashHunt": [
+    {
+      "probe": "visible text scan (回收/垃圾/还原/恢复/撤销/trash/recycle)",
+      "hits": []
+    },
+    {
+      "probe": "visible focusables/buttons count",
+      "count": 57,
+      "suspicious": []
+    },
+    {
+      "probe": "管理论文目录 dialog",
+      "hits": [],
+      "dialogText": ""
+    },
+    {
+      "probe": "管理标签 dialog",
+      "hits": [],
+      "dialogText": ""
+    },
+    {
+      "probe": "任务中心 dialog",
+      "hits": [],
+      "dialogText": ""
+    },
+    {
+      "probe": "settings tab 通用与论文库",
+      "clicked": true,
+      "keywordHits": [
+        "恢复"
+      ],
+      "excerpt": "设置与状态 通用与论文库 模型与 API（DeepSeek） AI 阅读助手 云同步 备份与恢复 平板伴读 通用与论文库 版本 0.1.0 论文库目录 /home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/passA/run1/library"
+    },
+    {
+      "probe": "settings tab 模型与 API（DeepSeek）",
+      "clicked": true,
+      "keywordHits": [
+        "恢复"
+      ],
+      "excerpt": "设置与状态 通用与论文库 模型与 API（DeepSeek） AI 阅读助手 云同步 备份与恢复 平板伴读 模型与 API（DeepSeek） 支持 DeepSeek 官方与任意 OpenAI 兼容的 Chat Completions 接口，用于选区翻译和 API 问答；整篇 PDF 原位翻译另外需要 BabelDOC。首次使用只需填写 1 个 API Ke"
+    },
+    {
+      "probe": "settings tab AI 阅读助手",
+      "clicked": true,
+      "keywordHits": [
+        "恢复"
+      ],
+      "excerpt": "设置与状态 通用与论文库 模型与 API（DeepSeek） AI 阅读助手 云同步 备份与恢复 平板伴读 AI 阅读助手 提问时会发送相关原文和最近 6 轮对话；整篇 PDF 翻译仍需单独配置翻译引擎。 问答服务 现有 API 服务 Codex 账号额度 问答服务 DeepSeek 官方（推荐） · deepseek-v4-pro · https://ap"
+    },
+    {
+      "probe": "settings tab 云同步",
+      "clicked": true,
+      "keywordHits": [
+        "恢复"
+      ],
+      "excerpt": "设置与状态 通用与论文库 模型与 API（DeepSeek） AI 阅读助手 云同步 备份与恢复 平板伴读 云同步 同步论文、原译文、笔记、批注和附件。多端使用相同的存储桶或 WebDAV 目录。 服务 坚果云 / WebDAV 七牛云 Kodo 阿里云 OSS 其他 S3 兼容存储 服务地址 用户名 应用密码 坚果云请填写“第三方应用管理”生成的应用密码。"
+    },
+    {
+      "probe": "settings tab 备份与恢复",
+      "clicked": true,
+      "keywordHits": [
+        "恢复",
+        "恢复",
+        "恢复",
+        "恢复"
+      ],
+      "excerpt": "设置与状态 通用与论文库 模型与 API（DeepSeek） AI 阅读助手 云同步 备份与恢复 平板伴读 备份与恢复 备份数据库、原文、译文和附件，并校验文件。恢复到新目录后重启，保留原论文库。登录与云同步密码不进入备份。 创建完整备份 恢复到新库并重启"
+    },
+    {
+      "probe": "settings tab 平板伴读",
+      "clicked": true,
+      "keywordHits": [
+        "恢复"
+      ],
+      "excerpt": "设置与状态 通用与论文库 模型与 API（DeepSeek） AI 阅读助手 云同步 备份与恢复 平板伴读 平板伴读 · 我的平板 在桌面端开启后，让平板与电脑连接同一个 Wi-Fi，扫码或用配对链接即可打开全屏伴读工作台；论文库仍留在电脑本地。 开启局域网访问（moonlight-core --serve） 端口 保存设置 刷新状态🔄 重置配对令牌 端口"
+    },
+    {
+      "probe": "search \"is:trash\"",
+      "resultTail": " priority 1 任务中心 设置与状态 论文库 Attention Is All You Need HybridFlow: A Flexible and Efficient RLHF Framework 论文库 0 最近导入 标题 年份 引用量（从高到低） 导入 显示列 全部 未读 在读 已读 已有译文 星标 没有匹配的论文 导入 PDF 后即可离线阅读；翻译、解释与问答按需调用已配置的模型。 导入 PDF 上一页 0 篇 下一页"
+    },
+    {
+      "probe": "search \"is:deleted\"",
+      "resultTail": " priority 1 任务中心 设置与状态 论文库 Attention Is All You Need HybridFlow: A Flexible and Efficient RLHF Framework 论文库 0 最近导入 标题 年份 引用量（从高到低） 导入 显示列 全部 未读 在读 已读 已有译文 星标 没有匹配的论文 导入 PDF 后即可离线阅读；翻译、解释与问答按需调用已配置的模型。 导入 PDF 上一页 0 篇 下一页"
+    },
+    {
+      "probe": "keyboard Tab traversal (22 stops)",
+      "order": [
+        {
+          "tag": "select",
+          "text": "最近导入 标题 年份 引用量（从高到低）",
+          "aria": "论文排序",
+          "title": null,
+          "ph": null
+        },
+        {
+          "tag": "button",
+          "text": "导入",
+          "aria": "导入论文",
+          "title": null,
+          "ph": null
+        },
+        {
+          "tag": "button",
+          "text": "",
+          "aria": "表格",
+          "title": "表格视图",
+          "ph": null
+        },
+        {
+          "tag": "button",
+          "text": "",
+          "aria": "卡片",
+          "title": "卡片视图",
+          "ph": null
+        },
+        {
+          "tag": "button",
+          "text": "显示列",
+          "aria": "显示列",
+          "title": null,
+          "ph": null
+        },
+        {
+          "tag": "button",
+          "text": "全部",
+          "aria": null,
+          "title": null,
+          "ph": null
+        },
+        {
+          "tag": "button",
+          "text": "未读",
+          "aria": null,
+          "title": null,
+          "ph": null
+        },
+        {
+          "tag": "button",
+          "text": "在读",
+          "aria": null,
+          "title": null,
+          "ph": null
+        },
+        {
+          "tag": "button",
+          "text": "已读",
+          "aria": null,
+          "title": null,
+          "ph": null
+        },
+        {
+          "tag": "button",
+          "text": "已有译文",
+          "aria": null,
+          "title": null,
+          "ph": null
+        },
+        {
+          "tag": "button",
+          "text": "星标",
+          "aria": null,
+          "title": null,
+          "ph": null
+        },
+        {
+          "tag": "div",
+          "text": "标题 年份 引用量 阅读状态 操作 HybridFlow: ",
+          "aria": "论文增强列表",
+          "title": null,
+          "ph": null
+        },
+        {
+          "tag": "input",
+          "text": "",
+          "aria": "选择当前页论文",
+          "title": null,
+          "ph": null
+        },
+        {
+          "tag": "button",
+          "text": "标题",
+          "aria": null,
+          "title": null,
+          "ph": null
+        },
+        {
+          "tag": "button",
+          "text": "年份",
+          "aria": null,
+          "title": null,
+          "ph": null
+        },
+        {
+          "tag": "button",
+          "text": "引用量",
+          "aria": null,
+          "title": null,
+          "ph": null
+        },
+        {
+          "tag": "input",
+          "text": "",
+          "aria": "选择论文 HybridFlow: A Flexible and Efficient RLHF Framework",
+          "title": null,
+          "ph": null
+        },
+        {
+          "tag": "button",
+          "text": "",
+          "aria": "星标",
+          "title": "星标",
+          "ph": null
+        },
+        {
+          "tag": "button",
+          "text": "HybridFlow: A Flexible and Eff",
+          "aria": null,
+          "title": "HybridFlow: A Flexible and Efficient RLHF Framework",
+          "ph": null
+        },
+        {
+          "tag": "button",
+          "text": "#priority",
+          "aria": null,
+          "title": "筛选标签 priority",
+          "ph": null
+        },
+        {
+          "tag": "button",
+          "text": "",
+          "aria": "刷新引用量 HybridFlow: A Flexible and Efficient RLHF Framework",
+          "title": "刷新引用量",
+          "ph": null
+        },
+        {
+          "tag": "button",
+          "text": "未读",
+          "aria": "切换阅读状态 HybridFlow: A Flexible and Efficient RLHF Framework（当前未读）",
+          "title": "点击切换：未读 → 在读 → 已读",
+          "ph": null
+        }
+      ],
+      "suspicious": []
+    }
+  ],
+  "readingProgressRefreshLag": true,
+  "readingProgressRefreshLagNote": "After returning from reader via 返回论文库, the library row still showed 未读 without page progress; 在读 p.2/15 appeared only after a subsequent search-triggered list refresh. Progress itself is persisted (seen later and after relaunch).",
+  "fontCaveat": "Screenshots render Chinese glyphs as tofu boxes because the runtime image has no CJK font installed (fc-list :lang=zh empty). DOM/ARIA labels are intact Chinese and were read from the accessibility/visible-text dumps.",
+  "visibleAffordances": "ui-dumps/*.json (visible text, roles, aria labels, boxes, active element)",
+  "layout": {
+    "docW": 1408,
+    "docH": 880,
+    "winW": 1408,
+    "winH": 880
+  },
+  "extra": {
+    "windowDisplays": {
+      "windows": [
+        {
+          "bounds": {
+            "x": 96,
+            "y": 60,
+            "width": 1408,
+            "height": 880
+          },
+          "visible": true,
+          "title": "Moonlight"
+        }
+      ],
+      "displays": [
+        {
+          "bounds": {
+            "x": 0,
+            "y": 0,
+            "width": 1600,
+            "height": 1000
+          },
+          "scaleFactor": 1
+        }
+      ]
+    }
+  }
+}

@@ -391,6 +391,17 @@ function likelyEnglish(text: string): boolean {
   return latin >= 20 && latin > cjk * 2;
 }
 
+function bibliographySearchLinks(row: ReferenceEntry, metadata?: ReferenceMetadata | null): { label: string; href: string }[] {
+  const query = String(metadata?.title || row.text || "").replace(/\s+/g, " ").trim();
+  if (!query) return [];
+  const encoded = encodeURIComponent(query);
+  return [
+    { label: "Google Scholar", href: `https://scholar.google.com/scholar?q=${encoded}` },
+    { label: "Semantic Scholar", href: `https://www.semanticscholar.org/search?q=${encoded}` },
+    { label: "Crossref", href: `https://search.crossref.org/?q=${encoded}` },
+  ];
+}
+
 type SelectionTranslationState = {
   selection: Selection;
   quote: string;
@@ -2512,6 +2523,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
           const metadata = metadataState?.metadata;
           const abstract = String(metadata?.abstract ?? "").trim();
           const showAbstractTranslation = !!abstract && likelyEnglish(abstract);
+          const searchLinks = bibliographySearchLinks(row, metadata);
           return (
             <li key={row.id} className={bibliography.active.includes(row.id) ? "on" : ""}>
               <button type="button" className="bibliography-row" onClick={() => { void resolveBibliographyMetadata(row); jumpToBibliographyRow(row); }}>
@@ -2530,15 +2542,20 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
               {translation?.text && <p className="bibliography-translation"><span>译文</span>{translation.text}</p>}
               {metadataState?.loading && <p className="bibliography-metadata-status">正在获取论文摘要…</p>}
               {metadataState?.error && <div className="bibliography-metadata-error" role="alert"><span>{metadataState.error}</span><button type="button" className="btn tiny" onClick={(event) => { event.stopPropagation(); void resolveBibliographyMetadata(row); }}>重试</button></div>}
+              {metadataState?.error && searchLinks.length > 0 && <div className="bibliography-search-fallback"><span>找不到摘要时可继续搜索</span>{searchLinks.map((link) => <a key={link.label} href={link.href} target="_blank" rel="noreferrer" onClick={(event) => event.stopPropagation()}>{link.label}</a>)}</div>}
               {metadata && <section className="bibliography-metadata" aria-label="论文摘要">
                 {metadata.title && <h3>{metadata.title}</h3>}
-                {(metadata.authors || metadata.year || metadata.venue) && <p className="bibliography-metadata-meta">{[metadata.authors, metadata.year, metadata.venue].filter(Boolean).join(" · ")}</p>}
+                {(metadata.authors || metadata.year || metadata.venue || metadata.citation_count != null) && <p className="bibliography-metadata-meta">{[metadata.authors, metadata.year, metadata.venue, metadata.citation_count != null ? `引用量 ${metadata.citation_count}${metadata.citation_source ? ` · ${metadata.citation_source}` : ""}` : ""].filter(Boolean).join(" · ")}</p>}
+                {metadata.citation_url && <a className="bibliography-link" href={metadata.citation_url} target="_blank" rel="noreferrer" onClick={(event) => event.stopPropagation()}>查看引用数据</a>}
                 {abstract ? <>
                   <div className="bibliography-abstract-head"><span>摘要</span>{showAbstractTranslation && <button type="button" className="btn tiny" disabled={metadataState?.abstractTranslation?.loading} onClick={(event) => { event.stopPropagation(); void translateBibliographyAbstract(row, abstract); }}>{metadataState?.abstractTranslation?.loading ? "翻译中…" : metadataState?.abstractTranslation?.text ? "重新翻译摘要" : "翻译摘要"}</button>}</div>
                   <p className="bibliography-abstract">{abstract}</p>
                   {metadataState?.abstractTranslation?.error && <p className="bibliography-translation-error" role="alert">{metadataState.abstractTranslation.error}</p>}
                   {metadataState?.abstractTranslation?.text && <p className="bibliography-translation"><span>摘要译文</span>{metadataState.abstractTranslation.text}</p>}
-                </> : <p className="bibliography-metadata-status">未找到摘要，可打开来源查看论文。</p>}
+                </> : <>
+                  <p className="bibliography-metadata-status">未找到摘要，可打开来源或继续搜索。</p>
+                  {searchLinks.length > 0 && <div className="bibliography-search-fallback"><span>搜索这篇论文</span>{searchLinks.map((link) => <a key={link.label} href={link.href} target="_blank" rel="noreferrer" onClick={(event) => event.stopPropagation()}>{link.label}</a>)}</div>}
+                </>}
               </section>}
             </li>
           );

@@ -77,8 +77,8 @@ describe('library asynchronous requests',()=>{
     await act(async()=>{old.resolve({items:[paper('older')],total:1,offset:0,limit:100});});
     expect(screen.queryByText('Paper older')).toBeNull();
     expect(screen.getByText('Paper newer')).toBeTruthy();
-    // Batch G5 added a 星标 quick-filter pill, so scope the sidebar click.
-    fireEvent.click(within(screen.getByRole('complementary',{name:'论文库导航'})).getByText('星标'));
+    // 星标筛选仍在论文列表工具栏，侧边栏只保留常用入口。
+    fireEvent.click(within(screen.getByRole('group',{name:'快捷筛选'})).getByRole('button',{name:'星标'}));
     await waitFor(()=>expect(mocks.paperPage).toHaveBeenCalledWith(expect.objectContaining({favorite:true,limit:100,offset:0})));
   });
   it('parses search operators while preserving the remaining full-text query', async () => {

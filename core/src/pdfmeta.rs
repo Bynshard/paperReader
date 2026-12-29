@@ -408,6 +408,9 @@ pub struct StandardMeta {
     pub abstract_text: Option<String>,
     pub doi: Option<String>,
     pub arxiv: Option<String>,
+    pub citation_count: Option<i64>,
+    pub citation_source: Option<String>,
+    pub citation_url: Option<String>,
 }
 
 fn one_line(text: &str) -> String {
@@ -554,8 +557,11 @@ pub fn parse_arxiv_atom(xml: &str, arxiv_id: &str) -> Result<StandardMeta> {
         year,
         venue,
         abstract_text,
-        doi,
+        doi: doi.clone(),
         arxiv: Some(wanted),
+        citation_count: None,
+        citation_source: None,
+        citation_url: None,
     })
 }
 
@@ -616,6 +622,7 @@ pub fn parse_crossref_work(value: &Value, expected_doi: Option<&str>) -> Result<
         .map(|venue| one_line(&xml_unescape(&venue)))
         .filter(|venue| !venue.is_empty());
     let abstract_text = message["abstract"].as_str().map(strip_markup).filter(|text| text.chars().count() > 80);
+    let citation_count = message["is-referenced-by-count"].as_i64().filter(|count| *count >= 0);
     Ok(StandardMeta {
         source: "Crossref".into(),
         title: Some(title),
@@ -623,8 +630,11 @@ pub fn parse_crossref_work(value: &Value, expected_doi: Option<&str>) -> Result<
         year: crossref_year(message),
         venue,
         abstract_text,
-        doi,
+        doi: doi.clone(),
         arxiv: None,
+        citation_count,
+        citation_source: citation_count.map(|_| "Crossref".to_string()),
+        citation_url: citation_count.and_then(|_| doi.clone()).map(|identifier| format!("https://doi.org/{identifier}")),
     })
 }
 
@@ -644,6 +654,80 @@ fn crossref_search_url(title: &str) -> Result<String> {
     let mut url = reqwest::Url::parse("https://api.crossref.org/works")?;
     url.query_pairs_mut().append_pair("query.bibliographic", title).append_pair("rows", "5");
     Ok(url.to_string())
+}
+
+fn semantic_search_url(title: &str) -> Result<String> {
+    let mut url = reqwest::Url::parse("https://api.semanticscholar.org/graph/v1/paper/search")?;
+    url.query_pairs_mut()
+        .append_pair("query", title)
+        .append_pair("limit", "5")
+        .append_pair("fields", "title,abstract,authors,year,venue,externalIds,citationCount,url");
+    Ok(url.to_string())
+}
+
+fn parse_semantic_search(value: &Value, wanted_title: &str) -> Result<StandardMeta> {
+    let wanted = normalize_title(wanted_title);
+    let item = value["data"].as_array()
+        .and_then(|items| items.iter().find(|item| normalize_title(item["title"].as_str().unwrap_or("")) == wanted))
+        .ok_or_else(|| anyhow!("Semantic Scholar 未找到与该标题完全一致的条目"))?;
+    let title = item["title"].as_str().map(one_line).filter(|text| !text.is_empty())
+        .ok_or_else(|| anyhow!("Semantic Scholar 未返回标题"))?;
+    let authors = item["authors"].as_array().map(|items| items.iter().filter_map(|author| author["name"].as_str()).map(str::trim).filter(|name| !name.is_empty()).collect::<Vec<_>>().join(", "))
+        .filter(|text| !text.is_empty());
+    let year = item["year"].as_i64().map(|value| value.to_string());
+    let venue = item["venue"].as_str().map(one_line).filter(|text| !text.is_empty());
+    let abstract_text = item["abstract"].as_str().map(one_line).filter(|text| !text.is_empty());
+    let doi = item["externalIds"]["DOI"].as_str().map(crate::citations::doi).filter(|value| valid_doi(value));
+    let arxiv = item["externalIds"]["ArXiv"].as_str().map(crate::citations::arxiv).filter(|value| valid_arxiv(value));
+    let citation_count = item["citationCount"].as_i64().filter(|count| *count >= 0);
+    Ok(StandardMeta {
+        source: "Semantic Scholar".into(),
+        title: Some(title),
+        authors,
+        year,
+        venue,
+        abstract_text,
+        doi,
+        arxiv,
+        citation_count,
+        citation_source: citation_count.map(|_| "Semantic Scholar".to_string()),
+        citation_url: item["url"].as_str().filter(|url| url.starts_with("https://www.semanticscholar.org/")).map(str::to_string),
+    })
+}
+
+fn semantic_citation_url(kind: &str, identifier: &str) -> Result<String> {
+    let mut url = reqwest::Url::parse("https://api.semanticscholar.org/graph/v1/paper/")?;
+    url.path_segments_mut().map_err(|_| anyhow!("Semantic Scholar URL 无效"))?.pop_if_empty().push(&format!("{kind}:{identifier}"));
+    url.query_pairs_mut().append_pair("fields", "citationCount,externalIds,url");
+    Ok(url.to_string())
+}
+
+/// Citation counts are supplemental metadata. A rate limit or an unavailable
+/// provider must never hide an otherwise usable title and abstract.
+fn enrich_citation_count(fetch: &impl Fn(&str) -> Result<String>, mut meta: StandardMeta) -> StandardMeta {
+    if meta.citation_count.is_some() { return meta; }
+    let (kind, identifier) = if let Some(doi) = meta.doi.as_deref().filter(|value| valid_doi(value)) {
+        ("DOI", doi.to_string())
+    } else if let Some(arxiv) = meta.arxiv.as_deref().filter(|value| valid_arxiv(value)) {
+        ("ARXIV", arxiv.to_string())
+    } else {
+        return meta;
+    };
+    let Ok(url) = semantic_citation_url(kind, &identifier) else { return meta };
+    let Ok(body) = fetch(&url) else { return meta };
+    let Ok(value) = serde_json::from_str::<Value>(&body) else { return meta };
+    let same = if kind == "DOI" {
+        value["externalIds"]["DOI"].as_str().map(crate::citations::doi)
+    } else {
+        value["externalIds"]["ArXiv"].as_str().map(crate::citations::arxiv)
+    };
+    if same.as_deref() != Some(identifier.as_str()) { return meta; }
+    let Some(count) = value["citationCount"].as_i64().filter(|count| *count >= 0) else { return meta };
+    meta.citation_count = Some(count);
+    meta.citation_source = Some("Semantic Scholar".to_string());
+    meta.citation_url = value["url"].as_str().filter(|url| url.starts_with("https://www.semanticscholar.org/")).map(str::to_string)
+        .or_else(|| Some("https://www.semanticscholar.org/".to_string()));
+    meta
 }
 
 /// arXiv DOIs (`10.48550/arXiv.2409.19256`) name the paper they describe.
@@ -684,14 +768,26 @@ fn lookup(fetch: &impl Fn(&str) -> Result<String>, doi_id: Option<&str>, arxiv_i
         ensure!(!title.is_empty(), "缺少 DOI/arXiv ID 且标题为空，请先编辑资料");
         let wanted = normalize_title(title);
         ensure!(wanted.chars().count() >= 8, "标题太短，无法可靠匹配；请先填写 DOI/arXiv ID");
-        let body = fetch(&crossref_search_url(title)?)?;
-        let value: Value = serde_json::from_str(&body)?;
-        let hit = value["message"]["items"]
-            .as_array()
-            .and_then(|items| items.iter().find(|item| normalize_title(first_text(&item["title"]).unwrap_or("")) == wanted))
-            .cloned()
-            .ok_or_else(|| anyhow!("Crossref 未找到与该标题完全一致的条目，请手动填写 DOI/arXiv ID"))?;
-        return parse_crossref_work(&json!({"message": hit}), None);
+        match fetch(&crossref_search_url(title)?).and_then(|body| {
+            let value: Value = serde_json::from_str(&body)?;
+            let hit = value["message"]["items"]
+                .as_array()
+                .and_then(|items| items.iter().find(|item| normalize_title(first_text(&item["title"]).unwrap_or("")) == wanted))
+                .cloned()
+                .ok_or_else(|| anyhow!("Crossref 未找到与该标题完全一致的条目"))?;
+            parse_crossref_work(&json!({"message": hit}), None)
+        }) {
+            Ok(meta) => return Ok(meta),
+            Err(error) => failures.push(format!("Crossref：{error}")),
+        }
+        match fetch(&semantic_search_url(title)?).and_then(|body| {
+            let value: Value = serde_json::from_str(&body)?;
+            parse_semantic_search(&value, title)
+        }) {
+            Ok(meta) => return Ok(meta),
+            Err(error) => failures.push(format!("Semantic Scholar：{error}")),
+        }
+        return Err(anyhow!("标准元数据补全失败：{}；可稍后重试或使用学术搜索链接", failures.join("；")));
     }
     Err(anyhow!("标准元数据补全失败：{}；可稍后重试或手动编辑资料", failures.join("；")))
 }
@@ -730,22 +826,26 @@ fn standard_meta_json(meta: &StandardMeta) -> Value {
         "doi": meta.doi,
         "arxiv": meta.arxiv,
         "abstract": meta.abstract_text,
+        "citation_count": meta.citation_count,
+        "citation_source": meta.citation_source,
+        "citation_url": meta.citation_url,
     })
 }
 
 fn local_reference(lib: &Library, doi_id: Option<&str>, arxiv_id: Option<&str>, title: &str) -> Result<Option<Value>> {
     let conn = lib.conn();
-    let mut statement = conn.prepare("SELECT title,authors,year,venue,doi,arxiv,abstract FROM papers WHERE deleted_at IS NULL")?;
+    let mut statement = conn.prepare("SELECT title,authors,year,venue,doi,arxiv,abstract,citation_count,citation_source,citation_url FROM papers WHERE deleted_at IS NULL")?;
     let rows = statement.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?,
             row.get::<_, Option<String>>(3)?, row.get::<_, Option<String>>(4)?, row.get::<_, Option<String>>(5)?,
-            row.get::<_, Option<String>>(6)?,
+            row.get::<_, Option<String>>(6)?, row.get::<_, Option<i64>>(7)?, row.get::<_, Option<String>>(8)?,
+            row.get::<_, Option<String>>(9)?,
         ))
     })?;
     let wanted_title = normalize_title(title);
     for row in rows {
-        let (row_title, authors, year, venue, row_doi, row_arxiv, abstract_text) = row?;
+        let (row_title, authors, year, venue, row_doi, row_arxiv, abstract_text, citation_count, citation_source, citation_url) = row?;
         let same_identifier = doi_id.is_some_and(|value| row_doi.as_deref().map(crate::citations::doi) == Some(value.to_string()))
             || arxiv_id.is_some_and(|value| row_arxiv.as_deref().map(crate::citations::arxiv) == Some(value.to_string()));
         let same_title = !wanted_title.is_empty() && normalize_title(&row_title) == wanted_title;
@@ -759,6 +859,9 @@ fn local_reference(lib: &Library, doi_id: Option<&str>, arxiv_id: Option<&str>, 
                 "doi": row_doi,
                 "arxiv": row_arxiv,
                 "abstract": abstract_text,
+                "citation_count": citation_count,
+                "citation_source": citation_source,
+                "citation_url": citation_url,
             })));
         }
     }
@@ -800,7 +903,7 @@ pub fn resolve_reference(lib: &Library, params: &Value) -> Result<Value> {
     let fetch = |url: &str| crate::citations::fetch_text(url);
     let meta = lookup(&fetch, doi_id.as_deref(), arxiv_id.as_deref(), &title)
         .map_err(|error| anyhow!("无法获取该引用的摘要：{error}"))?;
-    Ok(standard_meta_json(&meta))
+    Ok(standard_meta_json(&enrich_citation_count(&fetch, meta)))
 }
 
 fn bounded(column: &str, value: &str) -> Result<()> {
@@ -946,8 +1049,22 @@ mod tests {
             "container-title": ["NeurIPS"],
             "publisher": "Curran Associates",
             "abstract": "<jats:p>We study how batching changes throughput &amp; latency for large language model inference in production clusters.</jats:p>",
+            "is-referenced-by-count": 42,
             "type": "proceedings-article"
         }})
+    }
+
+    fn semantic_search() -> Value {
+        json!({"data": [{
+            "title": "A Study of Throughput & Latency",
+            "authors": [{"name": "Ada Lovelace"}],
+            "year": 2024,
+            "venue": "NeurIPS",
+            "abstract": "We study how batching changes throughput and latency.",
+            "externalIds": {"DOI": "10.1000/ABC"},
+            "citationCount": 17,
+            "url": "https://www.semanticscholar.org/paper/example"
+        }]})
     }
 
     #[test]
@@ -973,12 +1090,18 @@ mod tests {
         assert_eq!(crossref.year.as_deref(), Some("2024"));
         assert_eq!(crossref.venue.as_deref(), Some("NeurIPS"));
         assert_eq!(crossref.doi.as_deref(), Some("10.1000/abc"));
+        assert_eq!(crossref.citation_count, Some(42));
+        assert_eq!(crossref.citation_source.as_deref(), Some("Crossref"));
         let abstract_text = crossref.abstract_text.as_deref().unwrap();
         assert!(abstract_text.starts_with("We study how batching") && abstract_text.contains("throughput & latency"), "{abstract_text}");
         // An identity mismatch must be refused instead of rewriting the paper.
         let mismatch = parse_crossref_work(&crossref_work(), Some("10.1000/other")).unwrap_err().to_string();
         assert!(mismatch.contains("DOI 不一致"), "{mismatch}");
         assert_eq!(normalize_title("A Study of  Throughput!"), "a study of throughput");
+        let semantic = parse_semantic_search(&semantic_search(), "A Study of Throughput & Latency").unwrap();
+        assert_eq!(semantic.source, "Semantic Scholar");
+        assert_eq!(semantic.citation_count, Some(17));
+        assert_eq!(semantic.abstract_text.as_deref(), Some("We study how batching changes throughput and latency."));
     }
 
     fn paper(lib: &Library, id: &str, title: &str, authors: &str, year: Option<&str>, venue: Option<&str>, doi: Option<&str>, arxiv: Option<&str>, abstract_text: Option<&str>) {

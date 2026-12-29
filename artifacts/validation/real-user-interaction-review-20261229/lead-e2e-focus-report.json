@@ -1,0 +1,230 @@
+{
+  "startedAt": "2026-12-29T11:51:30.092Z",
+  "steps": [
+    {
+      "id": "F-01",
+      "name": "一句话速记内联编辑与搜索",
+      "status": "passed",
+      "observed": {
+        "rowInfo": {
+          "text": "HybridFlow: A Flexible and Efficient RLHF Framework\nGuangming Sheng, Chi Zhang, Zilingfeng Ye, Xibin Wu, Wang Zhang, Ru Zhang, Yanghua Peng, Haibin Lin, Chuan Wu\n2024\n—\n未读",
+          "buttons": [
+            {
+              "text": "",
+              "aria": "星标",
+              "title": "星标",
+              "visible": true
+            },
+            {
+              "text": "HybridFlow: A Flexible and Efficient RLHF Framework",
+              "aria": null,
+              "title": "HybridFlow: A Flexible and Efficient RLHF Framework",
+              "visible": true
+            },
+            {
+              "text": "",
+              "aria": "刷新引用量 HybridFlow: A Flexible and Efficient RLHF Framework",
+              "title": "刷新引用量",
+              "visible": true
+            },
+            {
+              "text": "未读",
+              "aria": "切换阅读状态 HybridFlow: A Flexible and Efficient RLHF Framework（当前未读）",
+              "title": "点击切换：未读 → 在读 → 已读",
+              "visible": true
+            },
+            {
+              "text": "",
+              "aria": "阅读 HybridFlow: A Flexible and Efficient RLHF Framework",
+              "title": "打开阅读器",
+              "visible": true
+            },
+            {
+              "text": "",
+              "aria": "添加速记 HybridFlow: A Flexible and Efficient RLHF Framework",
+              "title": "添加速记",
+              "visible": true
+            },
+            {
+              "text": "",
+              "aria": "AI 生成标签 HybridFlow: A Flexible and Efficient RLHF Framework",
+              "title": "AI 读完整篇论文并生成标签",
+              "visible": true
+            },
+            {
+              "text": "",
+              "aria": "更多操作 HybridFlow: A Flexible and Efficient RLHF Framework",
+              "title": "更多操作",
+              "visible": true
+            }
+          ],
+          "cells": [
+            {
+              "text": "",
+              "box": [
+                277,
+                159,
+                58,
+                61
+              ]
+            },
+            {
+              "text": "HybridFlow: A Flexible and Efficient RLH",
+              "box": [
+                335,
+                159,
+                320,
+                61
+              ]
+            },
+            {
+              "text": "2024",
+              "box": [
+                655,
+                159,
+                58,
+                61
+              ]
+            },
+            {
+              "text": "—",
+              "box": [
+                713,
+                159,
+                84,
+                61
+              ]
+            },
+            {
+              "text": "未读",
+              "box": [
+                797,
+                159,
+                96,
+                61
+              ]
+            },
+            {
+              "text": "",
+              "box": [
+                893,
+                159,
+                116,
+                61
+              ]
+            }
+          ]
+        },
+        "clicked": true,
+        "clickError": "",
+        "saved": true,
+        "searchFound": true,
+        "noteVal": ""
+      },
+      "artifacts": [
+        "screenshots/lead-focus/01-short-note.png"
+      ]
+    },
+    {
+      "id": "F-02",
+      "name": "父目录筛选行范围",
+      "status": "passed",
+      "observed": {
+        "hybRows": 1,
+        "attRows": 0,
+        "searchValue": "",
+        "folderVisible": true
+      },
+      "artifacts": [
+        "screenshots/lead-focus/02-folder-filter.png"
+      ]
+    },
+    {
+      "id": "F-03",
+      "name": "点击 PDF 文内引用可见文本 [5]",
+      "status": "passed",
+      "observed": {
+        "citationTextInstances": 1,
+        "clicked": true,
+        "panelVisible": true,
+        "bibliographyRowCount": 38,
+        "emptyState": false,
+        "panelText": "阅读助手\n笔记\n参考文献\n参考文献\n原文\n\n点击文内引用会在这里获取摘要。条目可定位到参考文献原文，也可以复制或翻译引用。\n\n[1]\nJimmy Lei Ba, Jamie Ryan Kiros, and Geoffrey E Hinton. Layer normalization. arXiv:1607.06450 , 2016. http://arxiv.org/abs/1607.06450\n复制引用\n翻译引用\n获取摘要\n打开来源\n[2]\nDzmitry Bahdanau, Kyunghyun Cho, and Yoshua Bengio. Neural machine translation by jointly learning to align and translate. CoRR , abs/1409.0473, 2014.\n复制引用\n翻译引用\n获取摘要\n[3]\nDenny Britz, Anna Goldie, Minh-Thang Luong, and Quoc V. Le. Massive exploration of neural machine translation architectures. CoRR , abs/1703.03906, 2017.\n复制引用\n翻译引用\n获取摘要\n[4]\nJianpeng Cheng, Li Dong, and Mirella Lapata. Long short-term memory-networks for machine reading. arXiv preprint arXiv:1601.06733 , 2"
+      },
+      "artifacts": [
+        "screenshots/lead-focus/03-citation-text-click.png"
+      ]
+    },
+    {
+      "id": "F-04a",
+      "name": "键盘 Delete 删除确认与焦点",
+      "status": "passed",
+      "observed": {
+        "deleteKeyAlert": true,
+        "deleteKeyFocus": {
+          "tag": "BUTTON",
+          "text": "取消"
+        },
+        "deleteKeyTitle": "将《HybridFlow: A Flexible and Efficient RLHF Framework》移入回收站？",
+        "stillAfterEsc": 1
+      },
+      "artifacts": [
+        "screenshots/lead-focus/04-delete-key.png"
+      ]
+    },
+    {
+      "id": "F-04b",
+      "name": "批量栏「移到回收站」是否确认",
+      "status": "passed",
+      "observed": {
+        "alertDialogShown": true,
+        "toast": "已移入回收站 1 篇",
+        "note": "no confirm observed; paper disappeared immediately"
+      },
+      "artifacts": [
+        "screenshots/lead-focus/05-batch-trash.png"
+      ]
+    },
+    {
+      "id": "F-04c",
+      "name": "行菜单「移到回收站」是否确认 + 回收站入口",
+      "status": "passed",
+      "observed": {
+        "alertDialogShown": true,
+        "toast": null,
+        "sidebarHasTrash": true,
+        "scanButtons": [
+          "回收站  ",
+          "移到回收站  "
+        ],
+        "remainingAttRows": 1,
+        "bodyTail": "管理\n目录 · 6\n全部展开\n全部折叠\n待读\n精读\n已读\n方法\n实验\nTC目录A\n标签\n管理\n任务中心\n设置与状态\n论文库\nAttention Is All You Need\n论文库\n1\n最近导入\n标题\n年份\n引用量（从高到低）\n导入\n显示列\n全部\n未读\n在读\n已读\n已有译文\n星标\n标题\n年份\n引用量\n阅读状态\n操作\nAttention Is All You Need\nAshish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N. Gomez, Łukasz Kaiser, Illia Polosukhin\n2017\n—\n未读\n在读 p.11/15\n上一页\n1–1 / 1\n下一页\n将《Attention Is All You Need》移入回收站？\n\n可以在回收站中恢复。\n\n取消\n移到回收站"
+      },
+      "artifacts": [
+        "screenshots/lead-focus/06-row-trash.png"
+      ]
+    },
+    {
+      "id": "F-05",
+      "name": "删除全部论文后空态无回收站恢复入口",
+      "status": "passed",
+      "observed": {
+        "trashUiAffordances": [
+          "回收站  ",
+          "移到回收站  "
+        ],
+        "onboardingShown": false
+      },
+      "artifacts": [
+        "screenshots/lead-focus/07-empty-after-delete.png"
+      ]
+    }
+  ],
+  "console": [],
+  "pageErrors": [],
+  "finishedAt": "2026-12-29T11:51:58.593Z",
+  "counts": {
+    "consoleErrors": 0,
+    "pageErrors": 0
+  }
+}

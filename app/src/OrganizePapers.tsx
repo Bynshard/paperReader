@@ -6,8 +6,8 @@ import { api } from "./api";
 import type { Category, Tag } from "./types";
 import { folderRows } from "./folders";
 
-export default function OrganizePapers({ ids, categories, tags, onSaved, onClose }: { ids: string[]; categories: Category[]; tags: Tag[]; onSaved: () => Promise<void>; onClose: () => void }) {
-  const [mode, setMode] = useState<"add" | "remove">("add");
+export default function OrganizePapers({ ids, categories, tags, onSaved, onClose, initialMode = "add" }: { ids: string[]; categories: Category[]; tags: Tag[]; onSaved: () => Promise<void>; onClose: () => void; initialMode?: "add" | "remove" }) {
+  const [mode, setMode] = useState<"add" | "remove">(initialMode);
   const [folder, setFolder] = useState("");
   const [text, setText] = useState("");
   const [tagSearch, setTagSearch] = useState("");

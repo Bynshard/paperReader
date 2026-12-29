@@ -49,6 +49,20 @@ describe("PDF bibliography", () => {
     expect(matchNumberedReferences(rows, citationNumbers("1–3")).map((row) => row.number)).toEqual(["1", "2"]);
   });
 
+  it("joins marker-only text items with the following bibliography lines", async () => {
+    const rows = await extractPdfReferences(testDocument([[
+      line("References", 50, 65),
+      line("[1]", 50, 90),
+      line("A cited paper, 2024.", 68, 103),
+      line("[2]", 50, 128),
+      line("Another cited paper, 2025.", 68, 141),
+    ]]), readLines, () => true);
+    expect(rows.map(({ number, text }) => [number, text])).toEqual([
+      ["1", "A cited paper, 2024."],
+      ["2", "Another cited paper, 2025."],
+    ]);
+  });
+
   it("extracts unnumbered entries from citation anchors without confusing neighboring columns", async () => {
     const document = testDocument([[
       line("References", 50, 65),

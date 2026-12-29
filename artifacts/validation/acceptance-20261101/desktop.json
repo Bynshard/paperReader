@@ -4,7 +4,7 @@
     {
       "name": "actual_desktop_startup",
       "status": "pass",
-      "ms": 1007.1,
+      "ms": 1116.19,
       "result": {
         "url_scheme": "file",
         "version": "0.1.0",
@@ -14,7 +14,7 @@
     {
       "name": "import_via_ui_and_native_ipc",
       "status": "pass",
-      "ms": 340.7,
+      "ms": 541.53,
       "result": {
         "papers": 1
       }
@@ -22,27 +22,27 @@
     {
       "name": "nested_folders_bulk_tags_and_parent_filter",
       "status": "pass",
-      "ms": 449.06
+      "ms": 863.9
     },
     {
       "name": "inline_note_search_column_preferences_and_resize",
       "status": "pass",
-      "ms": 956.93
+      "ms": 1551.17
     },
     {
       "name": "favorite_via_ui",
       "status": "pass",
-      "ms": 54.61
+      "ms": 63.03
     },
     {
       "name": "translation_settings_entry_and_url_validation",
       "status": "pass",
-      "ms": 171.01
+      "ms": 265.28
     },
     {
       "name": "pdf_render_through_file_protocol_and_ipc",
       "status": "pass",
-      "ms": 319.53,
+      "ms": 345.37,
       "result": {
         "canvases": 3
       }
@@ -50,7 +50,7 @@
     {
       "name": "real_offline_ocr_selectable_layer_and_context",
       "status": "pass",
-      "ms": 5866.62,
+      "ms": 5084.06,
       "result": {
         "blocks": 45,
         "characters": 2842
@@ -59,22 +59,41 @@
     {
       "name": "selection_highlight_persistence",
       "status": "pass",
-      "ms": 66.12
+      "ms": 216.84
+    },
+    {
+      "name": "real_large_selection_translation_scroll",
+      "status": "pass",
+      "ms": 189.71,
+      "result": {
+        "clientHeight": 249,
+        "scrollHeight": 1840,
+        "scrollWidth": 344,
+        "clientWidth": 344
+      }
+    },
+    {
+      "name": "left_alt_append_selection_across_paragraphs",
+      "status": "pass",
+      "ms": 688.94,
+      "result": {
+        "combined": true
+      }
     },
     {
       "name": "ai_rpc_and_source_navigation_mock_model",
       "status": "pass",
-      "ms": 232.41
+      "ms": 1186.4
     },
     {
       "name": "translation_job_and_dual_pdf_mock_engine",
       "status": "pass",
-      "ms": 968.32
+      "ms": 962.95
     },
     {
       "name": "restart_real_desktop_retains_library_and_annotations",
       "status": "pass",
-      "ms": 1063.44,
+      "ms": 719.21,
       "result": {
         "versions": 2,
         "annotations": 1
@@ -83,12 +102,12 @@
     {
       "name": "trash_restore_via_ui",
       "status": "pass",
-      "ms": 271.25
+      "ms": 563.71
     },
     {
       "name": "image_only_pdf_automatic_ocr_fallback",
       "status": "pass",
-      "ms": 6512.87,
+      "ms": 5854.42,
       "result": {
         "sources": 48,
         "context_characters": 3600
@@ -96,6 +115,6 @@
     }
   ],
   "page_errors": [],
-  "ai_history_restored": true,
+  "ai_history_restored": false,
   "completed": true
 }

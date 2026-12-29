@@ -1,0 +1,948 @@
+{
+  "startedAt": "2026-12-29T11:55:15.140Z",
+  "steps": [
+    {
+      "id": "TC-01",
+      "name": "冷启动空态与主入口",
+      "status": "passed",
+      "observed": {
+        "hasOnboarding": true,
+        "hasImport": true,
+        "trashMentions": [
+          {
+            "tag": "button",
+            "text": "回收站",
+            "aria": null,
+            "title": null,
+            "role": null,
+            "disabled": false
+          }
+        ]
+      },
+      "artifacts": [
+        "screenshots/lead/01-cold-start.png"
+      ]
+    },
+    {
+      "id": "TC-02a",
+      "name": "导入 PDF 并在库中出现",
+      "status": "passed",
+      "observed": {
+        "hasAtt": true,
+        "toast": "导入 1 篇",
+        "importedFeedback": null,
+        "snippet": "Moonlight\n论文库 · 原位翻译\n全部论文\n1\n回收站\n目录\n新建 / 管理\n目录 · 5\n全部展开\n全部折叠\n待读\n精读\n已读\n方法\n实验\n标签\n管理\n任务中心\n设置与状态\n论文库\n1\n最近导入\n标题\n年份\n引用量（从高到低）\n导入\n显示列\n全部\n未读\n在读\n已读\n已有译文\n星标\n标题\n年份\n引用量\n阅读状态\n操作\nAttention Is All You Need\nAshish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N. Gomez, Łukasz Kaiser, Illia Polosukhin\n2017\n—\n未读\n上一页\n1–1 / 1\n下一页\n导入 1 篇"
+      },
+      "artifacts": [
+        "screenshots/lead/02-imported-attn.png"
+      ]
+    },
+    {
+      "id": "TC-02b",
+      "name": "重复导入同一 PDF（幂等/反馈）",
+      "status": "passed",
+      "observed": {
+        "matchingRows": 1,
+        "toast": "导入 1 篇",
+        "dupFeedback": [
+          "导入 0 篇，跳过重复 1 篇"
+        ],
+        "totalHint": "1–1 / 1"
+      },
+      "artifacts": [
+        "screenshots/lead/03-duplicate-import.png"
+      ]
+    },
+    {
+      "id": "TC-02c",
+      "name": "导入损坏 PDF 的错误反馈与恢复",
+      "status": "passed",
+      "observed": {
+        "toast": "导入 0 篇，失败 1 篇",
+        "errorFeedback": [
+          "导入 0 篇，失败 1 篇"
+        ],
+        "stillAlive": true
+      },
+      "artifacts": [
+        "screenshots/lead/04-corrupt-import.png"
+      ]
+    },
+    {
+      "id": "TC-02d",
+      "name": "导入第二篇真实论文",
+      "status": "passed",
+      "observed": {
+        "hasHybridFlow": true,
+        "toast": "导入 1 篇",
+        "snippet": "Moonlight\n论文库 · 原位翻译\n全部论文\n2\n回收站\n目录\n新建 / 管理\n目录 · 5\n全部展开\n全部折叠\n待读\n精读\n已读\n方法\n实验\n标签\n管理\n任务中心\n设置与状态\n论文库\n2\n最近导入\n标题\n年份\n引用量（从高到低）\n导入\n显示列\n全部\n未读\n在读\n已读\n已有译文\n星标\n标题\n年份\n引用量\n阅读状态\n操作\nHybridFlow: A Flexible and Efficient RLHF Framework\nGuangming Sheng, Chi Zhang, Zilingfeng Ye, Xibin Wu, Wang Zhang, Ru Zhang, Yanghua Peng, Haibin Lin, Chuan Wu\n2024\n—\n未读\nAttention Is All You Need\nAshish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N. Gomez, Łukasz Kaiser, Illia Polosukhin\n2017\n—\n未读\n上一页\n1–2 / 2\n下一页\n导入 1 篇"
+      },
+      "artifacts": [
+        "screenshots/lead/05-imported-two-papers.png"
+      ]
+    },
+    {
+      "id": "TC-03",
+      "name": "打开阅读器并翻页",
+      "status": "passed",
+      "observed": {
+        "hasReaderChrome": true,
+        "page1": "1",
+        "page2": "2",
+        "pageTextChanged": true
+      },
+      "artifacts": [
+        "screenshots/lead/06-reader-page1.png",
+        "screenshots/lead/07-reader-page2.png"
+      ]
+    },
+    {
+      "id": "TC-06a",
+      "name": "阅读器整篇笔记自动保存",
+      "status": "passed",
+      "observed": {
+        "stateTexts": [
+          "已保存"
+        ],
+        "noteValue": "TC-笔记：Transformer 的核心是注意力机制 🚀「line1」\n第二行 <tag> & 引号"
+      },
+      "artifacts": [
+        "screenshots/lead/08-reader-note.png"
+      ]
+    },
+    {
+      "id": "TC-10a",
+      "name": "打开参考文献侧栏并可发现引用条目",
+      "status": "passed",
+      "observed": {
+        "panelText": "阅读助手\n笔记\n参考文献\n参考文献\n原文\n\n点击文内引用会在这里获取摘要。条目可定位到参考文献原文，也可以复制或翻译引用。\n\n[1]\nJimmy Lei Ba, Jamie Ryan Kiros, and Geoffrey E Hinton. Layer normalization. arXiv:1607.06450 , 2016. http://arxiv.org/abs/1607.06450\n复制引用\n翻译引用\n获取摘要\n打开来源\n[2]\nDzmitry Bahdanau, Kyunghyun Cho, and Yoshua Bengio. Neural machine translation by jointly learning to align and translate. CoRR , abs/1409.0473, 2014.\n复制引用\n翻译引用\n获取摘要\n[3]\nDenny Britz, Anna Goldie, Minh-Thang Luong, and Quoc V. Le. Massive exploration of neural machine translation architectures. CoRR , abs/1703.03906, 2017.\n复制引用\n翻译引用\n获取摘要\n[4]\nJianpeng Cheng, Li Dong, and Mirella Lapata. Long short-term memory-networks for machine reading. arXiv preprint arXiv:1601.06733 , 2016. 10 arXiv preprint http://arxiv.org/abs/1601.06733\n复制引用\n翻译引用\n获取摘要\n打开来源\n[5]\nKyunghyun Cho, Bart van Merrienboer, Caglar Gulcehre, Fethi Bougares, Holger Schwenk, and Yoshua Bengio. Learning phrase ",
+        "rowCount": 38,
+        "emptyReason": null
+      },
+      "artifacts": [
+        "screenshots/lead/09-bibliography-panel.png"
+      ]
+    },
+    {
+      "id": "TC-03b",
+      "name": "从阅读器返回论文库",
+      "status": "passed",
+      "observed": {
+        "body": "Moonlight\n论文库 · 原位翻译\n全部论文\n2\n回收站\n目录\n新建 / 管理\n目录 · 5\n全部展开\n全部折叠\n待读\n精读\n已读\n方法\n实验\n标签\n管理\n任务中心\n设置与状态\n论文库\nAttention Is All You Need\n论文库\n2\n最近导入\n标题\n年份\n引用量（从高到低）\n导入\n显示列\n全部\n未读\n在读\n已读\n已有译文\n星标\n标题\n年份\n引用量\n阅读状态\n操作\nHybridFlow: A Flexible and Efficient RLHF Framework\nGuangming Sheng, Chi Zhang, Zilingfeng Ye, Xibin Wu, W"
+      },
+      "artifacts": [
+        "screenshots/lead/10-back-library.png"
+      ]
+    },
+    {
+      "id": "TC-04",
+      "name": "搜索命中、零结果与恢复",
+      "status": "passed",
+      "observed": {
+        "hasMatch": true,
+        "zeroVisible": true,
+        "clearVisible": true,
+        "restored": true
+      },
+      "artifacts": [
+        "screenshots/lead/11-search-zero-result.png",
+        "screenshots/lead/12-search-cleared.png"
+      ]
+    },
+    {
+      "id": "TC-05",
+      "name": "星标与快捷筛选、阅读状态一键流转",
+      "status": "passed",
+      "observed": {
+        "favFilterShowsAtt": true,
+        "statusBefore": "未读",
+        "statusAfter": "在读"
+      },
+      "artifacts": [
+        "screenshots/lead/13-filter-favorite.png"
+      ]
+    },
+    {
+      "id": "TC-07a",
+      "name": "新建父子目录并出现在目录树",
+      "status": "passed",
+      "observed": {
+        "savedA": true,
+        "savedB": true,
+        "treeText": "目录 · 7\n全部展开\n全部折叠\n待读\n精读\n已读\n方法\n实验\nTC目录A\nTC子目录",
+        "treeActionCount": 1
+      },
+      "artifacts": [
+        "screenshots/lead/14-folder-manager.png",
+        "screenshots/lead/15-folder-tree-created.png"
+      ]
+    },
+    {
+      "id": "TC-07b",
+      "name": "新建标签、拒绝同名标签",
+      "status": "passed",
+      "observed": {
+        "created": true,
+        "dupBlocked": true,
+        "sidebarHasTags": true,
+        "tagText": "管理标签\n\n重命名、改色、索引论文或删除标签；删除只解除论文关联。\n\n全部删除\n×\n新建\ntc标签\n\n从左侧选择一个标签进行编辑。\n\nError invoking remote method 'api:call': Error: 已有同名标签"
+      },
+      "artifacts": [
+        "screenshots/lead/16-tag-manager.png",
+        "screenshots/lead/17-sidebar-tags.png"
+      ]
+    },
+    {
+      "id": "TC-07c",
+      "name": "批量归类与打标签",
+      "status": "passed",
+      "observed": {
+        "dialogGone": true,
+        "rowText": "HybridFlow: A Flexible and Efficient RLHF Framework\nGuangming Sheng, Chi Zhang, Zilingfeng Ye, Xibin Wu, Wang Zhang, Ru Zhang, Yanghua Peng, Haibin Lin, Chuan Wu\nTC子目录\n#tc标签\n2024\n—\n未读"
+      },
+      "artifacts": [
+        "screenshots/lead/18-organize-dialog.png",
+        "screenshots/lead/19-assigned-row.png"
+      ]
+    },
+    {
+      "id": "TC-07d",
+      "name": "父目录筛选包含子目录论文",
+      "status": "passed",
+      "observed": {
+        "showsHyb": true,
+        "showsAtt": false,
+        "hybRows": 1,
+        "attRows": 0
+      },
+      "artifacts": [
+        "screenshots/lead/20-folder-filter.png"
+      ]
+    },
+    {
+      "id": "TC-07e",
+      "name": "移除分类/标签入口与结果",
+      "status": "passed",
+      "observed": {
+        "removePressed": "true",
+        "removed": true,
+        "rowText": "HybridFlow: A Flexible and Efficient RLHF Framework\nGuangming Sheng, Chi Zhang, Zilingfeng Ye, Xibin Wu, Wang Zhang, Ru Zhang, Yanghua Peng, Haibin Lin, Chuan Wu\n#实验标签\n2024\n—\n未读"
+      },
+      "artifacts": [
+        "screenshots/lead/21-remove-dialog.png",
+        "screenshots/lead/22-removed-row.png"
+      ]
+    },
+    {
+      "id": "TC-06b",
+      "name": "一句话速记内联编辑、保存与搜索",
+      "status": "passed",
+      "observed": {
+        "saved": true,
+        "foundByNote": true,
+        "rowText": "HybridFlow: A Flexible and Efficient RLHF Framework\nGuangming Sheng, Chi Zhang, Zilingfeng Ye, Xibin Wu, Wang Zhang, Ru Zhang, Yanghua Peng, Haibin Lin, Chuan Wu\n#实验标签\nTC速记：注意力机制 & 并行训练 🚀\n2024\n—\n未读"
+      },
+      "artifacts": [
+        "screenshots/lead/23-short-note-saved.png",
+        "screenshots/lead/24-search-by-note.png"
+      ]
+    },
+    {
+      "id": "TC-08a",
+      "name": "删除确认焦点/Esc 中断保护",
+      "status": "passed",
+      "observed": {
+        "dlgTitle": "将所选的 1 篇论文移入回收站？",
+        "dlgDesc": "可以在回收站中恢复。",
+        "initialFocus": {
+          "tag": "BUTTON",
+          "text": "取消",
+          "aria": null
+        },
+        "stillThereAfterEsc": true
+      },
+      "artifacts": [
+        "screenshots/lead/25-delete-confirm.png"
+      ]
+    },
+    {
+      "id": "TC-08b",
+      "name": "删除论文后在可见界面寻找回收站",
+      "status": "passed",
+      "observed": {
+        "menuItems": "HybridFlow: A Flexible and Efficient RLHF Framework\n快速预览\n打开阅读器\n编辑资料\n分类 / 标签\n翻译全文（快速）\n打开文件位置\n导出 BibTeX\n导出 RIS\n复制 GB/T 7714 引文\n复制 BibTeX\n移到回收站",
+        "alertAppearedOnRowMenu": true,
+        "toastSeen": true,
+        "hybGone": true,
+        "attStill": true,
+        "note": "row-menu deletion shows the in-app confirmation and removes only the selected paper"
+      },
+      "artifacts": [
+        "screenshots/lead/26-after-delete-toast.png",
+        "screenshots/lead/27-after-delete-3s.png"
+      ]
+    },
+    {
+      "id": "TC-08c",
+      "name": "回收站入口可发现性全面扫描",
+      "status": "passed",
+      "observed": {
+        "sidebarHasTrash": true,
+        "trashHitCount": 10,
+        "pills": "全部\n未读\n在读\n已读\n已有译文\n星标",
+        "searchResults": [
+          {
+            "q": "is:trash",
+            "showsHybridFlow": true,
+            "zeroMatch": false
+          },
+          {
+            "q": "trashed:true",
+            "showsHybridFlow": true,
+            "zeroMatch": false
+          },
+          {
+            "q": "is:deleted",
+            "showsHybridFlow": true,
+            "zeroMatch": false
+          },
+          {
+            "q": "deleted:true",
+            "showsHybridFlow": true,
+            "zeroMatch": false
+          },
+          {
+            "q": "回收站",
+            "showsHybridFlow": true,
+            "zeroMatch": false
+          }
+        ],
+        "savedSearchBtns": [],
+        "trashOperatorsWork": true
+      },
+      "artifacts": [
+        "screenshots/lead/28-settings-trash-scan.png",
+        "screenshots/lead/29-search-trash-operators.png",
+        "screenshots/lead/30-no-trash-entry.png"
+      ]
+    },
+    {
+      "id": "TC-09",
+      "name": "关闭重开后的持久化（论文/目录/标签/笔记）",
+      "status": "passed",
+      "observed": {
+        "hasAtt": true,
+        "hasHyb": false,
+        "hasFolders": true,
+        "hasTags": true,
+        "trashEntry": true,
+        "pageVal": "2",
+        "notePersisted": true,
+        "noteVal": "TC-笔记：Transformer 的核心是注意力机制 🚀「line1」\n第二行 <tag> & 引号"
+      },
+      "artifacts": [
+        "screenshots/lead/31-relaunch-library.png",
+        "screenshots/lead/32-relaunch-reader-note.png"
+      ]
+    },
+    {
+      "id": "TC-11",
+      "name": "设置弹窗结构、Esc 关闭",
+      "status": "passed",
+      "observed": {
+        "tabs": "通用与论文库\n模型与 API（DeepSeek）\nAI 阅读助手\n云同步\n备份与恢复\n平板伴读",
+        "closedByEsc": true
+      },
+      "artifacts": [
+        "screenshots/lead/33-settings-closed.png"
+      ]
+    },
+    {
+      "id": "TC-12",
+      "name": "任务中心空态与关闭",
+      "status": "passed",
+      "observed": {
+        "tcText": "任务中心\n\n最近 100 条翻译任务。异常退出的任务会标记失败，可在此重试。\n\n×\n\n暂无翻译任务\n\n关闭任务中心",
+        "closed": true
+      },
+      "artifacts": [
+        "screenshots/lead/34-task-center.png"
+      ]
+    },
+    {
+      "id": "TC-13",
+      "name": "目录树键盘折叠/展开与批量按钮",
+      "status": "passed",
+      "observed": {
+        "childHidden": true,
+        "childShown": true,
+        "bulkButtons": 2,
+        "note": "bulk expand/collapse buttons 全部展开目录/全部折叠目录 absent in current working tree"
+      },
+      "artifacts": [
+        "screenshots/lead/35-folder-tree-keyboard.png"
+      ]
+    },
+    {
+      "id": "TC-10b",
+      "name": "参考文献条目元数据解析/失败回退搜索链接",
+      "status": "passed",
+      "observed": {
+        "clicked": true,
+        "hasMeta": true,
+        "hasError": true,
+        "searchLinkCount": 0,
+        "beforeText": "阅读助手\n笔记\n参考文献\n参考文献\n原文\n\n点击文内引用会在这里获取摘要。条目可定位到参考文献原文，也可以复制或翻译引用。\n\n[1]\nJimmy Lei Ba, Jamie Ryan Kiros, and Geoffrey E Hinton. Layer normalization. arXiv:1607.06450 , 2016. http://arxiv.org/abs/1607.06450\n复制引用\n翻译引用\n获取摘要\n打开来源\n[2]\nDzmitry Bahdanau, Kyunghyun Cho, and Yoshua Bengio. Neural machine translati",
+        "afterText": "阅读助手\n笔记\n参考文献\n参考文献\n原文\n\n点击文内引用会在这里获取摘要。条目可定位到参考文献原文，也可以复制或翻译引用。\n\n[1]\nJimmy Lei Ba, Jamie Ryan Kiros, and Geoffrey E Hinton. Layer normalization. arXiv:1607.06450 , 2016. http://arxiv.org/abs/1607.06450\n复制引用\n翻译引用\n打开来源\nLayer Normalization\n\nJimmy Lei Ba, Jamie Ryan Kiros, Geoffrey E. Hinton · 2016 · arXiv\n\n摘要\n翻译摘要\n\nTraining state-of-the-art, deep neural networks is computationally expensive. One way to reduce the training time is to normalize the activities of the neurons. A recently introduced technique called batch normalization uses the distribution of the summed input to a neuron over a mini-batch of training cases to compute a mean and variance which are then used to normalize the summed inp"
+      },
+      "artifacts": [
+        "screenshots/lead/36-bibliography-resolve.png"
+      ]
+    },
+    {
+      "id": "TC-14",
+      "name": "窄窗口布局（900x680）关键 CTA 不裁剪",
+      "status": "passed",
+      "observed": {
+        "metrics": {
+          "innerWidth": 900,
+          "innerHeight": 680,
+          "scrollWidth": 900,
+          "clientWidth": 900
+        },
+        "hasImportCTA": true,
+        "hasSearch": true
+      },
+      "artifacts": [
+        "screenshots/lead/37-narrow-window.png"
+      ]
+    },
+    {
+      "id": "TC-15",
+      "name": "新建标签快速双击（重复/崩溃检查）",
+      "status": "passed",
+      "observed": {
+        "tagTextSample": "管理标签\n\n重命名、改色、索引论文或删除标签；删除只解除论文关联。\n\n全部删除\n×\n新建\ntc标签\n实验标签\n并发标签\n\n从左侧选择一个标签进行编辑。\n\n标签「并发标签」已创建",
+        "occurrences": 2
+      },
+      "artifacts": [
+        "screenshots/lead/38-tag-double-trigger.png"
+      ]
+    }
+  ],
+  "console": [],
+  "pageErrors": [],
+  "snapshots": {
+    "cold": {
+      "body": "Moonlight\n论文库 · 原位翻译\n全部论文\n0\n回收站\n目录\n新建 / 管理\n目录 · 5\n全部展开\n全部折叠\n待读\n精读\n已读\n方法\n实验\n标签\n管理\n任务中心\n设置与状态\n论文库\n0\n最近导入\n标题\n年份\n引用量（从高到低）\n导入\n显示列\n欢迎使用 Moonlight\n\n本地优先的论文库：PDF 存在你自己电脑上，翻译与问答用你自己的模型账户。三步就能开始。\n\n1\n配置 DeepSeek API Key\n\n翻译、解释与问答都走你自己的 Key；加密保存在本机，不上传、不进日志。\n\n立即配置\n2\n导入第一篇论文\n\nPDF 拖进窗口即可导入，也可以粘贴 DOI / arXiv，或从 Zotero 迁移已有的分类与标签。\n\n拖入或选择 PDF\n粘贴 DOI 或 arXiv\n从 Zotero 迁移\n3\n体验原位翻译与 AI 伴读\n\n双语对照、划词即译、整篇导读与追问，都在同一个阅读器里完成。\n\n快捷键与使用技巧\n导入 PDF\n上一页\n0 篇\n下一页",
+      "sidebar": "Moonlight\n论文库 · 原位翻译\n全部论文\n0\n回收站\n目录\n新建 / 管理\n目录 · 5\n全部展开\n全部折叠\n待读\n精读\n已读\n方法\n实验\n标签\n管理\n任务中心\n设置与状态",
+      "buttons": [
+        {
+          "tag": "button",
+          "text": "全部论文 0",
+          "aria": null,
+          "title": null,
+          "role": null,
+          "disabled": false
+        },
+        {
+          "tag": "button",
+          "text": "回收站",
+          "aria": null,
+          "title": null,
+          "role": null,
+          "disabled": false
+        },
+        {
+          "tag": "button",
+          "text": "新建 / 管理",
+          "aria": null,
+          "title": null,
+          "role": null,
+          "disabled": false
+        },
+        {
+          "tag": "button",
+          "text": "全部展开",
+          "aria": "全部展开目录",
+          "title": null,
+          "role": null,
+          "disabled": false
+        },
+        {
+          "tag": "button",
+          "text": "全部折叠",
+          "aria": "全部折叠目录",
+          "title": null,
+          "role": null,
+          "disabled": false
+        },
+        {
+          "tag": "div",
+          "text": "待读",
+          "aria": null,
+          "title": null,
+          "role": "treeitem",
+          "disabled": false
+        },
+        {
+          "tag": "button",
+          "text": "",
+          "aria": "折叠 待读",
+          "title": null,
+          "role": null,
+          "disabled": true
+        },
+        {
+          "tag": "button",
+          "text": "待读",
+          "aria": null,
+          "title": "待读（包含子目录论文）",
+          "role": null,
+          "disabled": false
+        },
+        {
+          "tag": "div",
+          "text": "精读",
+          "aria": null,
+          "title": null,
+          "role": "treeitem",
+          "disabled": false
+        },
+        {
+          "tag": "button",
+          "text": "",
+          "aria": "折叠 精读",
+          "title": null,
+          "role": null,
+          "disabled": true
+        },
+        {
+          "tag": "button",
+          "text": "精读",
+          "aria": null,
+          "title": "精读（包含子目录论文）",
+          "role": null,
+          "disabled": false
+        },
+        {
+          "tag": "div",
+          "text": "已读",
+          "aria": null,
+          "title": null,
+          "role": "treeitem",
+          "disabled": false
+        },
+        {
+          "tag": "button",
+          "text": "",
+          "aria": "折叠 已读",
+          "title": null,
+          "role": null,
+          "disabled": true
+        },
+        {
+          "tag": "button",
+          "text": "已读",
+          "aria": null,
+          "title": "已读（包含子目录论文）",
+          "role": null,
+          "disabled": false
+        },
+        {
+          "tag": "div",
+          "text": "方法",
+          "aria": null,
+          "title": null,
+          "role": "treeitem",
+          "disabled": false
+        },
+        {
+          "tag": "button",
+          "text": "",
+          "aria": "折叠 方法",
+          "title": null,
+          "role": null,
+          "disabled": true
+        },
+        {
+          "tag": "button",
+          "text": "方法",
+          "aria": null,
+          "title": "方法（包含子目录论文）",
+          "role": null,
+          "disabled": false
+        },
+        {
+          "tag": "div",
+          "text": "实验",
+          "aria": null,
+          "title": null,
+          "role": "treeitem",
+          "disabled": false
+        },
+        {
+          "tag": "button",
+          "text": "",
+          "aria": "折叠 实验",
+          "title": null,
+          "role": null,
+          "disabled": true
+        },
+        {
+          "tag": "button",
+          "text": "实验",
+          "aria": null,
+          "title": "实验（包含子目录论文）",
+          "role": null,
+          "disabled": false
+        },
+        {
+          "tag": "button",
+          "text": "管理",
+          "aria": null,
+          "title": null,
+          "role": null,
+          "disabled": false
+        },
+        {
+          "tag": "button",
+          "text": "任务中心",
+          "aria": null,
+          "title": null,
+          "role": null,
+          "disabled": false
+        },
+        {
+          "tag": "button",
+          "text": "设置与状态",
+          "aria": null,
+          "title": null,
+          "role": null,
+          "disabled": false
+        },
+        {
+          "tag": "select",
+          "text": "最近导入 标题 年份 引用量（从高到低）",
+          "aria": "论文排序",
+          "title": null,
+          "role": null,
+          "disabled": false
+        },
+        {
+          "tag": "button",
+          "text": "导入",
+          "aria": "导入论文",
+          "title": null,
+          "role": null,
+          "disabled": false
+        },
+        {
+          "tag": "button",
+          "text": "",
+          "aria": "表格",
+          "title": "表格视图",
+          "role": null,
+          "disabled": false
+        },
+        {
+          "tag": "button",
+          "text": "",
+          "aria": "卡片",
+          "title": "卡片视图",
+          "role": null,
+          "disabled": false
+        },
+        {
+          "tag": "button",
+          "text": "显示列",
+          "aria": "显示列",
+          "title": null,
+          "role": null,
+          "disabled": false
+        },
+        {
+          "tag": "button",
+          "text": "立即配置",
+          "aria": null,
+          "title": null,
+          "role": null,
+          "disabled": false
+        },
+        {
+          "tag": "button",
+          "text": "拖入或选择 PDF",
+          "aria": null,
+          "title": null,
+          "role": null,
+          "disabled": false
+        },
+        {
+          "tag": "button",
+          "text": "粘贴 DOI 或 arXiv",
+          "aria": null,
+          "title": null,
+          "role": null,
+          "disabled": false
+        },
+        {
+          "tag": "button",
+          "text": "从 Zotero 迁移",
+          "aria": null,
+          "title": null,
+          "role": null,
+          "disabled": false
+        },
+        {
+          "tag": "button",
+          "text": "导入 PDF",
+          "aria": null,
+          "title": null,
+          "role": null,
+          "disabled": false
+        },
+        {
+          "tag": "button",
+          "text": "上一页",
+          "aria": null,
+          "title": null,
+          "role": null,
+          "disabled": true
+        },
+        {
+          "tag": "button",
+          "text": "下一页",
+          "aria": null,
+          "title": null,
+          "role": null,
+          "disabled": true
+        }
+      ]
+    },
+    "trashScan": {
+      "sidebarText": "Moonlight\n论文库 · 原位翻译\n全部论文\n1\n回收站\n目录\n新建 / 管理\n目录 · 7\n全部展开\n全部折叠\n待读\n精读\n已读\n方法\n实验\nTC目录A\nTC子目录\n标签\n管理\ntc标签\n实验标签\n任务中心\n设置与状态",
+      "pills": "全部\n未读\n在读\n已读\n已有译文\n星标",
+      "checks": [
+        {
+          "label": "main-library",
+          "hits": [
+            {
+              "tag": "button",
+              "text": "回收站",
+              "aria": null,
+              "title": null,
+              "role": null,
+              "disabled": false
+            }
+          ]
+        },
+        {
+          "label": "quick-filter-pills",
+          "text": "全部\n未读\n在读\n已读\n已有译文\n星标"
+        },
+        {
+          "label": "columns-menu",
+          "hits": [
+            {
+              "tag": "button",
+              "text": "回收站",
+              "aria": null,
+              "title": null,
+              "role": null,
+              "disabled": false
+            }
+          ]
+        },
+        {
+          "label": "import-menu",
+          "hits": [
+            {
+              "tag": "button",
+              "text": "回收站",
+              "aria": null,
+              "title": null,
+              "role": null,
+              "disabled": false
+            }
+          ]
+        },
+        {
+          "label": "settings-general",
+          "hits": [
+            {
+              "tag": "button",
+              "text": "回收站",
+              "aria": null,
+              "title": null,
+              "role": null,
+              "disabled": false
+            }
+          ]
+        },
+        {
+          "label": "settings-模型与 API（DeepSeek）",
+          "hits": [
+            {
+              "tag": "button",
+              "text": "回收站",
+              "aria": null,
+              "title": null,
+              "role": null,
+              "disabled": false
+            }
+          ]
+        },
+        {
+          "label": "settings-AI 阅读助手",
+          "hits": [
+            {
+              "tag": "button",
+              "text": "回收站",
+              "aria": null,
+              "title": null,
+              "role": null,
+              "disabled": false
+            }
+          ]
+        },
+        {
+          "label": "settings-云同步",
+          "hits": [
+            {
+              "tag": "button",
+              "text": "回收站",
+              "aria": null,
+              "title": null,
+              "role": null,
+              "disabled": false
+            }
+          ]
+        },
+        {
+          "label": "settings-备份与恢复",
+          "hits": [
+            {
+              "tag": "button",
+              "text": "回收站",
+              "aria": null,
+              "title": null,
+              "role": null,
+              "disabled": false
+            }
+          ]
+        },
+        {
+          "label": "settings-平板伴读",
+          "hits": [
+            {
+              "tag": "button",
+              "text": "回收站",
+              "aria": null,
+              "title": null,
+              "role": null,
+              "disabled": false
+            }
+          ]
+        },
+        {
+          "label": "task-center",
+          "hits": [
+            {
+              "tag": "button",
+              "text": "回收站",
+              "aria": null,
+              "title": null,
+              "role": null,
+              "disabled": false
+            }
+          ]
+        }
+      ],
+      "searchResults": [
+        {
+          "q": "is:trash",
+          "showsHybridFlow": true,
+          "zeroMatch": false
+        },
+        {
+          "q": "trashed:true",
+          "showsHybridFlow": true,
+          "zeroMatch": false
+        },
+        {
+          "q": "is:deleted",
+          "showsHybridFlow": true,
+          "zeroMatch": false
+        },
+        {
+          "q": "deleted:true",
+          "showsHybridFlow": true,
+          "zeroMatch": false
+        },
+        {
+          "q": "回收站",
+          "showsHybridFlow": true,
+          "zeroMatch": false
+        }
+      ],
+      "savedSearchBtns": []
+    },
+    "relaunch": {
+      "hasAtt": true,
+      "hasHyb": false,
+      "hasFolders": true,
+      "hasTags": true,
+      "trashEntry": true,
+      "pageVal": "2",
+      "noteVal": "TC-笔记：Transformer 的核心是注意力机制 🚀「line1」\n第二行 <tag> & 引号"
+    }
+  },
+  "artifacts": [
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/01-cold-start.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/02-imported-attn.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/03-duplicate-import.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/04-corrupt-import.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/05-imported-two-papers.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/06-reader-page1.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/07-reader-page2.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/08-reader-note.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/09-bibliography-panel.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/10-back-library.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/11-search-zero-result.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/12-search-cleared.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/13-filter-favorite.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/14-folder-manager.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/15-folder-tree-created.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/16-tag-manager.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/17-sidebar-tags.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/18-organize-dialog.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/19-assigned-row.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/20-folder-filter.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/21-remove-dialog.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/22-removed-row.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/23-short-note-saved.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/24-search-by-note.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/25-delete-confirm.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/26-after-delete-toast.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/27-after-delete-3s.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/28-settings-trash-scan.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/29-search-trash-operators.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/30-no-trash-entry.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/31-relaunch-library.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/32-relaunch-reader-note.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/33-settings-closed.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/34-task-center.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/35-folder-tree-keyboard.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/36-bibliography-resolve.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/37-narrow-window.png",
+    "/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/screenshots/lead/38-tag-double-trigger.png"
+  ],
+  "verdicts": {},
+  "notes": [],
+  "finishedAt": "2026-12-29T11:56:32.944Z",
+  "counts": {
+    "consoleErrors": 0,
+    "consoleWarnings": 0,
+    "pageErrors": 0
+  }
+}

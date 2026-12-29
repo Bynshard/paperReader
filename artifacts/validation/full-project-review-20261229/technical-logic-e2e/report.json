@@ -1,0 +1,1423 @@
+{
+  "mode": "export",
+  "scope": "Electron technical logic only. Sync, LAN, remote provider design and network failure design are excluded.",
+  "total": 82,
+  "passed": 30,
+  "failed": 50,
+  "blocked": 0,
+  "cases": [
+    {
+      "id": "TC-01",
+      "name": "启动隔离的 Electron 论文库",
+      "priority": "P0",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 0.15
+    },
+    {
+      "id": "TC-02",
+      "name": "file 协议页面可用",
+      "priority": "P0",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 0.02
+    },
+    {
+      "id": "TC-03",
+      "name": "userData 使用测试目录",
+      "priority": "P1",
+      "category": "state-persistence",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 9.31
+    },
+    {
+      "id": "TC-04",
+      "name": "导入真实 PDF",
+      "priority": "P0",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 522.25
+    },
+    {
+      "id": "TC-05",
+      "name": "导入行显示标题",
+      "priority": "P0",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 2.2
+    },
+    {
+      "id": "TC-06",
+      "name": "原生 list RPC 与列表一致",
+      "priority": "P0",
+      "category": "state-persistence",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 10.33
+    },
+    {
+      "id": "TC-07",
+      "name": "重复导入去重",
+      "priority": "P1",
+      "category": "state-persistence",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 217.44
+    },
+    {
+      "id": "TC-08",
+      "name": "搜索标题",
+      "priority": "P1",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 334.15
+    },
+    {
+      "id": "TC-09",
+      "name": "搜索作者",
+      "priority": "P1",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 307.71
+    },
+    {
+      "id": "TC-10",
+      "name": "tag 查询语法",
+      "priority": "P1",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 285.39
+    },
+    {
+      "id": "TC-11",
+      "name": "阅读状态过滤",
+      "priority": "P1",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 308.03
+    },
+    {
+      "id": "TC-12",
+      "name": "无结果提示",
+      "priority": "P1",
+      "category": "error-recovery",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 287.29
+    },
+    {
+      "id": "TC-13",
+      "name": "清空搜索保留列表",
+      "priority": "P1",
+      "category": "state-persistence",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 289.67
+    },
+    {
+      "id": "TC-14",
+      "name": "星标写库",
+      "priority": "P1",
+      "category": "state-persistence",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 47.96
+    },
+    {
+      "id": "TC-15",
+      "name": "星标筛选",
+      "priority": "P1",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 50.79
+    },
+    {
+      "id": "TC-16",
+      "name": "列设置入口",
+      "priority": "P2",
+      "category": "visual-a11y",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 292
+    },
+    {
+      "id": "TC-17",
+      "name": "空速记不显示占位内容",
+      "priority": "P1",
+      "category": "state-persistence",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 1.09
+    },
+    {
+      "id": "TC-18",
+      "name": "保存一句话速记",
+      "priority": "P0",
+      "category": "state-persistence",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 96.64
+    },
+    {
+      "id": "TC-19",
+      "name": "清空速记后隐藏",
+      "priority": "P1",
+      "category": "state-persistence",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 12.77,
+      "error": "locator.click: Error: strict mode violation: getByRole('button', { name: '端到端速记：验证技术逻辑', exact: true }) resolved to 2 elements:\n    1) <button type=\"button\" title=\"端到端速记：验证技术逻辑\" class=\"table-short-note-inline filled\">端到端速记：验证技术逻辑</button> aka getByRole('button', { name: '端到端速记：验证技术逻辑' }).first()\n    2) <button title=\"端到端速记：验证技术逻辑\" class=\"table-inline-edit table-short-note\">端到端速记：验证技术逻辑</button> aka getByRole('button', { name: '端到端速记：验证技术逻辑' }).nth(1)\n\nCall log:\n\u001b[2m  - waiting for getByRole('button', { name: '端到端速记：验证技术逻辑', exact: true })\u001b[22m\n\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:184:106\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:184:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-20",
+      "name": "速记查询",
+      "priority": "P1",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 15006.56,
+      "error": "locator.waitFor: Timeout 15000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByText('没有匹配的论文', { exact: true }) to be visible\u001b[22m\n\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:185:150\n    at async run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:5)\n    at async execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:185:3)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-21",
+      "name": "目录管理入口",
+      "priority": "P1",
+      "category": "ux-friction",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 24.61
+    },
+    {
+      "id": "TC-22",
+      "name": "创建顶层目录",
+      "priority": "P0",
+      "category": "state-persistence",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 91.33
+    },
+    {
+      "id": "TC-23",
+      "name": "创建子目录",
+      "priority": "P0",
+      "category": "state-persistence",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 80.3
+    },
+    {
+      "id": "TC-24",
+      "name": "重命名子目录",
+      "priority": "P1",
+      "category": "state-persistence",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 69.32
+    },
+    {
+      "id": "TC-25",
+      "name": "目录移至根目录",
+      "priority": "P1",
+      "category": "state-persistence",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 51.66
+    },
+    {
+      "id": "TC-26",
+      "name": "目录筛选论文",
+      "priority": "P0",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 15081.89,
+      "error": "locator.waitFor: Timeout 15000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('.paper-row').first() to be visible\u001b[22m\n\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:191:223\n    at async run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:5)\n    at async execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:191:3)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-27",
+      "name": "目录删除保留论文",
+      "priority": "P0",
+      "category": "error-recovery",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 15000.72,
+      "error": "locator.click: Timeout 15000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('button', { name: '关闭目录管理', exact: true })\u001b[22m\n\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:192:100\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:192:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-28",
+      "name": "详情页显示目录",
+      "priority": "P1",
+      "category": "state-persistence",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 15000.9,
+      "error": "locator.click: Timeout 15000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('button', { name: '关闭目录管理', exact: true })\u001b[22m\n\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:193:100\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:193:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-29",
+      "name": "选中论文打开添加归类",
+      "priority": "P0",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 380.38
+    },
+    {
+      "id": "TC-30",
+      "name": "批量添加目录",
+      "priority": "P0",
+      "category": "state-persistence",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 81.5
+    },
+    {
+      "id": "TC-31",
+      "name": "批量添加标签",
+      "priority": "P0",
+      "category": "state-persistence",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 105.27
+    },
+    {
+      "id": "TC-32",
+      "name": "选中论文打开移除归类",
+      "priority": "P0",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 33.24
+    },
+    {
+      "id": "TC-33",
+      "name": "批量移除目录",
+      "priority": "P0",
+      "category": "state-persistence",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 49.18
+    },
+    {
+      "id": "TC-34",
+      "name": "批量移除标签",
+      "priority": "P0",
+      "category": "state-persistence",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 15010.93,
+      "error": "locator.click: Timeout 15000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('button', { name: '移除分类 / 标签', exact: true })\u001b[22m\n\u001b[2m    - locator resolved to <button class=\"btn tiny\">移除分类 / 标签</button>\u001b[22m\n\u001b[2m  - attempting click action\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - <div tabindex=\"-1\" class=\"modal-backdrop\">…</div> intercepts pointer events\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m    - waiting 20ms\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - <div tabindex=\"-1\" class=\"modal-backdrop\">…</div> intercepts pointer events\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m      - waiting 100ms\u001b[22m\n\u001b[2m    29 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m       - element is visible, enabled and stable\u001b[22m\n\u001b[2m       - scrolling into view if needed\u001b[22m\n\u001b[2m       - done scrolling\u001b[22m\n\u001b[2m       - <div tabindex=\"-1\" class=\"modal-backdrop\">…</div> intercepts pointer events\u001b[22m\n\u001b[2m     - retrying click action\u001b[22m\n\u001b[2m       - waiting 500ms\u001b[22m\n\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:199:145\n    at async run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:5)\n    at async execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:199:3)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-35",
+      "name": "标签管理入口",
+      "priority": "P1",
+      "category": "ux-friction",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 15004.32,
+      "error": "locator.uncheck: Timeout 15000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByLabel('选择当前页论文')\u001b[22m\n\u001b[2m    - locator resolved to <input type=\"checkbox\" aria-label=\"选择当前页论文\"/>\u001b[22m\n\u001b[2m  - attempting click action\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - <div tabindex=\"-1\" class=\"modal-backdrop\">…</div> intercepts pointer events\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m    - waiting 20ms\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - <div tabindex=\"-1\" class=\"modal-backdrop\">…</div> intercepts pointer events\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m      - waiting 100ms\u001b[22m\n\u001b[2m    29 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m       - element is visible, enabled and stable\u001b[22m\n\u001b[2m       - scrolling into view if needed\u001b[22m\n\u001b[2m       - done scrolling\u001b[22m\n\u001b[2m       - <div tabindex=\"-1\" class=\"modal-backdrop\">…</div> intercepts pointer events\u001b[22m\n\u001b[2m     - retrying click action\u001b[22m\n\u001b[2m       - waiting 500ms\u001b[22m\n\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:200:69\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:200:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-36",
+      "name": "创建标签",
+      "priority": "P0",
+      "category": "state-persistence",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 15002.95,
+      "error": "locator.fill: Timeout 15000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByLabel('新标签名称')\u001b[22m\n\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:201:67\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:201:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-37",
+      "name": "重命名标签",
+      "priority": "P1",
+      "category": "state-persistence",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 15002.47,
+      "error": "locator.click: Timeout 15000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('button', { name: '端到端技术标签', exact: true })\u001b[22m\n\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:202:99\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:202:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-38",
+      "name": "修改标签颜色",
+      "priority": "P2",
+      "category": "visual-a11y",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 15002.42,
+      "error": "locator.click: Timeout 15000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('button', { name: /使用颜色/ }).first()\u001b[22m\n\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:203:93\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:203:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-39",
+      "name": "按标签索引论文",
+      "priority": "P0",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 10775.62,
+      "error": "locator.click: Application exited\nCall log:\n\u001b[2m  - waiting for getByRole('button', { name: '查看该标签论文', exact: true })\u001b[22m\n\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:204:101\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:204:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-40",
+      "name": "删除单个标签只解除关联",
+      "priority": "P0",
+      "category": "error-recovery",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 1.06,
+      "error": "locator.click: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:205:96\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:205:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-41",
+      "name": "全部删除标签",
+      "priority": "P0",
+      "category": "error-recovery",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.71,
+      "error": "locator.fill: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:206:67\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:206:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-42",
+      "name": "删除标签后详情无残留",
+      "priority": "P0",
+      "category": "state-persistence",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.62,
+      "error": "locator.click: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:207:98\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:207:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-43",
+      "name": "目录树显示根层",
+      "priority": "P1",
+      "category": "ux-friction",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.58,
+      "error": "locator.click: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:208:100\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:208:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-44",
+      "name": "目录树逐层折叠",
+      "priority": "P0",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.63,
+      "error": "locator.count: Target page, context or browser has been closed\n    at library (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:127:17)\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:209:42\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:209:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-45",
+      "name": "目录树逐层展开",
+      "priority": "P0",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.66,
+      "error": "locator.count: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:210:127\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:210:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-46",
+      "name": "ArrowRight 只展开当前层",
+      "priority": "P1",
+      "category": "keyboard",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.76,
+      "error": "locator.focus: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:211:113\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:211:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-47",
+      "name": "ArrowLeft 只折叠当前层",
+      "priority": "P1",
+      "category": "keyboard",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.64,
+      "error": "locator.focus: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:212:113\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:212:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-48",
+      "name": "ArrowDown 移动焦点",
+      "priority": "P1",
+      "category": "keyboard",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.63,
+      "error": "locator.focus: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:213:113\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:213:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-49",
+      "name": "ArrowUp 移动焦点",
+      "priority": "P1",
+      "category": "keyboard",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.58,
+      "error": "locator.focus: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:214:114\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:214:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-50",
+      "name": "Enter 选择目录",
+      "priority": "P1",
+      "category": "keyboard",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.34,
+      "error": "locator.focus: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:215:113\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:215:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-51",
+      "name": "Space 切换当前层",
+      "priority": "P1",
+      "category": "keyboard",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.31,
+      "error": "locator.focus: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:216:113\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:216:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-52",
+      "name": "箭头操作不改变论文筛选",
+      "priority": "P1",
+      "category": "keyboard",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.36,
+      "error": "locator.inputValue: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:217:101\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:217:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-53",
+      "name": "目录拖到子目录",
+      "priority": "P1",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.61,
+      "error": "Error: Attempting to serialize unexpected value at position \"dataTransfer.getData\": () => rootCategory\n    at innerSerializeValue (/home/bynshard/paperReader/app/node_modules/playwright-core/lib/coreBundle.js:12759:9)\n    at innerSerializeValue (/home/bynshard/paperReader/app/node_modules/playwright-core/lib/coreBundle.js:12756:28)\n    at innerSerializeValue (/home/bynshard/paperReader/app/node_modules/playwright-core/lib/coreBundle.js:12756:28)\n    at serializeValue (/home/bynshard/paperReader/app/node_modules/playwright-core/lib/coreBundle.js:12699:10)\n    at serializeArgument (/home/bynshard/paperReader/app/node_modules/playwright-core/lib/coreBundle.js:59213:18)\n    at _Frame.dispatchEvent (/home/bynshard/paperReader/app/node_modules/playwright-core/lib/coreBundle.js:61957:79)\n    at _Locator.dispatchEvent (/home/bynshard/paperReader/app/node_modules/playwright-core/lib/coreBundle.js:59857:34)\n    at file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:218:319\n    at run (file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:218:9)"
+    },
+    {
+      "id": "TC-54",
+      "name": "目录拖回根层",
+      "priority": "P1",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.22,
+      "error": "Error: Attempting to serialize unexpected value at position \"dataTransfer.getData\": () => childCategory\n    at innerSerializeValue (/home/bynshard/paperReader/app/node_modules/playwright-core/lib/coreBundle.js:12759:9)\n    at innerSerializeValue (/home/bynshard/paperReader/app/node_modules/playwright-core/lib/coreBundle.js:12756:28)\n    at innerSerializeValue (/home/bynshard/paperReader/app/node_modules/playwright-core/lib/coreBundle.js:12756:28)\n    at serializeValue (/home/bynshard/paperReader/app/node_modules/playwright-core/lib/coreBundle.js:12699:10)\n    at serializeArgument (/home/bynshard/paperReader/app/node_modules/playwright-core/lib/coreBundle.js:59213:18)\n    at _Frame.dispatchEvent (/home/bynshard/paperReader/app/node_modules/playwright-core/lib/coreBundle.js:61957:79)\n    at _Locator.dispatchEvent (/home/bynshard/paperReader/app/node_modules/playwright-core/lib/coreBundle.js:59857:34)\n    at file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:219:253\n    at run (file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:219:9)"
+    },
+    {
+      "id": "TC-55",
+      "name": "打开阅读器",
+      "priority": "P0",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.39,
+      "error": "locator.count: Target page, context or browser has been closed\n    at library (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:127:17)\n    at openReader (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:141:9)\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:220:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-56",
+      "name": "原文 PDF canvas 渲染",
+      "priority": "P0",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.39,
+      "error": "locator.count: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:221:111\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:221:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-57",
+      "name": "页码输入跳转",
+      "priority": "P1",
+      "category": "orientation-focus",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.74,
+      "error": "locator.fill: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:222:66\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:222:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-58",
+      "name": "下一页跳转",
+      "priority": "P1",
+      "category": "orientation-focus",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.3,
+      "error": "locator.click: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:223:76\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:223:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-59",
+      "name": "上一页跳转",
+      "priority": "P1",
+      "category": "orientation-focus",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.22,
+      "error": "locator.click: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:224:76\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:224:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-60",
+      "name": "缩放比例调整",
+      "priority": "P1",
+      "category": "visual-a11y",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.37,
+      "error": "locator.selectOption: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:225:66\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:225:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-61",
+      "name": "一键适应页宽",
+      "priority": "P1",
+      "category": "visual-a11y",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.25,
+      "error": "locator.click: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:226:88\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:226:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-62",
+      "name": "大纲入口",
+      "priority": "P1",
+      "category": "orientation-focus",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.24,
+      "error": "locator.getAttribute: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:227:126\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:227:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-63",
+      "name": "选区工具栏",
+      "priority": "P1",
+      "category": "orientation-focus",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.49,
+      "error": "locator.selectText: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:228:114\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:228:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-64",
+      "name": "高亮写库",
+      "priority": "P0",
+      "category": "state-persistence",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.29,
+      "error": "locator.count: Target page, context or browser has been closed\n    at closeReader (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:148:18)\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:229:42\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:229:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-65",
+      "name": "点击 PDF 原生引用打开侧栏",
+      "priority": "P0",
+      "category": "orientation-focus",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.36,
+      "error": "locator.evaluateAll: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:230:122\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:230:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-66",
+      "name": "引用侧栏选中第 5 条",
+      "priority": "P0",
+      "category": "orientation-focus",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.23,
+      "error": "locator.waitFor: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:231:143\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:231:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-67",
+      "name": "引用摘要和引用量状态",
+      "priority": "P1",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.5,
+      "error": "locator.count: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:232:228\n    at async run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:5)\n    at async execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:232:3)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-68",
+      "name": "引用摘要英文翻译",
+      "priority": "P1",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.19,
+      "error": "locator.count: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:233:171\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:233:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-69",
+      "name": "摘要失败提供学术搜索",
+      "priority": "P1",
+      "category": "error-recovery",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.17,
+      "error": "locator.click: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:234:100\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:234:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-70",
+      "name": "关闭引用侧栏恢复阅读",
+      "priority": "P1",
+      "category": "orientation-focus",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.15,
+      "error": "locator.click: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:235:98\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:235:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-71",
+      "name": "全文翻译入口",
+      "priority": "P1",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.15,
+      "error": "locator.waitFor: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:236:102\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:236:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-72",
+      "name": "译文 PDF 可见",
+      "priority": "P1",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.14,
+      "error": "locator.click: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:237:96\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:237:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-73",
+      "name": "原文译文对照",
+      "priority": "P1",
+      "category": "orientation-focus",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.13,
+      "error": "locator.click: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:238:98\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:238:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-74",
+      "name": "阅读助手入口",
+      "priority": "P1",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.14,
+      "error": "locator.count: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:239:80\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:239:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-75",
+      "name": "AI 结果渲染 Markdown",
+      "priority": "P2",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.16,
+      "error": "locator.click: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:240:98\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:240:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-76",
+      "name": "强制 OCR 反馈",
+      "priority": "P1",
+      "category": "core-journey",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.44,
+      "error": "locator.count: Target page, context or browser has been closed\n    at closeReader (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:148:18)\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:241:42\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:241:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-77",
+      "name": "任务中心可关闭",
+      "priority": "P2",
+      "category": "ux-friction",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.18,
+      "error": "locator.count: Target page, context or browser has been closed\n    at library (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:127:17)\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:242:42\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:242:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-78",
+      "name": "移入回收站",
+      "priority": "P1",
+      "category": "error-recovery",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "failed",
+      "duration_ms": 0.15,
+      "error": "locator.click: Target page, context or browser has been closed\n    at /home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:243:97\n    at run (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:155:11)\n    at execute (/home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:243:9)\n    at async file:///home/bynshard/paperReader/artifacts/validation/full-project-review-20261229/technical-logic-e2e.mjs:255:5"
+    },
+    {
+      "id": "TC-79",
+      "name": "恢复论文",
+      "priority": "P1",
+      "category": "error-recovery",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 368.84
+    },
+    {
+      "id": "TC-80",
+      "name": "重启后论文状态保留",
+      "priority": "P0",
+      "category": "state-persistence",
+      "evidence": "code-derived",
+      "contract": "technical-logic-e2e",
+      "steps": [
+        "使用可见控件或键盘进入目标功能",
+        "观察即时反馈后完成下一步",
+        "检查视口定位、跨视图状态和持久化结果"
+      ],
+      "assertion": "Feedback、Orientation、Focus/Operability、State、Durability、Recovery 中适用项全部满足",
+      "counterfactual": "只检查 DOM mounted",
+      "status": "passed",
+      "duration_ms": 0.06
+    }
+  ],
+  "page_errors": [],
+  "verdict": "REJECTED",
+  "finished_at": "2026-12-29T07:25:58.659Z"
+}

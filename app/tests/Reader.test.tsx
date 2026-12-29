@@ -6,7 +6,7 @@ import ReaderNav from '../src/ReaderNav';
 import * as clipboard from '../src/clipboard';
 import { getRectOverlapArea } from '../src/popoverPosition';
 import type { JobEvent, Paper } from '../src/types';
-const {mocks, panes}=vi.hoisted(()=>({mocks:{pdf:vi.fn(),annotations:vi.fn(),zoteroFiles:vi.fn(),addAnnotation:vi.fn(),setBlocks:vi.fn(),textStatus:vi.fn(),blocks:vi.fn(),aiRun:vi.fn(),aiHistory:vi.fn(),listJobs:vi.fn(),aiPreferences:vi.fn(),aiAction:vi.fn(),startTranslate:vi.fn(),onEvent:vi.fn(),setReadingPosition:vi.fn(),translateText:vi.fn(),quickExplain:vi.fn(),updatePaper:vi.fn(),updateAnnotation:vi.fn(),saveText:vi.fn(),deleteAnnotation:vi.fn(),aiDigest:vi.fn(),searchBlocks:vi.fn(),claimVerify:vi.fn(),exportPdf:vi.fn(),revealVersion:vi.fn(),appendNote:vi.fn(),exportAnnotatedPdf:vi.fn(),translationAction:vi.fn(),getPaper:vi.fn(),onFlushDrafts:vi.fn()},panes:{current:{} as Record<string,any>}}));
+const {mocks, panes}=vi.hoisted(()=>({mocks:{pdf:vi.fn(),annotations:vi.fn(),zoteroFiles:vi.fn(),addAnnotation:vi.fn(),setBlocks:vi.fn(),textStatus:vi.fn(),blocks:vi.fn(),aiRun:vi.fn(),aiHistory:vi.fn(),listJobs:vi.fn(),aiPreferences:vi.fn(),aiAction:vi.fn(),startTranslate:vi.fn(),onEvent:vi.fn(),setReadingPosition:vi.fn(),translateText:vi.fn(),quickExplain:vi.fn(),updatePaper:vi.fn(),updateAnnotation:vi.fn(),saveText:vi.fn(),deleteAnnotation:vi.fn(),aiDigest:vi.fn(),searchBlocks:vi.fn(),claimVerify:vi.fn(),exportPdf:vi.fn(),revealVersion:vi.fn(),appendNote:vi.fn(),exportAnnotatedPdf:vi.fn(),translationAction:vi.fn(),getPaper:vi.fn(),onFlushDrafts:vi.fn(),resolveReference:vi.fn()},panes:{current:{} as Record<string,any>}}));
 const {ids}=vi.hoisted(()=>({ids:{n:0}}));
 vi.mock('../src/api',()=>({api:{...mocks,taxonomy:async()=>({categories:[],tags:[]})},newRequestId:()=>`req-test-${++ids.n}`}));
 vi.mock('../src/PdfPane',()=>({default:(props:any)=>{
@@ -37,6 +37,7 @@ beforeEach(()=>{
   mocks.updateAnnotation.mockResolvedValue({});mocks.saveText.mockResolvedValue({saved:true});mocks.deleteAnnotation.mockResolvedValue({});
   mocks.aiDigest.mockResolvedValue({markdown:'## 一句话总结\n用缓存层解决显存瓶颈 [p.2]',generated_at:1,model:'test'});
   mocks.searchBlocks.mockResolvedValue([]);mocks.claimVerify.mockResolvedValue({verdict:'supported',answer:'原文支持该说法 [1]。',sources:[]});
+  mocks.resolveReference.mockResolvedValue({title:'Resolved paper',authors:'A. Author',year:'2024',venue:'NeurIPS',abstract:'We present a method that improves throughput and reduces memory use.',citation_count:42,citation_source:'Crossref',citation_url:'https://doi.org/10.1000/example'});
   mocks.exportPdf.mockResolvedValue({saved:true,path:'/tmp/Example-译文.pdf'});mocks.revealVersion.mockResolvedValue({ok:true});mocks.appendNote.mockImplementation(async(_id:string,text:string)=>({...paper,notes:`${paper.notes}${text}`}));mocks.exportAnnotatedPdf.mockResolvedValue({saved:true,path:'/tmp/Example-批注.pdf',count:2});mocks.translationAction.mockImplementation(async(action:string)=>action==='status'?{presets:[],qa_preset_id:''}:{});
 });
 const mount=()=>render(<Reader paper={paper} onBack={vi.fn()} onChanged={vi.fn()} onToast={vi.fn()}/>);
@@ -66,6 +67,26 @@ describe('reader regression',()=>{
     expect(await within(panel).findByText('译文内容')).toBeTruthy();
     fireEvent.click(within(panel).getByRole('button', { name: /The cited paper/ }));
     expect(pane.goTo).toHaveBeenCalledWith(8, 0, undefined);
+  });
+
+  it('shows citation count, translates an English abstract, and offers academic search when resolution fails', async () => {
+    mount();
+    await screen.findByText('select source');
+    const pane = panes.current.sourceApi;
+    pane.extractReferences = vi.fn().mockResolvedValue([{ id: 'r5', number: '5', text: 'A paper about efficient training', page: 8, x: 60, y: 230, destinations: [] }]);
+    await act(async () => { await panes.current.source.onTextReference({ kind: 'citation', label: '[5]', number: '5', queries: ['[5]'], text: '[5]', index: 0, length: 3 }); });
+    const panel = await screen.findByRole('region', { name: '参考文献' });
+    await waitFor(() => expect(mocks.resolveReference).toHaveBeenCalled());
+    expect(within(panel).getByText(/引用量 42/)).toBeTruthy();
+    fireEvent.click(within(panel).getByRole('button', { name: '翻译摘要' }));
+    await waitFor(() => expect(mocks.translateText).toHaveBeenCalledWith(expect.stringContaining('We present a method'), expect.any(String)));
+    expect(await within(panel).findByText('译文内容')).toBeTruthy();
+
+    mocks.resolveReference.mockRejectedValueOnce(new Error('Crossref 未找到与该标题完全一致的条目'));
+    await act(async () => { await panes.current.source.onTextReference({ kind: 'citation', label: '[5]', number: '5', queries: ['[5]'], text: '[5]', index: 0, length: 3 }); });
+    const scholar = await within(panel).findByRole('link', { name: 'Google Scholar' });
+    expect((scholar as HTMLAnchorElement).href).toContain('scholar.google.com/scholar?q=');
+    expect(within(panel).getByRole('link', { name: 'Semantic Scholar' })).toBeTruthy();
   });
 
   it('opens a captured paper’s web sources from the reader without a PDF and from its metadata editor',async()=>{

@@ -1,0 +1,1619 @@
+{
+  "run_id": "tc-200-local-20261229",
+  "total": 200,
+  "counts": {
+    "passed": 154,
+    "failed": 0,
+    "blocked": 34,
+    "not executed": 12
+  },
+  "acceptance_verdict": "UNVERIFIED (Plan Only)",
+  "health_score": null,
+  "reason": "P0 cases remain blocked or not executed. A local matrix PASS and Electron workflow PASS do not prove every TC-* journey.",
+  "evidence": {
+    "local_matrix": "artifacts/validation/tc-200-local-20261229/checks.json",
+    "electron_workflow": "artifacts/validation/real-workflow-100/report.json"
+  },
+  "cases": [
+    {
+      "id": "TC-001",
+      "title": "空库显示可发现的首个任务",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-002",
+      "title": "空库快捷键说明可理解",
+      "priority": "P1",
+      "status": "not executed",
+      "evidence_basis": "code-derived",
+      "result": "No direct user-flow artifact was assigned to this case."
+    },
+    {
+      "id": "TC-003",
+      "title": "桌面端导入菜单三个入口",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-004",
+      "title": "LAN 伴读端解释不能打开文件选择器",
+      "priority": "P0",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-005",
+      "title": "拖入区域给出实时反馈",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-006",
+      "title": "斜杠聚焦搜索",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-007",
+      "title": "Ctrl+K 聚焦搜索",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-008",
+      "title": "导航抽屉 Esc 关闭",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-009",
+      "title": "切换浅色护眼暖纸深色主题",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-010",
+      "title": "表格与卡片视图持久化",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-011",
+      "title": "隐藏和恢复库列",
+      "priority": "P2",
+      "status": "not executed",
+      "evidence_basis": "code-derived",
+      "result": "No direct user-flow artifact was assigned to this case."
+    },
+    {
+      "id": "TC-012",
+      "title": "拖动标题列宽后保存",
+      "priority": "P2",
+      "status": "not executed",
+      "evidence_basis": "code-derived",
+      "result": "No direct user-flow artifact was assigned to this case."
+    },
+    {
+      "id": "TC-013",
+      "title": "最近导入排序",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-014",
+      "title": "大库分页返回合法页",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-015",
+      "title": "设置入口显示离线能力说明",
+      "priority": "P1",
+      "status": "not executed",
+      "evidence_basis": "code-derived",
+      "result": "No direct user-flow artifact was assigned to this case."
+    },
+    {
+      "id": "TC-016",
+      "title": "导入一份合法 PDF",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-017",
+      "title": "同一文件二次导入去重",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-018",
+      "title": "多选文件混合成功与失败",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-019",
+      "title": "0 字节 PDF",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-020",
+      "title": "错误扩展名的非 PDF",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-021",
+      "title": "Unicode 和空格文件名",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-022",
+      "title": "超长文件名和路径",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-023",
+      "title": "导入进行中关闭菜单",
+      "priority": "P1",
+      "status": "not executed",
+      "evidence_basis": "code-derived",
+      "result": "No direct user-flow artifact was assigned to this case."
+    },
+    {
+      "id": "TC-024",
+      "title": "取消文件选择器",
+      "priority": "P2",
+      "status": "not executed",
+      "evidence_basis": "code-derived",
+      "result": "No direct user-flow artifact was assigned to this case."
+    },
+    {
+      "id": "TC-025",
+      "title": "拖入多篇且包含重复",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-026",
+      "title": "有效 DOI 导入",
+      "priority": "P0",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-027",
+      "title": "带空白和 URL 的 DOI",
+      "priority": "P1",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-028",
+      "title": "arXiv 版本号导入",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-029",
+      "title": "格式错误标识符",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-030",
+      "title": "标识符网络超时",
+      "priority": "P1",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-031",
+      "title": "标识符 404 或无开放 PDF",
+      "priority": "P2",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-032",
+      "title": "已存在标识符的重复反馈",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-033",
+      "title": "DOI 元数据成功但下载失败后补 PDF",
+      "priority": "P1",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-034",
+      "title": "BibTeX 文献清单导入",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-035",
+      "title": "RIS 文献清单导入",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-036",
+      "title": "标题搜索",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-037",
+      "title": "全文英文搜索命中页",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-038",
+      "title": "中文全文搜索落到译文侧",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-039",
+      "title": "作者和 DOI 搜索",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-040",
+      "title": "笔记和速记搜索",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-041",
+      "title": "tag 查询语法",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-042",
+      "title": "is 查询语法",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-043",
+      "title": "快速清除搜索",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-044",
+      "title": "无结果搜索的行动提示",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-045",
+      "title": "连续快速输入处理过期结果",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-046",
+      "title": "按标题排序含中文和大小写",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-047",
+      "title": "年份排序含缺失值",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-048",
+      "title": "引用量未知排序",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-049",
+      "title": "星标快捷筛选",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-050",
+      "title": "阅读状态循环",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-051",
+      "title": "未读快捷筛选",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-052",
+      "title": "在读与已读筛选",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-053",
+      "title": "已有译文筛选",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-054",
+      "title": "父目录包含子目录",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-055",
+      "title": "标签胶囊筛选",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-056",
+      "title": "详情面板状态编辑",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-057",
+      "title": "编辑标题作者和 DOI",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-058",
+      "title": "编辑器点击背景保护草稿",
+      "priority": "P0",
+      "status": "not executed",
+      "evidence_basis": "code-derived",
+      "result": "No direct user-flow artifact was assigned to this case."
+    },
+    {
+      "id": "TC-059",
+      "title": "编辑器 Esc 保护草稿",
+      "priority": "P0",
+      "status": "not executed",
+      "evidence_basis": "code-derived",
+      "result": "No direct user-flow artifact was assigned to this case."
+    },
+    {
+      "id": "TC-060",
+      "title": "标题重复时的可操作错误",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-061",
+      "title": "长 CJK 元数据布局",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-062",
+      "title": "多行论文笔记与 Markdown",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-063",
+      "title": "新建顶层目录",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-064",
+      "title": "新建嵌套目录",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-065",
+      "title": "目录名称前后空格",
+      "priority": "P2",
+      "status": "not executed",
+      "evidence_basis": "code-derived",
+      "result": "No direct user-flow artifact was assigned to this case."
+    },
+    {
+      "id": "TC-066",
+      "title": "重命名目录",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-067",
+      "title": "取消删除目录",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-068",
+      "title": "确认删除目录并提升子目录",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-069",
+      "title": "拖放论文到目录",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-070",
+      "title": "批量添加目录和标签",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-071",
+      "title": "创建并改色标签",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-072",
+      "title": "重命名含 CJK 标签",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-073",
+      "title": "取消删除标签",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-074",
+      "title": "确认删除标签仅解除关联",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-075",
+      "title": "空目录筛选",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-076",
+      "title": "选择当前页全选",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-077",
+      "title": "跨筛选保留选择安全性",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-078",
+      "title": "批量修改阅读状态",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-079",
+      "title": "批量切换星标",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-080",
+      "title": "批量移入回收站",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-081",
+      "title": "回收站筛选与单条恢复",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-082",
+      "title": "批量恢复论文",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-083",
+      "title": "永久删除取消保护",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-084",
+      "title": "永久删除确认并核对文件",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-085",
+      "title": "清空回收站取消",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-086",
+      "title": "清空回收站部分文件失败",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-087",
+      "title": "重复论文按 DOI 合并预览",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-088",
+      "title": "重复合并保留全部笔记",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-089",
+      "title": "从论文行打开阅读器",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-090",
+      "title": "从详情面板打开阅读",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-091",
+      "title": "阅读器返回库",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-092",
+      "title": "同时打开多个工作区 tab",
+      "priority": "P1",
+      "status": "not executed",
+      "evidence_basis": "code-derived",
+      "result": "No direct user-flow artifact was assigned to this case."
+    },
+    {
+      "id": "TC-093",
+      "title": "关闭干净 tab",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-094",
+      "title": "关闭未保存笔记 tab",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-095",
+      "title": "五 tab LRU 与草稿保护",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-096",
+      "title": "Ctrl+W 关闭当前 tab",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-097",
+      "title": "返回保留筛选和滚动上下文",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-098",
+      "title": "阅读位置恢复",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-099",
+      "title": "阅读模式恢复",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-100",
+      "title": "原文与译文双栏同步",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-101",
+      "title": "选择历史译文版本",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-102",
+      "title": "上一页下一页边界",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-103",
+      "title": "页码输入空白和前导零",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-104",
+      "title": "连续滚动跨页",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-105",
+      "title": "一键适应页宽",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-106",
+      "title": "一键适应页面",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-107",
+      "title": "自定义缩放和重置",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-108",
+      "title": "125% 和 150% 缩放视口",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-109",
+      "title": "旋转四次回到原向",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-110",
+      "title": "窄窗口单栏切换",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-111",
+      "title": "高 DPI 画布边界",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-112",
+      "title": "Ctrl+F 打开文内查找",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-113",
+      "title": "文内查找 CJK",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-114",
+      "title": "文内查找无匹配",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-115",
+      "title": "查找上下一个与大小写",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-116",
+      "title": "跨页复制原文",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-117",
+      "title": "PDF 内部链接预览跳转",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-118",
+      "title": "加密 PDF 加载错误",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-119",
+      "title": "原生文字选区出现工具栏",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-120",
+      "title": "扫描页当前页 OCR",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-121",
+      "title": "更多解析选项发现性",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-122",
+      "title": "OCR 中途取消",
+      "priority": "P1",
+      "status": "not executed",
+      "evidence_basis": "code-derived",
+      "result": "No direct user-flow artifact was assigned to this case."
+    },
+    {
+      "id": "TC-123",
+      "title": "OCR 页面失败后继续",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-124",
+      "title": "OCR CJK 与英文混排",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-125",
+      "title": "OCR 公式页",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-126",
+      "title": "创建黄色高亮",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-127",
+      "title": "创建下划线",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-128",
+      "title": "创建删除线",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-129",
+      "title": "切换绿色方法与公式",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-130",
+      "title": "批注内容含 Emoji 与换行",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-131",
+      "title": "编辑已有批注",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-132",
+      "title": "取消删除批注",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-133",
+      "title": "确认删除批注",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-134",
+      "title": "点击批注跳回原文",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-135",
+      "title": "批注跨刷新持久化",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-136",
+      "title": "原文与译文批注隔离",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-137",
+      "title": "导出带批注 PDF",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-138",
+      "title": "选区空白与连字符归一化",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-139",
+      "title": "选区包含特殊符号",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-140",
+      "title": "超长选区翻译侧栏",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-141",
+      "title": "无文本层页面的选区行为",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-142",
+      "title": "关闭阅读器期间 OCR 继续",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-143",
+      "title": "未配置引擎的直达配置",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-144",
+      "title": "拒绝含账号密码的 API URL",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-145",
+      "title": "API Key 留空保留已配置值",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-146",
+      "title": "拉取模型列表",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-147",
+      "title": "API 连接成功反馈",
+      "priority": "P1",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-148",
+      "title": "API 认证失败",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-149",
+      "title": "BabelDOC 未安装",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-150",
+      "title": "保存配置后待重启提示",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-151",
+      "title": "启动全文快速翻译",
+      "priority": "P0",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-152",
+      "title": "指定页码范围翻译",
+      "priority": "P1",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-153",
+      "title": "非法页码范围",
+      "priority": "P1",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-154",
+      "title": "全文翻译深度思考开关",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-155",
+      "title": "批量翻译确认范围",
+      "priority": "P0",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-156",
+      "title": "双击翻译幂等",
+      "priority": "P0",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-157",
+      "title": "任务阶段与进度",
+      "priority": "P1",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-158",
+      "title": "任务中心空状态",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-159",
+      "title": "取消运行中翻译",
+      "priority": "P0",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-160",
+      "title": "失败任务的人话错误",
+      "priority": "P0",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-161",
+      "title": "重试失败任务",
+      "priority": "P1",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-162",
+      "title": "关闭思考快速重试",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-163",
+      "title": "任务技术日志展开",
+      "priority": "P2",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-164",
+      "title": "后台翻译 tab 徽标",
+      "priority": "P1",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-165",
+      "title": "翻译中关闭论文",
+      "priority": "P0",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-166",
+      "title": "导出译文 PDF",
+      "priority": "P1",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-167",
+      "title": "按当前页提问",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-168",
+      "title": "上下文预览",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-169",
+      "title": "关闭历史后提问",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-170",
+      "title": "流式回答中停止",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-171",
+      "title": "点击引用跳回页",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-172",
+      "title": "保存回答到笔记",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-173",
+      "title": "导出回答 Markdown",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-174",
+      "title": "未配置 API 的空状态",
+      "priority": "P0",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-175",
+      "title": "空白问题阻止提交",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-176",
+      "title": "CJK Emoji 问题",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-177",
+      "title": "图表解读能力边界",
+      "priority": "P1",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-178",
+      "title": "核查原文支持结论",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-179",
+      "title": "核查无依据主张",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-180",
+      "title": "跨论文比较矩阵",
+      "priority": "P1",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-181",
+      "title": "整理 Agent 预览与拒绝",
+      "priority": "P1",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-182",
+      "title": "选择云同步服务商",
+      "priority": "P1",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-183",
+      "title": "WebDAV 凭据遮罩",
+      "priority": "P0",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-184",
+      "title": "测试云同步连接",
+      "priority": "P1",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-185",
+      "title": "同步新增论文往返",
+      "priority": "P0",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-186",
+      "title": "同步字段冲突选择本地",
+      "priority": "P0",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-187",
+      "title": "取消同步并重试",
+      "priority": "P1",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-188",
+      "title": "离线同步错误",
+      "priority": "P0",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-189",
+      "title": "创建完整备份",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-190",
+      "title": "恢复到新库并重启",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-191",
+      "title": "损坏备份文件",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-192",
+      "title": "Zotero 无效目录探测",
+      "priority": "P1",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-193",
+      "title": "Zotero 选择父分类",
+      "priority": "P1",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-194",
+      "title": "Zotero 复制附件并报告缺失",
+      "priority": "P0",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-195",
+      "title": "平板配对链接和 QR",
+      "priority": "P1",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-196",
+      "title": "浏览器采集启停与轮换连接码",
+      "priority": "P1",
+      "status": "blocked",
+      "evidence_basis": "environment limitation",
+      "result": "Blocked by unavailable real credentials, host, or external service."
+    },
+    {
+      "id": "TC-197",
+      "title": "核心服务断开与恢复",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    },
+    {
+      "id": "TC-198",
+      "title": "核心流程遥测洁净",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by real-workflow-100 Electron run."
+    },
+    {
+      "id": "TC-199",
+      "title": "设置模态键盘焦点顺序",
+      "priority": "P1",
+      "status": "not executed",
+      "evidence_basis": "code-derived",
+      "result": "No direct user-flow artifact was assigned to this case."
+    },
+    {
+      "id": "TC-200",
+      "title": "诊断与错误文本不泄漏凭据",
+      "priority": "P0",
+      "status": "passed",
+      "evidence_basis": "observed run",
+      "result": "Covered by tc-200-local-20261229 local acceptance evidence."
+    }
+  ]
+}

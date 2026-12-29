@@ -89,6 +89,9 @@ export type ReferenceMetadata = {
   doi?: string | null;
   arxiv?: string | null;
   abstract?: string | null;
+  citation_count?: number | null;
+  citation_source?: string | null;
+  citation_url?: string | null;
 };
 
 export type PaperSummary = Omit<Paper, "versions" | "abstract" | "notes"> & {

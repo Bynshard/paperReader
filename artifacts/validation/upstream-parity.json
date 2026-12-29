@@ -1,0 +1,60 @@
+{
+  "steps": [
+    {
+      "name": "rust_tests",
+      "exit_code": 0,
+      "seconds": 32.629
+    },
+    {
+      "name": "rust_build",
+      "exit_code": 0,
+      "seconds": 0.081
+    },
+    {
+      "name": "frontend_tests",
+      "exit_code": 0,
+      "seconds": 10.293
+    },
+    {
+      "name": "production_build",
+      "exit_code": 0,
+      "seconds": 4.298
+    },
+    {
+      "name": "real_pdf_smoke",
+      "exit_code": 0,
+      "seconds": 1.816
+    },
+    {
+      "name": "responsiveness",
+      "exit_code": 0,
+      "seconds": 4.059
+    },
+    {
+      "name": "zotero_migration",
+      "exit_code": 0,
+      "seconds": 30.791
+    },
+    {
+      "name": "reliability",
+      "exit_code": 0,
+      "seconds": 8.643
+    },
+    {
+      "name": "fault_paths",
+      "exit_code": 0,
+      "seconds": 7.151
+    },
+    {
+      "name": "ai_evidence",
+      "exit_code": 0,
+      "seconds": 1.607
+    },
+    {
+      "name": "cloud_transports",
+      "exit_code": 0,
+      "seconds": 57.254
+    }
+  ],
+  "completed": true
+}

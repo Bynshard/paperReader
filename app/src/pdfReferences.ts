@@ -71,7 +71,10 @@ type ReadLines = (
 
 const REFERENCES_HEADING = /^(?:(?:[ivxlcdm]+|\d+(?:\.\d+)*)[.)]?\s+)?(?:references|bibliography|works cited|literature cited)\s*:?$/i;
 const BOUNDARY_HEADING = /^(?:appendix|appendices|supplementary|supplemental|supporting information|acknowledg(?:e)?ments?)\b/i;
-const NUMBERED_START = /^\s*(?:\[(\d{1,4})\]|(\d{1,3})[.)])\s+(.*)$/;
+// PDF text layers often emit the bibliography marker and its first text run as
+// separate items. Accept a marker-only line so the following lines can be
+// accumulated into the same reference row.
+const NUMBERED_START = /^\s*(?:\[(\d{1,4})\]|(\d{1,3})[.)])(?:\s+(.*))?$/;
 const AUTHOR_YEAR_START = /^[A-Z][\p{L}'’\-]+,\s+(?:[A-Z]\.\s*,?\s*)(?:(?:(?:&|and)\s+[A-Z][\p{L}'’\-]+,\s*(?:[A-Z]\.\s*,?\s*)+))?.*?(?:\((?:19|20)\d{2}[a-z]?\)|\b(?:19|20)\d{2}[a-z]?\.)/u;
 const CITATION_DESTINATION = /^(?:cite|citation|ref|reference|bibr|bib)(?:[._:-]|\d|$)/i;
 
