@@ -27,7 +27,7 @@ type Props = {
   label?: string;
   /** Element that toggles the layer; pointerdowns inside it are not treated as "outside". */
   ignore?: RefObject<HTMLElement | null>;
-  onClose?: () => void;
+  onClose?: (event?: PointerEvent) => void;
   children: ReactNode;
 };
 
@@ -100,7 +100,7 @@ export default function FloatingLayer({ x, y, placement = "auto", gap = 8, bound
       const target = event.target as Node;
       if (ref.current?.contains(target)) return;
       if (ignore?.current?.contains(target)) return;
-      onClose();
+      onClose(event);
     };
     const key = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;

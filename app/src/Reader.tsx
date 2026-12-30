@@ -2356,7 +2356,6 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       setSideOpen(true);
       setBibliography({ rows: fallback, active: [fallback[0]!.id], side: "source" });
       resolveBibliographyMetadata(fallback[0]!);
-      jumpToBibliographyRowAt(fallback[0]!, side);
       return true;
     }
     setBibliographyTranslations({});
@@ -2365,7 +2364,6 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     setSideOpen(true);
     setBibliography({ rows, active: [matches[matches.length - 1].id], side });
     resolveBibliographyMetadata(matches[matches.length - 1]!);
-    jumpToBibliographyRowAt(matches[matches.length - 1]!, side);
     return true;
   };
   const openBibliographyPanel = async (side: "source" | "translated" = activeSide) => {
@@ -2395,7 +2393,6 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         setSideOpen(true);
         setBibliography({ rows, active: [match.id], side });
         resolveBibliographyMetadata(match);
-        jumpToBibliographyRowAt(match, side);
         return;
       }
       // PDF link annotations often cover the visible `[13]` text. Their
@@ -2537,6 +2534,15 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       onToast("复制引用失败");
     }
   };
+  const bibliographyActiveKey = bibliography?.active.join("|") ?? "";
+  useEffect(() => {
+    if (!bibliography || sideView !== "bibliography" || !bibliographyActiveKey) return;
+    const frame = window.requestAnimationFrame(() => {
+      const activeRow = document.querySelector<HTMLElement>('.bibliography-sidebar li[aria-current="true"]');
+      activeRow?.scrollIntoView?.({ block: "nearest" });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [bibliography, bibliographyActiveKey, sideView]);
   const bibliographyView = bibliography && (
     <section className="bibliography-sidebar" role="region" aria-label="参考文献">
       <div className="side-tabs bibliography-switcher">
@@ -3125,7 +3131,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
             <button className="icon-btn translate-chevron" aria-label="翻译选项" title="翻译选项：当前页 / 指定页码范围 / 全文" aria-expanded={showTranslateMenu} onClick={toggleTranslateMenu} disabled={!!job}><ChevronDown size={15} /></button>
           </div>
           {job && <button className="btn tiny ghost" onClick={() => job && api.cancelJob(job.id)}><Square size={13} />取消</button>}
-          <button className={tool === "area" ? "btn tiny on frame-btn reader-extra-tool" : "btn tiny frame-btn reader-extra-tool"} aria-label={areaLocked ? "连续框选已锁定" : "框选模式"} aria-pressed={tool === "area"} title={areaLocked ? "连续框选已锁定：再次点击或按 Esc 退出" : "框选模式：单击开启单次框选，双击锁定连续框选（Alt+拖拽与手写笔侧键仍可用）"} onClick={toggleAreaTool}>{areaLocked ? <Lock size={13} /> : <Square size={13} />}{areaLocked ? "连续框选" : "框选"}</button>
+          <button className={tool === "area" ? "btn tiny on frame-btn reader-extra-tool" : "btn tiny frame-btn reader-extra-tool"} aria-label={areaLocked ? "连续框选已锁定" : "框选模式"} aria-pressed={tool === "area"} title={areaLocked ? "连续框选已锁定：再次点击或按 Esc 退出" : "框选模式：单击开启单次框选，双击锁定连续框选（Alt 用于追加多个文本片段，手写笔侧键仍可用）"} onClick={toggleAreaTool}>{areaLocked ? <Lock size={13} /> : <Square size={13} />}{areaLocked ? "连续框选" : "框选"}</button>
           {/* Batch G7: hand pan · 90° rotation · zen mode · cheat-sheet · theme. */}
           <button className={handMode ? "btn tiny on hand-btn reader-extra-tool" : "btn tiny hand-btn reader-extra-tool"} aria-label="抓手工具" aria-pressed={handMode}
             title={handMode ? "抓手已开启：拖拽平移页面（H 关闭 / 空格临时）" : "抓手平移（H 切换 / 按住空格临时）"}
@@ -3278,7 +3284,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
           </div>
         )}
         {active && selection && selectionToolbarEnabled && (
-          <FloatingLayer panelRef={selectionToolbarRef} x={selectionToolbarAnchor.x} y={selectionToolbarAnchor.y} placement={selectionToolbarAnchor.placement} anchorRect={selection.anchorRect} boundsTop={56} onClose={quickResult ? undefined : () => { setSelection(null); setAnnotating(false); }} className="selection-toolbar" label="选区操作">
+          <FloatingLayer panelRef={selectionToolbarRef} x={selectionToolbarAnchor.x} y={selectionToolbarAnchor.y} placement={selectionToolbarAnchor.placement} anchorRect={selection.anchorRect} boundsTop={56} onClose={quickResult ? undefined : (event) => { if (event?.altKey) return; setSelection(null); setAnnotating(false); }} className="selection-toolbar" label="选区操作">
             <div className="selection-row">
               {HIGHLIGHT_COLORS.map((color) => {
                 const selected = annotating && draftColor === color.key;

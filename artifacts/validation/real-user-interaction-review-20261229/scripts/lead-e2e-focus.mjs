@@ -144,8 +144,8 @@ try {
       && entry.box.width > 0 && entry.box.height > 0 && entry.box.y > 0 && entry.box.y < window.innerHeight) ?? null);
     if (!citationBox) throw new Error('真实 attn.pdf 的正文 [5] 可见数字 glyph 未找到');
     await page.mouse.click(citationBox.box.x + citationBox.box.width / 2, citationBox.box.y + citationBox.box.height / 2);
-    await page.waitForFunction(() => document.querySelector('input[aria-label="跳转页码"]')?.value === '11', null, { timeout: 15000 });
     const panel = page.getByRole('region', { name: '参考文献' });
+    await panel.waitFor({ state: 'visible', timeout: 15000 });
     const panelVisible = await panel.isVisible().catch(() => false);
     const panelText = panelVisible ? await panel.innerText() : '';
     const bibliographyRowCount = panelVisible ? await panel.locator('button.bibliography-row').count() : 0;
@@ -155,7 +155,7 @@ try {
     const emptyState = /当前 PDF 未识别到参考文献列表|未找到完整参考文献条目/.test(panelText);
     const previewCount = await page.getByText(/位置预览/).count();
     await shot(page, '03-citation-text-click');
-    record('F-03', '点击真实 attn.pdf 文内引用 [5] 并激活正确条目', panelVisible && bibliographyRowCount > 0 && activeCorrect && !emptyState && previewCount === 0 ? 'passed' : 'failed',
+    record('F-03', '点击真实 attn.pdf 文内引用 [5] 并激活正确条目', panelVisible && bibliographyRowCount > 0 && activeCorrect && !emptyState && previewCount === 0 && await pageInput.inputValue() === '2' ? 'passed' : 'failed',
       { citationBox, destinationPage: await pageInput.inputValue(), panelVisible, bibliographyRowCount, activeCorrect, activeRowText: activeRowText.slice(0, 500), emptyState, previewCount, panelText: panelText.slice(0, 700) }, ['screenshots/lead-focus/03-citation-text-click.png']);
     if (panelVisible) await page.getByRole('button', { name: '关闭参考文献' }).click().catch(() => {});
     await page.waitForTimeout(300);

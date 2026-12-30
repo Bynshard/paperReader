@@ -191,6 +191,17 @@ describe('virtual PDF pages',()=>{
     expect(selection.rects[0].w).toBeGreaterThan(0);
     expect(selection.rects[0].h).toBeGreaterThan(0);
   });
+  it('keeps Alt drag available for native text selection instead of starting a marquee',async()=>{
+    const onArea=vi.fn();
+    const view=render(<PdfPane bytes={new Uint8Array([1])} scale={1} annotations={[]} side="source" onAreaSelect={onArea}/>);
+    await waitFor(()=>expect(view.container.querySelector('.page-holder')).not.toBeNull());
+    const holder=view.container.querySelector<HTMLElement>('.page-holder')!;
+    const send=(type:string,x:number,y:number)=>act(()=>{holder.dispatchEvent(pointerEvent(type,{clientX:x,clientY:y,pointerId:8,altKey:true}));});
+    send('pointerdown',100,100);
+    send('pointermove',220,240);
+    send('pointerup',220,240);
+    expect(onArea).not.toHaveBeenCalled();
+  });
   it('previews with a CSS transform and commits a two-finger pinch once',async()=>{
     const onPinchScale=vi.fn();
     const view=render(<PdfPane bytes={new Uint8Array([1])} scale={1} annotations={[]} side="source" onPinchScale={onPinchScale}/>);
@@ -419,8 +430,8 @@ describe('tablet canvas budget',()=>{
   });
 });
 /** jsdom has no PointerEvent, so build a MouseEvent carrying the pointer props React reads. */
-function pointerEvent(type:string,init:{clientX:number;clientY:number;pointerId:number;pointerType?:string}){
-  const event=new window.MouseEvent(type,{bubbles:true,cancelable:true,clientX:init.clientX,clientY:init.clientY,button:0,buttons:1});
+function pointerEvent(type:string,init:{clientX:number;clientY:number;pointerId:number;pointerType?:string;altKey?:boolean}){
+  const event=new window.MouseEvent(type,{bubbles:true,cancelable:true,clientX:init.clientX,clientY:init.clientY,button:0,buttons:1,altKey:init.altKey ?? false});
   Object.defineProperties(event,{pointerId:{value:init.pointerId},pointerType:{value:init.pointerType??'touch'},isPrimary:{value:true}});
   return event;
 }

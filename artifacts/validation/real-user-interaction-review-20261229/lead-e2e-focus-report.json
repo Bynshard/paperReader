@@ -1,5 +1,5 @@
 {
-  "startedAt": "2026-12-29T13:59:50.788Z",
+  "startedAt": "2026-12-30T02:11:49.305Z",
   "steps": [
     {
       "id": "F-01",
@@ -154,7 +154,7 @@
             "height": 16.234375
           }
         },
-        "destinationPage": "11",
+        "destinationPage": "2",
         "panelVisible": true,
         "bibliographyRowCount": 38,
         "activeCorrect": true,
@@ -210,7 +210,7 @@
           "移到回收站  "
         ],
         "remainingAttRows": 1,
-        "bodyTail": "管理\n目录 · 6\n全部展开\n全部折叠\n待读\n精读\n已读\n方法\n实验\nTC目录A\n标签\n管理\n任务中心\n设置与状态\n论文库\nAttention Is All You Need\n论文库\n1\n最近导入\n标题\n年份\n引用量（从高到低）\n导入\n显示列\n全部\n未读\n在读\n已读\n已有译文\n星标\n标题\n年份\n引用量\n阅读状态\n操作\nAttention Is All You Need\nAshish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N. Gomez, Łukasz Kaiser, Illia Polosukhin\n2017\n—\n未读\n在读 p.11/15\n上一页\n1–1 / 1\n下一页\n将《Attention Is All You Need》移入回收站？\n\n可以在回收站中恢复。\n\n取消\n移到回收站"
+        "bodyTail": " 管理\n目录 · 6\n全部展开\n全部折叠\n待读\n精读\n已读\n方法\n实验\nTC目录A\n标签\n管理\n任务中心\n设置与状态\n论文库\nAttention Is All You Need\n论文库\n1\n最近导入\n标题\n年份\n引用量（从高到低）\n导入\n显示列\n全部\n未读\n在读\n已读\n已有译文\n星标\n标题\n年份\n引用量\n阅读状态\n操作\nAttention Is All You Need\nAshish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N. Gomez, Łukasz Kaiser, Illia Polosukhin\n2017\n—\n未读\n在读 p.2/15\n上一页\n1–1 / 1\n下一页\n将《Attention Is All You Need》移入回收站？\n\n可以在回收站中恢复。\n\n取消\n移到回收站"
       },
       "artifacts": [
         "screenshots/lead-focus/06-row-trash.png"
@@ -234,7 +234,7 @@
   ],
   "console": [],
   "pageErrors": [],
-  "finishedAt": "2026-12-29T14:00:17.847Z",
+  "finishedAt": "2026-12-30T02:12:16.319Z",
   "counts": {
     "consoleErrors": 0,
     "pageErrors": 0

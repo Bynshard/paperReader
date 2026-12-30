@@ -209,7 +209,7 @@ type Props = {
   onNativeText?: (page: number, hasText: boolean) => void;
   /** Click on an existing highlight rectangle. */
   onHighlightClick?: (annotation: Annotation, anchor: { x: number; y: number }) => void;
-  /** Alt+drag rectangular selection (figures, tables, formulas). */
+  /** Explicit marquee selection (figures, tables, formulas). */
   onAreaSelect?: (selection: Selection) => void;
   /** Explicit marquee tool: a single-finger/pointer drag draws the box (no Alt). */
   areaMode?: boolean;
@@ -1547,10 +1547,11 @@ export default function PdfPane(props: Props) {
   };
   const area = useRef<{ page: number; holder: HTMLElement; x0: number; y0: number; bounds: DOMRect } | null>(null);
   const onAreaPointerDown = (event: ReactPointerEvent) => {
-    // Explicit marquee tool (tablet / stylus), Alt+drag and the stylus barrel
-    // button all start a box; plain text selection stays the default.
+    // The explicit marquee tool and the stylus barrel button start a box.
+    // Alt belongs to multi-segment text selection, so it must never suppress
+    // the browser's native text range here.
     const stylus = event.pointerType === "pen" && (event.button === 2 || event.button === 5 || (event.buttons & 32) === 32);
-    const requested = event.altKey || latest.current.areaMode || stylus;
+    const requested = latest.current.areaMode || stylus;
     if (!requested || (event.button !== 0 && !stylus)) return;
     const holder = (event.target as HTMLElement).closest<HTMLElement>(".page-holder");
     const container = scroll.current;

@@ -67,7 +67,7 @@ try {
   if (!box) throw new Error('正文作者-年份引用没有可点击的可见文本框');
   await page.mouse.click(box.x + Math.min(box.width - 4, Math.max(4, box.width * 0.5)), box.y + box.height / 2);
   const pageInput = page.getByLabel('跳转页码');
-  await page.waitForFunction(() => document.querySelector('input[aria-label="跳转页码"]')?.value === '2', null, { timeout: 15000 });
+  await page.waitForFunction(() => document.querySelector('input[aria-label="跳转页码"]')?.value === '1', null, { timeout: 15000 });
   await page.getByRole('region', { name: '参考文献' }).waitFor({ state: 'visible', timeout: 15000 });
   await page.waitForTimeout(1000);
   const panel = page.getByRole('region', { name: '参考文献' });
@@ -77,7 +77,7 @@ try {
   const previewCount = await previewHeading.count();
   const panelText = await panel.innerText();
   record('F-03a', '正文作者-年份引用跳转到参考文献原文',
-    (await pageInput.inputValue()) === '2' && activeState === 'true' && previewCount === 0 ? 'passed' : 'failed',
+    (await pageInput.inputValue()) === '1' && activeState === 'true' && previewCount === 0 ? 'passed' : 'failed',
     {
       page: await pageInput.inputValue(),
       citationText: await citation.innerText(),

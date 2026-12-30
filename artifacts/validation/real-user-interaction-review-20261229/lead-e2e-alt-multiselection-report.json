@@ -1,0 +1,53 @@
+{
+  "startedAt": "2026-12-30T02:09:04.597Z",
+  "steps": [
+    {
+      "id": "ALT-01",
+      "name": "Alt 追加第二个文本片段且不触发框选",
+      "status": "passed",
+      "observed": {
+        "copied": "Prior work [5] describes a reproducible training method.\nThe numeric citation is a native internal PDF link.",
+        "areaMarqueeCount": 0
+      },
+      "artifacts": [
+        "screenshots/lead-alt-multiselection/01-alt-append.png"
+      ]
+    },
+    {
+      "id": "ALT-02",
+      "name": "合并选段翻译",
+      "status": "passed",
+      "observed": {
+        "translated": true,
+        "source": "选段翻译\nPrior work [5] describes a reproducible training method. The numeric citation is a native internal PDF link.\n复制原文\n清空译文\n\nALT_TRANSLATION_OK\n\n复制译文\n存入高亮批注"
+      },
+      "artifacts": []
+    },
+    {
+      "id": "ALT-03",
+      "name": "合并选段解释",
+      "status": "passed",
+      "observed": {
+        "explained": true
+      },
+      "artifacts": []
+    },
+    {
+      "id": "ALT-04",
+      "name": "合并选段保存批注",
+      "status": "passed",
+      "observed": {
+        "highlightCount": 1
+      },
+      "artifacts": []
+    }
+  ],
+  "console": [],
+  "pageErrors": [],
+  "finishedAt": "2026-12-30T02:09:12.100Z",
+  "counts": {
+    "consoleErrors": 0,
+    "consoleWarnings": 0,
+    "pageErrors": 0
+  }
+}

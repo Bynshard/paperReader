@@ -42,9 +42,10 @@ beforeEach(()=>{
 });
 const mount=()=>render(<Reader paper={paper} onBack={vi.fn()} onChanged={vi.fn()} onToast={vi.fn()}/>);
 describe('reader regression',()=>{
-  it('opens the bibliography and jumps to the cited source for named links and bracket citations', async () => {
+  it('opens and activates the cited sidebar rows without moving the main PDF', async () => {
     mount();
     await screen.findByText('select source');
+    await waitFor(() => expect(panes.current.sourceApi).toBeTruthy());
     const pane = panes.current.sourceApi;
     pane.extractReferences = vi.fn().mockResolvedValue([
       { id: 'r12', number: '12', text: 'The cited paper', page: 8, x: 60, y: 230, destinations: ['cite.example'] },
@@ -56,13 +57,13 @@ describe('reader regression',()=>{
     });
     const panel = await screen.findByRole('region', { name: '参考文献' });
     expect(within(panel).getByText('The cited paper').closest('li')?.classList.contains('on')).toBe(true);
-    expect(pane.goTo).toHaveBeenCalledWith(8, 0, undefined);
+    expect(pane.goTo).not.toHaveBeenCalled();
     pane.goTo.mockClear();
     await act(async () => {
       await panes.current.source.onTextReference({ kind: 'citation', label: '[12–13]', number: '12–13', queries: ['[12]', '[13]'], text: '[12–13]', index: 0, length: 7 });
     });
     expect(within(panel).getByText('A second cited paper').closest('li')?.classList.contains('on')).toBe(true);
-    expect(pane.goTo).toHaveBeenCalledWith(8, 0, undefined);
+    expect(pane.goTo).not.toHaveBeenCalled();
     expect(pane.renderRegion).not.toHaveBeenCalled();
     fireEvent.click(within(panel).getAllByRole('button', { name: '翻译引用' })[0]);
     await waitFor(() => expect(mocks.translateText).toHaveBeenCalledWith('The cited paper', expect.any(String)));
@@ -91,13 +92,14 @@ describe('reader regression',()=>{
     expect(within(panel).getByRole('link', { name: 'Semantic Scholar' })).toBeTruthy();
   });
 
-  it('matches author–year citations to an unnumbered bibliography row and jumps to its source', async () => {
+  it('matches author–year citations to an unnumbered bibliography row without moving the main PDF', async () => {
     mount();
     await screen.findByText('select source');
     const pane = panes.current.sourceApi;
     pane.extractReferences = vi.fn().mockResolvedValue([
       { id: 'wang-2019', number: '', text: 'Wang, Y. et al. 2019. A cited paper.', page: 8, fraction: .42 },
     ]);
+    pane.goTo.mockClear();
     await act(async () => {
       await panes.current.source.onTextReference({
         kind: 'citation', label: '(Wang et al., 2019)', number: '2019', queries: [],
@@ -106,7 +108,7 @@ describe('reader regression',()=>{
     });
     const panel = await screen.findByRole('region', { name: '参考文献' });
     expect(within(panel).getByText('Wang, Y. et al. 2019. A cited paper.').closest('li')?.classList.contains('on')).toBe(true);
-    expect(pane.goTo).toHaveBeenCalledWith(8, .42, undefined);
+    expect(pane.goTo).not.toHaveBeenCalled();
   });
 
   it('opens a captured paper’s web sources from the reader without a PDF and from its metadata editor',async()=>{

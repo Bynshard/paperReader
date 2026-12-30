@@ -8,9 +8,9 @@
 - **Mode & Surface:** `Scope: full` | `Action Policy: fix-and-rerun` | `surface_profile: desktop` | `audience_mode: general`
 - **Contract & Git State:** `SPEC: None` | `UX-CONTRACT: None` | `Git SHA / dirty state: existing dirty working tree retained, application files and validation artifacts modified`
 - **Pass A Isolation:** `contaminated-session (code-aware)`
-- **Technical DoD Precheck:** `cd app && npm run build -> exit 0; cd app && npm test -- --run -> exit 0, 47 files / 486 Vitest tests + 158 Node TAP tests; cd core && cargo test -> exit 0, 242 passed / 4 ignored; prior Python compileall, scripts unittest and complex PDF fixture checks remained green; cargo fmt check remains unavailable because cargo-fmt is missing`
-- **Live Launch & Target:** `real Electron launched under DISPLAY=:188 with isolated library/profile/config directories. Final lead-e2e.mjs completed 27 recorded cases with 27 passed. Final lead-e2e-focus.mjs completed 7 focused cases with 7 passed. TC-10a, TC-10b and F-03 all passed against corpus/raw/attn.pdf. Additional stable fixtures passed NUM-01 numeric citation navigation, F-03a author-year citation navigation and IMG-01 / SEC-01 direct Figure and Section navigation. No page errors or console errors were recorded.`
-- **Execution Accounting:** `P0: 1/1 executed` | `P1: 0/0 executed` | `P2/P3: 0/0 executed` | `Fix rounds used: 2`
+- **Technical DoD Precheck:** `cd app && npm run build -> exit 0; cd app && npm test -- --run -> exit 0, 47 files / 487 Vitest tests + 158 Node TAP tests; cd core && cargo test -> exit 0, 242 passed / 4 ignored; prior Python compileall, scripts unittest and complex PDF fixture checks remained green; cargo fmt check remains unavailable because cargo-fmt is missing`
+- **Live Launch & Target:** `real Electron launched under DISPLAY=:188 with isolated library/profile/config directories. Final lead-e2e.mjs completed 27 recorded cases with 27 passed. Final lead-e2e-focus.mjs completed 7 focused cases with 7 passed. TC-10a, TC-10b and F-03 all passed against corpus/raw/attn.pdf. Additional stable fixtures passed NUM-01 numeric citation navigation, F-03a author-year citation navigation, IMG-01 / SEC-01 direct Figure and Section navigation, and ALT-01..ALT-04 real mouse/Alt multi-segment selection with translation, explanation, copy and annotation. No page errors or console errors were recorded.`
+- **Execution Accounting:** `P0: 1/1 executed` | `P1: 0/0 executed` | `P2/P3: 0/0 executed` | `Fix rounds used: 3`
 - **Artifacts:** `/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/lead-e2e-report.json`, `/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/lead-e2e-focus-report.json`, `/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/passA/passA-result.json`, `/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/lead-e2e.log`, `/home/bynshard/paperReader/artifacts/validation/real-user-interaction-review-20261229/lead-e2e-focus.log`
 
 ## 2. Fix ledger
@@ -95,10 +95,23 @@
 - **Hard Blocker:** `yes`
 - **Triggered Case & Location:** 用户截图、F-03、F-03a、NUM-01、IMG-01、SEC-01 — `app/src/PdfPane.tsx`, `app/src/Reader.tsx`, `app/src/pdfReferences.ts`
 - **Observed:** 作者年份引用没有进入参考文献解析，原生 PDF 内链因此回退到通用“位置预览”。真实 `attn.pdf` 的数字引用原生目的地使用 PDF.js 间接对象引用，旧代码把对象编号误当页码，导致阅读器跳到参考文献页却没有激活右侧对应条目。图、表和章节内部链接也走了预览渲染，点击后没有直接改变阅读器页码。
-- **Decision:** 采用 Zotero 阅读器式的目标解析路径。引用点击解析正文作者与年份，打开参考文献面板并激活匹配条目后跳到参考文献原文。所有普通 PDF 内部目的地和图、表、章节文字引用直接调用阅读器导航，关闭已有预览，不生成区域图片。
+- **Decision:** 引用点击只负责打开右侧参考文献侧栏、激活并滚动到对应条目，主 PDF 保持在正文引用位置。图片、表格和章节内部链接继续直接调用阅读器导航，且不生成区域图片或预览框。
 - **Fix:** `PdfPane` 增加作者年份解析和原生链路同一行文本合并。`pdfReferences` 通过 `getPageIndex` 解析 PDF.js 间接目的地引用。`Reader` 增加统一内部目的地导航，引用行通过作者、年份或命名目的地匹配，普通内部链接和图表文字引用直接跳页。增加真实 `attn.pdf` 的正文数字引用断言、稳定 `author-year-citation.pdf`、`numeric-citation.pdf` 与 `internal-destinations.pdf` fixture。
-- **Fix & Rerun Verification (`fix-and-rerun` only):** Lead Focus F-03 真实点击 `attn.pdf` 第 2 页正文 `[5]`，跳到第 11 页，右侧激活行是 `[5] Kyunghyun Cho...`，`previewCount=0`。`lead-e2e-numeric-citation.mjs` 的 NUM-01 通过，稳定 fixture 的 `[5]` 从第 1 页跳到第 2 页并激活正确行。`lead-e2e-citation-jump.mjs` 的 F-03a 通过，正文作者年份引用从第 1 页跳到第 2 页。`lead-e2e-internal-destinations.mjs` 的 IMG-01 从第 1 页跳到第 2 页、SEC-01 从第 1 页跳到第 3 页，两者 `previewCount=0`。完整 Lead E2E 27/27、Lead Focus 7/7、应用 486 Vitest + 158 Node TAP、core 242/242 通过。
+- **Fix & Rerun Verification (`fix-and-rerun` only):** Lead Focus F-03 真实点击 `attn.pdf` 第 2 页正文 `[5]`，主 PDF 保持第 2 页，右侧激活行是 `[5] Kyunghyun Cho...`，`previewCount=0`。`lead-e2e-numeric-citation.mjs` 的 NUM-01 通过，稳定 fixture 的 `[5]` 保持第 1 页并激活正确侧栏行。`lead-e2e-citation-jump.mjs` 的 F-03a 通过，作者年份引用保持第 1 页并激活正确侧栏行。`lead-e2e-internal-destinations.mjs` 的 IMG-01 从第 1 页跳到第 2 页、SEC-01 从第 1 页跳到第 3 页，两者 `previewCount=0`。完整 Lead E2E 27/27、Lead Focus 7/7、应用 487 Vitest + 158 Node TAP、core 242/242 通过。
 - **Evidence Artifact:** `lead-e2e-focus-report.json` F-03, `lead-e2e-numeric-citation-report.json`, `lead-e2e-citation-jump-report.json`, `lead-e2e-internal-destinations-report.json`, `lead-e2e-report.json`, `screenshots/lead-focus/03-citation-text-click.png`, `screenshots/lead-numeric-citation/numeric-jump.png`, `screenshots/lead-citation-jump/author-year-jump.png`, `screenshots/lead-internal-destinations/figure-direct-jump.png`, `screenshots/lead-internal-destinations/section-direct-jump.png`
+
+### ISS-08: Alt 多片段选择被错误当成框选，第二段会覆盖第一段
+
+- **Status:** `verified`
+- **Severity & Dimension:** `P1` — text selection / keyboard interaction
+- **Taxonomy:** `surface-ergonomics`
+- **Hard Blocker:** `yes`
+- **Triggered Case & Location:** 用户反馈、ALT-01..ALT-04 — `app/src/PdfPane.tsx`, `app/src/FloatingLayer.tsx`, `app/src/Reader.tsx`
+- **Observed:** Alt 拖选首先进入矩形框选路径，浏览器文本选区收不到 Alt 追加操作。第二次 Alt 选择开始时，选区工具栏还会清掉第一段，导致合并内容只剩第二段。框选模式本身仍需要保留。
+- **Decision:** Alt 专门用于 Zotero 式多片段文本追加。显式“框选模式”和手写笔侧键继续负责区域框选，Alt 不再触发区域框选。
+- **Fix:** `PdfPane` 移除 `event.altKey` 的框选触发条件。`FloatingLayer` 把 pointerdown 事件传给关闭回调，`Reader` 在 Alt 追加时保持已有选区。更新框选按钮说明，避免把 Alt 描述为框选快捷键。保留合并选段的翻译、解释、复制和批注入口。
+- **Fix & Rerun Verification (`fix-and-rerun` only):** `lead-e2e-alt-multiselection.mjs` 通过真实 PDF 文本层和真实鼠标拖选完成 ALT-01..ALT-04。ALT-01 记录两个片段都在剪贴板且 `areaMarqueeCount=0`。ALT-02 返回 `ALT_TRANSLATION_OK`。ALT-03 返回 `ALT_EXPLAIN_OK`。ALT-04 保存批注后 `highlightCount=1`。焦点 Vitest 145/145 通过，完整套件结果记录在 Evidence Block。
+- **Evidence Artifact:** `lead-e2e-alt-multiselection-report.json`, `scripts/lead-e2e-alt-multiselection.mjs`, `screenshots/lead-alt-multiselection/01-alt-append.png`, `screenshots/lead-alt-multiselection/04-annotation.png`
 
 ## 3. 原始 TC 保留与回归结果
 
