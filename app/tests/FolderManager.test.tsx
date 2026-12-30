@@ -27,6 +27,15 @@ describe('library organization',()=>{
   await waitFor(()=>expect(bulkUnassign).toHaveBeenCalledWith({paper_ids:['a','b'],category_id:'child',tags:['待读']}));
   expect(bulkAssign).not.toHaveBeenCalled();await waitFor(()=>expect(close).toHaveBeenCalled());
  });
+ it('clears every tag from the selected papers in one operation',async()=>{
+  bulkUnassign.mockResolvedValue({updated:2,removed:4});const close=vi.fn();render(<OrganizePapers ids={['a','b']} categories={folders} tags={[{id:'t1',name:'待读'},{id:'t2',name:'方法'}]} onSaved={vi.fn().mockResolvedValue(undefined)} onClose={close}/>);
+  fireEvent.click(screen.getByRole('button',{name:'移除归类'}));
+  fireEvent.click(screen.getByRole('button',{name:'清空所选论文的全部标签'}));
+  expect(screen.getByLabelText('批量标签')).toHaveProperty('disabled', true);
+  fireEvent.click(screen.getByRole('button',{name:'移除所选归类'}));
+  await waitFor(()=>expect(bulkUnassign).toHaveBeenCalledWith({paper_ids:['a','b'],category_id:undefined,tags:[],all_tags:true}));
+  await waitFor(()=>expect(close).toHaveBeenCalled());
+ });
  it('finds later tags by name and keeps selected tags when the picker search changes', async () => {
   bulkAssign.mockResolvedValue({ updated: 2 });
   const tags = Array.from({ length: 45 }, (_, index) => ({ id: String(index), name: `Topic ${index}` }));

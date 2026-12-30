@@ -35,6 +35,12 @@ beforeEach(()=>{
   }));
 });
 describe('virtual PDF pages',()=>{
+  it('adds the PDF.js end-of-content marker to keep native drags inside the text layer',async()=>{
+    const view=render(<PdfPane bytes={new Uint8Array([1])} scale={1} annotations={[]} side="source"/>);
+    try {
+      await waitFor(()=>expect(view.container.querySelector('.textLayer .endOfContent')).not.toBeNull());
+    } finally { view.unmount(); }
+  });
   it('retries a document whose first load failed',async()=>{
     pdf.getDocument.mockImplementationOnce(()=>({promise:Promise.reject(new Error('临时读取失败')),destroy:pdf.destroy}));
     const view=render(<PdfPane url="http://localhost/test.pdf" scale={1} annotations={[]} side="source"/>);

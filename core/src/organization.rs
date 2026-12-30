@@ -103,7 +103,8 @@ pub fn bulk_unassign(lib:&Library,p:&Value)->Result<Value> {
     let ids=p["paper_ids"].as_array().ok_or_else(||anyhow!("请选择论文"))?;ensure!(!ids.is_empty()&&ids.len()<=200,"一次最多操作 200 篇论文");
     let folder=p["category_id"].as_str().filter(|s|!s.is_empty());
     let tags=p["tags"].as_array().cloned().unwrap_or_default();ensure!(tags.len()<=50,"一次最多移除 50 个标签");
-    ensure!(folder.is_some()||!tags.is_empty(),"请选择目录或填写标签");
+    let all_tags=p["all_tags"].as_bool().unwrap_or(false);
+    ensure!(folder.is_some()||!tags.is_empty()||all_tags,"请选择目录或填写标签");
     let conn=lib.conn();let tx=conn.unchecked_transaction()?;
     if let Some(folder)=folder{ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM categories WHERE id=?)",[folder],|r|r.get::<_,bool>(0))?,"目录不存在");}
     let mut tag_ids=vec![];
@@ -117,6 +118,7 @@ pub fn bulk_unassign(lib:&Library,p:&Value)->Result<Value> {
         ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM papers WHERE id=? AND deleted_at IS NULL)",[id],|r|r.get::<_,bool>(0))?,"论文不存在或已移入回收站");
         if let Some(folder)=folder{removed+=tx.execute("DELETE FROM paper_categories WHERE paper_id=? AND category_id=?",params![id,folder])?;}
         for tag in &tag_ids{removed+=tx.execute("DELETE FROM paper_tags WHERE paper_id=? AND tag_id=?",params![id,tag])?;}
+        if all_tags { removed+=tx.execute("DELETE FROM paper_tags WHERE paper_id=?",[id])?; }
         tx.execute("UPDATE papers SET updated_at=max(updated_at+1,?) WHERE id=?",params![now_ms(),id])?;
     }
     tx.commit()?;Ok(json!({"updated":unique.len(),"removed":removed}))
@@ -624,6 +626,10 @@ mod tests {
         let unassigned=bulk_unassign(&lib,&json!({"paper_ids":["a","b"],"tags":["temp"]})).unwrap();
         assert_eq!(unassigned["updated"],2);assert_eq!(unassigned["removed"],2);
         assert_eq!(crate::search::list_page(&lib.conn(),&json!({"tag":"temp"})).unwrap()["total"],0);
+        bulk_assign(&lib,&json!({"paper_ids":["a","b"],"tags":["clear-one","clear-two"]})).unwrap();
+        let cleared=bulk_unassign(&lib,&json!({"paper_ids":["a","b"],"all_tags":true})).unwrap();
+        assert_eq!(cleared["removed"],6);
+        assert_eq!(crate::search::list_page(&lib.conn(),&json!({"tag":"clear-one"})).unwrap()["total"],0);
         assert_eq!(crate::search::list_page(&lib.conn(),&json!({"category":top})).unwrap()["total"],3);
         assert_eq!(bulk_unassign(&lib,&json!({"paper_ids":["b"],"category_id":top})).unwrap()["removed"],1);
         assert_eq!(bulk_unassign(&lib,&json!({"paper_ids":["a"],"tags":["never-used"]})).unwrap()["removed"],0);

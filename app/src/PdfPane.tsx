@@ -12,6 +12,28 @@ import type { Annotation } from "./types";
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
 type Rect = Annotation["rects"][number];
 type Block = TextBlock;
+
+/**
+ * PDF.js' high-level TextLayerBuilder adds an invisible end marker while a
+ * text layer is being selected. Without that marker, a browser can resolve a
+ * drag that ends in the whitespace after a line against the next absolutely
+ * positioned span, which makes a paragraph tail appear to select the heading
+ * below it. Keep the existing buffered TextLayer renderer, but restore the
+ * native PDF.js boundary marker and its pointer state.
+ */
+function installTextLayerSelectionBoundary(layer: HTMLDivElement): () => void {
+  const end = document.createElement("div");
+  end.className = "endOfContent";
+  layer.append(end);
+  const begin = () => layer.classList.add("selecting");
+  layer.addEventListener("mousedown", begin);
+  layer.addEventListener("pointerdown", begin);
+  return () => {
+    layer.removeEventListener("mousedown", begin);
+    layer.removeEventListener("pointerdown", begin);
+    end.remove();
+  };
+}
 /**
  * A pane narrower than this is hidden (inactive Multi-Tab / collapsed narrow
  * layout) or not laid out yet: `fit()` refuses to measure it (Batch G3).
@@ -650,6 +672,7 @@ const PageView = memo(function PageView({ doc, index, scale, rotation, annotatio
   useEffect(() => {
     let cancelled = false;
     let task: pdfjsLib.RenderTask | undefined;
+    let releaseTextLayerBoundary: (() => void) | undefined;
     // Double-buffer: keep any previously rendered canvas stretched at the new
     // CSS dimensions until the replacement bitmap & text layer finish drawing,
     // avoiding white flashes during wheel/pinch zoom.
@@ -778,6 +801,8 @@ const PageView = memo(function PageView({ doc, index, scale, rotation, annotatio
         ? new pdfjsLib.TextLayer({ textContentSource: cached.content, container: text, viewport })
         : undefined;
       await Promise.all([task.promise, textTask?.render()]);
+      releaseTextLayerBoundary?.();
+      releaseTextLayerBoundary = installTextLayerSelectionBoundary(text);
       if (!cancelled) {
         canvas.dataset.rendered = "true";
         canvas.dataset.scale = String(scale);
@@ -796,6 +821,7 @@ const PageView = memo(function PageView({ doc, index, scale, rotation, annotatio
     });
     return () => {
       cancelled = true;
+      releaseTextLayerBoundary?.();
       task?.cancel();
       const releaseOffscreen = () => {
         if (!canvas.isConnected) {
@@ -1764,7 +1790,69 @@ export default function PdfPane(props: Props) {
   /** Debounced document selectionchange: the only signal a tablet long-press drag emits. */
   useEffect(() => {
     if (typeof document === "undefined") return;
+    let previousRange: Range | null = null;
+    const layers = () => Array.from(scroll.current?.querySelectorAll<HTMLElement>(".textLayer") ?? []);
+    const resetLayer = (layer: HTMLElement) => {
+      const end = layer.querySelector<HTMLElement>(".endOfContent");
+      if (!end) return;
+      layer.append(end);
+      end.style.width = "";
+      end.style.height = "";
+      layer.classList.remove("selecting");
+    };
+    const resetLayers = () => {
+      layers().forEach(resetLayer);
+      previousRange = null;
+    };
+    const updateTextLayerBoundaries = () => {
+      const selection = window.getSelection();
+      if (!selection || selection.rangeCount === 0) {
+        resetLayers();
+        return;
+      }
+      const currentLayers = layers();
+      const active = new Set<HTMLElement>();
+      for (let index = 0; index < selection.rangeCount; index += 1) {
+        const range = selection.getRangeAt(index);
+        for (const layer of currentLayers) {
+          try { if (range.intersectsNode(layer)) active.add(layer); } catch { /* detached layer */ }
+        }
+      }
+      for (const layer of currentLayers) {
+        if (active.has(layer)) layer.classList.add("selecting");
+        else resetLayer(layer);
+      }
+      const range = selection.getRangeAt(0);
+      let modifyStart = false;
+      if (previousRange) {
+        try {
+          modifyStart = range.compareBoundaryPoints(Range.END_TO_END, previousRange) === 0
+            || range.compareBoundaryPoints(Range.START_TO_END, previousRange) === 0;
+        } catch { /* keep the end anchor */ }
+      }
+      let anchor: Node = modifyStart ? range.startContainer : range.endContainer;
+      if (anchor.nodeType === Node.TEXT_NODE) anchor = anchor.parentNode ?? anchor;
+      const parent = anchor.parentNode;
+      const parentLayer = anchor instanceof Element
+        ? anchor.closest<HTMLElement>(".textLayer")
+        : parent?.parentElement?.closest<HTMLElement>(".textLayer");
+      const end = parentLayer?.querySelector<HTMLElement>(".endOfContent");
+      if (parent && parentLayer && end && scroll.current?.contains(parentLayer)) {
+        end.style.width = parentLayer.style.width;
+        end.style.height = parentLayer.style.height;
+        // OCR spans sit inside a nested layer. Move the marker around the
+        // direct child of the text layer so it never becomes a child of the
+        // OCR container itself.
+        let insertionAnchor = anchor;
+        while (insertionAnchor.parentNode && insertionAnchor.parentNode !== parentLayer) {
+          insertionAnchor = insertionAnchor.parentNode;
+        }
+        parentLayer.insertBefore(end, modifyStart ? insertionAnchor : insertionAnchor.nextSibling);
+      }
+      previousRange = range.cloneRange();
+    };
     const schedule = () => {
+      updateTextLayerBoundaries();
       const current = window.getSelection();
       if (!current || current.isCollapsed) lastSelectionKey.current = "";
       window.clearTimeout(selectionTimer.current);
@@ -1774,8 +1862,19 @@ export default function PdfPane(props: Props) {
         selectHandler.current();
       }, 280);
     };
+    const release = () => resetLayers();
     document.addEventListener("selectionchange", schedule);
-    return () => { document.removeEventListener("selectionchange", schedule); window.clearTimeout(selectionTimer.current); };
+    document.addEventListener("pointerup", release);
+    document.addEventListener("pointercancel", release);
+    window.addEventListener("blur", release);
+    return () => {
+      document.removeEventListener("selectionchange", schedule);
+      document.removeEventListener("pointerup", release);
+      document.removeEventListener("pointercancel", release);
+      window.removeEventListener("blur", release);
+      window.clearTimeout(selectionTimer.current);
+      resetLayers();
+    };
   }, []);
 
   useEffect(() => {
