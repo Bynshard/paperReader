@@ -9,10 +9,15 @@ import "./polish-reader.css";
 import "./polish-settings.css";
 import "./polish-chat.css";
 import "./polish-pdf-theme.css";
-import { applyThemeDocument, prefersDarkScheme, readStoredPdfNight, readStoredThemeMode, resolveTheme } from "./theme";
+import { applyThemeDocument, prefersDarkScheme, readStoredPdfNight, readStoredPdfPaper, readStoredPdfPaperColor, readStoredThemeMode, resolveTheme } from "./theme";
 
 // Apply the saved theme before the first paint so the library never flashes white.
-applyThemeDocument(resolveTheme(readStoredThemeMode(), prefersDarkScheme()), readStoredPdfNight());
+applyThemeDocument(
+  resolveTheme(readStoredThemeMode(), prefersDarkScheme()),
+  readStoredPdfNight(),
+  readStoredPdfPaper(),
+  readStoredPdfPaperColor(),
+);
 
 const queryClient = new QueryClient({ defaultOptions: { queries: {
   staleTime: 30_000, gcTime: 60_000, retry: 1, refetchOnWindowFocus: false,

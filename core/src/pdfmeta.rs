@@ -494,7 +494,7 @@ fn arxiv_identity(raw: &str) -> String {
     crate::citations::arxiv(tail)
 }
 
-fn first_text(value: &Value) -> Option<&str> {
+pub(crate) fn first_text(value: &Value) -> Option<&str> {
     match value {
         Value::String(text) => Some(text.as_str()),
         Value::Array(items) => items.first().and_then(Value::as_str),
@@ -650,7 +650,7 @@ fn crossref_work_url(identifier: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
-fn crossref_search_url(title: &str) -> Result<String> {
+pub(crate) fn crossref_search_url(title: &str) -> Result<String> {
     let mut url = reqwest::Url::parse("https://api.crossref.org/works")?;
     url.query_pairs_mut().append_pair("query.bibliographic", title).append_pair("rows", "5");
     Ok(url.to_string())
@@ -663,6 +663,23 @@ fn semantic_search_url(title: &str) -> Result<String> {
         .append_pair("limit", "5")
         .append_pair("fields", "title,abstract,authors,year,venue,externalIds,citationCount,url");
     Ok(url.to_string())
+}
+
+pub(crate) fn arxiv_title_search_url(title: &str) -> Result<String> {
+    let normalized = normalize_title(title);
+    Ok(format!("https://export.arxiv.org/api/query?search_query=ti:\"{normalized}\"&max_results=5"))
+}
+
+pub(crate) fn parse_arxiv_title_search(xml: &str, wanted_title: &str) -> Result<StandardMeta> {
+    ensure!(xml.contains("<feed") && xml.contains("<entry"), "arXiv 返回内容不是 Atom 结果，未修改资料");
+    let wanted = normalize_title(wanted_title);
+    let entry = atom_entries(xml)
+        .into_iter()
+        .find(|entry| atom_tag_text(entry, "title").map(|title| normalize_title(&title) == wanted).unwrap_or(false))
+        .ok_or_else(|| anyhow!("arXiv 未找到与该标题完全一致的条目"))?;
+    let id = atom_tag_text(entry, "id").ok_or_else(|| anyhow!("arXiv 未返回条目链接，未修改资料"))?;
+    let found_id = arxiv_identity(&id);
+    parse_arxiv_atom(xml, &found_id)
 }
 
 fn parse_semantic_search(value: &Value, wanted_title: &str) -> Result<StandardMeta> {
@@ -695,38 +712,173 @@ fn parse_semantic_search(value: &Value, wanted_title: &str) -> Result<StandardMe
     })
 }
 
-fn semantic_citation_url(kind: &str, identifier: &str) -> Result<String> {
-    let mut url = reqwest::Url::parse("https://api.semanticscholar.org/graph/v1/paper/")?;
-    url.path_segments_mut().map_err(|_| anyhow!("Semantic Scholar URL 无效"))?.pop_if_empty().push(&format!("{kind}:{identifier}"));
-    url.query_pairs_mut().append_pair("fields", "citationCount,externalIds,url");
-    Ok(url.to_string())
+fn parse_openalex_search(value: &Value, wanted_title: &str) -> Result<StandardMeta> {
+    let wanted = normalize_title(wanted_title);
+    let item = value["results"].as_array()
+        .and_then(|items| items.iter().find(|item| normalize_title(item["title"].as_str().unwrap_or("")) == wanted))
+        .ok_or_else(|| anyhow!("OpenAlex 未找到与该标题完全一致的条目"))?;
+    let title = item["title"].as_str().map(one_line).filter(|text| !text.is_empty())
+        .ok_or_else(|| anyhow!("OpenAlex 未返回标题"))?;
+    let authors = item["authorships"].as_array()
+        .map(|items| items.iter().filter_map(|author| author["author"]["display_name"].as_str())
+            .map(str::trim).filter(|name| !name.is_empty()).collect::<Vec<_>>().join(", "))
+        .filter(|text| !text.is_empty());
+    let year = item["publication_year"].as_i64().map(|value| value.to_string());
+    let venue = item["primary_location"]["source"]["display_name"].as_str().map(one_line).filter(|text| !text.is_empty());
+    let doi = item["doi"].as_str().map(crate::citations::doi).filter(|value| valid_doi(value));
+    let arxiv = item["ids"]["arxiv"].as_str().map(crate::citations::arxiv).filter(|value| valid_arxiv(value));
+    let abstract_text = crate::citations::decode_openalex_abstract(&item["abstract_inverted_index"]);
+    let citation_count = item["cited_by_count"].as_i64().filter(|count| *count >= 0);
+    Ok(StandardMeta {
+        source: "OpenAlex".into(),
+        title: Some(title),
+        authors,
+        year,
+        venue,
+        abstract_text,
+        doi,
+        arxiv,
+        citation_count,
+        citation_source: citation_count.map(|_| "OpenAlex".to_string()),
+        citation_url: item["id"].as_str().filter(|url| url.starts_with("https://openalex.org/")).map(str::to_string),
+    })
 }
 
 /// Citation counts are supplemental metadata. A rate limit or an unavailable
 /// provider must never hide an otherwise usable title and abstract.
 fn enrich_citation_count(fetch: &impl Fn(&str) -> Result<String>, mut meta: StandardMeta) -> StandardMeta {
-    if meta.citation_count.is_some() { return meta; }
-    let (kind, identifier) = if let Some(doi) = meta.doi.as_deref().filter(|value| valid_doi(value)) {
-        ("DOI", doi.to_string())
-    } else if let Some(arxiv) = meta.arxiv.as_deref().filter(|value| valid_arxiv(value)) {
-        ("ARXIV", arxiv.to_string())
-    } else {
-        return meta;
-    };
-    let Ok(url) = semantic_citation_url(kind, &identifier) else { return meta };
-    let Ok(body) = fetch(&url) else { return meta };
-    let Ok(value) = serde_json::from_str::<Value>(&body) else { return meta };
-    let same = if kind == "DOI" {
-        value["externalIds"]["DOI"].as_str().map(crate::citations::doi)
-    } else {
-        value["externalIds"]["ArXiv"].as_str().map(crate::citations::arxiv)
-    };
-    if same.as_deref() != Some(identifier.as_str()) { return meta; }
-    let Some(count) = value["citationCount"].as_i64().filter(|count| *count >= 0) else { return meta };
-    meta.citation_count = Some(count);
-    meta.citation_source = Some("Semantic Scholar".to_string());
-    meta.citation_url = value["url"].as_str().filter(|url| url.starts_with("https://www.semanticscholar.org/")).map(str::to_string)
-        .or_else(|| Some("https://www.semanticscholar.org/".to_string()));
+    let mut best: Option<(i64, String, String)> = meta.citation_count.map(|count| (
+        count,
+        meta.citation_source.clone().unwrap_or_default(),
+        meta.citation_url.clone().unwrap_or_default(),
+    ));
+    fn consider(best: &mut Option<(i64, String, String)>, candidate: (i64, String, String)) {
+        if best.is_none() || candidate.0 > best.as_ref().unwrap().0 {
+            *best = Some(candidate);
+        }
+    }
+    fn incomplete(best: &Option<(i64, String, String)>) -> bool {
+        best.is_none() || best.as_ref().is_some_and(|current| current.0 == 0)
+    }
+    let valid_doi_value = meta.doi.as_deref().filter(|value| valid_doi(value));
+    let valid_arxiv_value = meta.arxiv.as_deref().filter(|value| valid_arxiv(value));
+
+    // Step 1: OpenAlex is the broadest source and covers arXiv DOIs as well.
+    if let Some(doi) = valid_doi_value {
+        if let Ok(candidate) = crate::citations::openalex_by_doi(fetch, doi, meta.arxiv.as_deref(), meta.title.as_deref()) {
+            consider(&mut best, candidate);
+        }
+    }
+    if let Some(arxiv) = valid_arxiv_value {
+        if incomplete(&best) || meta.doi.is_none() {
+            if let Ok(candidate) = crate::citations::openalex_by_arxiv(fetch, arxiv, meta.title.as_deref()) {
+                consider(&mut best, candidate);
+            }
+        }
+    }
+    // Step 2: Crossref fills gaps for publisher DOIs, unless this record came
+    // from Crossref already (its count is already seeded in `best`).
+    if let Some(doi) = valid_doi_value {
+        if meta.source != "Crossref" && incomplete(&best) {
+            if let Ok(candidate) = crate::citations::crossref_citation(fetch, doi) {
+                consider(&mut best, candidate);
+            }
+        }
+    }
+    // Step 3: Semantic Scholar when nothing non-zero is known yet.
+    if incomplete(&best) {
+        if let Some(doi) = valid_doi_value {
+            if let Ok(candidate) = crate::citations::semantic_citation(fetch, "DOI", doi) {
+                consider(&mut best, candidate);
+            }
+        }
+        if let Some(arxiv) = valid_arxiv_value {
+            if incomplete(&best) {
+                if let Ok(candidate) = crate::citations::semantic_citation(fetch, "ARXIV", arxiv) {
+                    consider(&mut best, candidate);
+                }
+            }
+        }
+    }
+    // Step 4: OpenCitations only when every other source missed entirely.
+    if best.is_none() {
+        if let Some(doi) = valid_doi_value {
+            if let Ok((count, source, url)) = crate::citations::opencitations_by_doi(fetch, doi) {
+                if !doi.starts_with("10.48550/arxiv.") || count > 0 {
+                    consider(&mut best, (count, source, url));
+                }
+            }
+        } else if let Some(arxiv) = valid_arxiv_value {
+            if let Ok((count, source, url)) = crate::citations::opencitations_by_doi(fetch, &crate::citations::arxiv_doi(arxiv)) {
+                if count > 0 {
+                    consider(&mut best, (count, source, url));
+                }
+            }
+        }
+    }
+    // Step 5: title-only recovery accepts exact normalized title matches only.
+    let title_raw = meta.title.as_deref().map(str::trim).filter(|title| !title.is_empty());
+    let wanted_title = title_raw.map(normalize_title).filter(|title| title.chars().count() >= 8);
+    if best.is_none() && meta.doi.is_none() && meta.arxiv.is_none() {
+        if let (Some(title), Some(wanted)) = (title_raw, wanted_title.as_deref()) {
+            let crossref_hit = (|| -> Result<StandardMeta> {
+                let body = fetch(&crossref_search_url(title)?)?;
+                let value: Value = serde_json::from_str(&body)?;
+                let hit = value["message"]["items"].as_array()
+                    .and_then(|items| items.iter().find(|item| normalize_title(first_text(&item["title"]).unwrap_or("")) == wanted))
+                    .cloned()
+                    .ok_or_else(|| anyhow!("Crossref 未找到与该标题完全一致的条目"))?;
+                parse_crossref_work(&json!({"message": hit}), None)
+            })();
+            if let Ok(hit) = crossref_hit {
+                if let Some(count) = hit.citation_count {
+                    let source = hit.citation_source.clone().unwrap_or_else(|| "Crossref".to_string());
+                    let url = hit.citation_url.clone().unwrap_or_else(|| hit.doi.as_deref().map(|doi| format!("https://doi.org/{doi}")).unwrap_or_else(|| "https://doi.org/".to_string()));
+                    consider(&mut best, (count, source, url));
+                }
+                if let Some(doi) = hit.doi.as_deref() {
+                    if let Ok(candidate) = crate::citations::openalex_by_doi(fetch, doi, hit.arxiv.as_deref(), Some(title)) {
+                        consider(&mut best, candidate);
+                    }
+                }
+            }
+            if best.is_none() {
+                if let Ok(url) = arxiv_title_search_url(title) {
+                    if let Ok(hit) = fetch(&url).and_then(|xml| parse_arxiv_title_search(&xml, title)) {
+                        if let Some(arxiv) = hit.arxiv.as_deref() {
+                            if let Ok(candidate) = crate::citations::openalex_by_arxiv(fetch, arxiv, Some(title)) {
+                                consider(&mut best, candidate);
+                            }
+                        }
+                    }
+                }
+            }
+            if best.is_none() {
+                if let Ok(candidate) = crate::citations::openalex_by_title(fetch, title) {
+                    consider(&mut best, candidate);
+                }
+            }
+            if best.is_none() {
+                if let Ok(url) = semantic_search_url(title) {
+                    if let Ok(hit) = fetch(&url).and_then(|body| {
+                        let value: Value = serde_json::from_str(&body)?;
+                        parse_semantic_search(&value, title)
+                    }) {
+                        if let Some(count) = hit.citation_count {
+                            let source = hit.citation_source.clone().unwrap_or_else(|| "Semantic Scholar".to_string());
+                            let url = hit.citation_url.clone().unwrap_or_else(|| "https://www.semanticscholar.org/".to_string());
+                            consider(&mut best, (count, source, url));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some((count, source, url)) = best {
+        meta.citation_count = Some(count);
+        if !source.is_empty() { meta.citation_source = Some(source); }
+        if !url.is_empty() { meta.citation_url = Some(url); }
+    }
     meta
 }
 
@@ -779,6 +931,17 @@ fn lookup(fetch: &impl Fn(&str) -> Result<String>, doi_id: Option<&str>, arxiv_i
         }) {
             Ok(meta) => return Ok(meta),
             Err(error) => failures.push(format!("Crossref：{error}")),
+        }
+        match fetch(&arxiv_title_search_url(title)?).and_then(|xml| parse_arxiv_title_search(&xml, title)) {
+            Ok(meta) => return Ok(meta),
+            Err(error) => failures.push(format!("arXiv：{error}")),
+        }
+        match crate::citations::openalex_title_search_url(title).and_then(|url| fetch(&url)).and_then(|body| {
+            let value: Value = serde_json::from_str(&body)?;
+            parse_openalex_search(&value, title)
+        }) {
+            Ok(meta) => return Ok(meta),
+            Err(error) => failures.push(format!("OpenAlex：{error}")),
         }
         match fetch(&semantic_search_url(title)?).and_then(|body| {
             let value: Value = serde_json::from_str(&body)?;
@@ -872,7 +1035,7 @@ fn local_reference(lib: &Library, doi_id: Option<&str>, arxiv_id: Option<&str>, 
 /// Existing metadata is preferred, then the same arXiv/Crossref registries used
 /// by the paper metadata editor are queried. The result is read-only and safe
 /// to call from a citation click.
-pub fn resolve_reference(lib: &Library, params: &Value) -> Result<Value> {
+pub fn resolve_reference_with(lib: &Library, params: &Value, fetch: &impl Fn(&str) -> Result<String>) -> Result<Value> {
     let text = params.get("text").and_then(Value::as_str).unwrap_or("").trim();
     ensure!(!text.is_empty(), "引用内容为空，无法获取摘要");
     ensure!(text.chars().count() <= 20_000, "引用内容过长，无法获取摘要");
@@ -897,13 +1060,30 @@ pub fn resolve_reference(lib: &Library, params: &Value) -> Result<Value> {
     };
     let title = params.get("title").and_then(Value::as_str).map(str::trim).filter(|value| !value.is_empty())
         .map(str::to_string).unwrap_or_else(|| reference_title(text));
-    if let Some(local) = local_reference(lib, doi_id.as_deref(), arxiv_id.as_deref(), &title)? {
+    if let Some(mut local) = local_reference(lib, doi_id.as_deref(), arxiv_id.as_deref(), &title)? {
+        if local["citation_count"].is_null() {
+            let seed = StandardMeta {
+                title: local["title"].as_str().map(str::to_string),
+                doi: local["doi"].as_str().map(str::to_string),
+                arxiv: local["arxiv"].as_str().map(str::to_string),
+                ..Default::default()
+            };
+            let enriched = enrich_citation_count(fetch, seed);
+            if enriched.citation_count.is_some() {
+                local["citation_count"] = json!(enriched.citation_count);
+                local["citation_source"] = json!(enriched.citation_source);
+                local["citation_url"] = json!(enriched.citation_url);
+            }
+        }
         return Ok(local);
     }
-    let fetch = |url: &str| crate::citations::fetch_text(url);
-    let meta = lookup(&fetch, doi_id.as_deref(), arxiv_id.as_deref(), &title)
+    let meta = lookup(fetch, doi_id.as_deref(), arxiv_id.as_deref(), &title)
         .map_err(|error| anyhow!("无法获取该引用的摘要：{error}"))?;
-    Ok(standard_meta_json(&enrich_citation_count(&fetch, meta)))
+    Ok(standard_meta_json(&enrich_citation_count(fetch, meta)))
+}
+
+pub fn resolve_reference(lib: &Library, params: &Value) -> Result<Value> {
+    resolve_reference_with(lib, params, &|url| crate::citations::fetch_text(url))
 }
 
 fn bounded(column: &str, value: &str) -> Result<()> {
@@ -1104,6 +1284,37 @@ mod tests {
         assert_eq!(semantic.abstract_text.as_deref(), Some("We study how batching changes throughput and latency."));
     }
 
+    #[test]
+    fn openalex_search_payload_parses_into_standard_metadata() {
+        let payload = json!({"results": [{
+            "id": "https://openalex.org/W123456789",
+            "title": "A Study of Throughput & Latency",
+            "authorships": [
+                {"author": {"display_name": "Ada Lovelace"}},
+                {"author": {"display_name": "Alan Turing"}}
+            ],
+            "publication_year": 2024,
+            "primary_location": {"source": {"display_name": "NeurIPS"}},
+            "doi": "https://doi.org/10.1000/ABC",
+            "ids": {"arxiv": "https://arxiv.org/abs/2409.19256v2"},
+            "abstract_inverted_index": {"We": [0], "study": [1], "throughput": [2]},
+            "cited_by_count": 64
+        }]});
+        let meta = parse_openalex_search(&payload, "A Study of Throughput & Latency").unwrap();
+        assert_eq!(meta.source, "OpenAlex");
+        assert_eq!(meta.title.as_deref(), Some("A Study of Throughput & Latency"));
+        assert_eq!(meta.authors.as_deref(), Some("Ada Lovelace, Alan Turing"));
+        assert_eq!(meta.year.as_deref(), Some("2024"));
+        assert_eq!(meta.venue.as_deref(), Some("NeurIPS"));
+        assert_eq!(meta.doi.as_deref(), Some("10.1000/abc"));
+        assert_eq!(meta.arxiv.as_deref(), Some("2409.19256"));
+        assert_eq!(meta.abstract_text.as_deref(), Some("We study throughput"));
+        assert_eq!(meta.citation_count, Some(64));
+        assert_eq!(meta.citation_source.as_deref(), Some("OpenAlex"));
+        assert_eq!(meta.citation_url.as_deref(), Some("https://openalex.org/W123456789"));
+        assert!(parse_openalex_search(&payload, "A Different Paper Title").is_err());
+    }
+
     fn paper(lib: &Library, id: &str, title: &str, authors: &str, year: Option<&str>, venue: Option<&str>, doi: Option<&str>, arxiv: Option<&str>, abstract_text: Option<&str>) {
         lib.conn().execute(
             "INSERT INTO papers(id,title,authors,year,venue,doi,arxiv,abstract,imported_at,updated_at) VALUES(?,?,?,?,?,?,?,?,0,0)",
@@ -1221,6 +1432,189 @@ mod tests {
         doc.save(&path).unwrap();
         let error = inspect_local(&path).unwrap_err().to_string();
         assert!(error.contains("页面"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    const TITLE_SEARCH_FEED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>http://arxiv.org/abs/2508.18572v1</id>
+    <published>2025-08-20T09:00:00Z</published>
+    <title>Some Exact Paper Title Here</title>
+    <summary>This is a sufficiently long abstract summary for the title search fixture to be accepted by the parser.</summary>
+    <author><name>Ada Lovelace</name></author>
+  </entry>
+</feed>"#;
+
+    #[test]
+    fn arxiv_openalex_count_survives_semantic_scholar_rate_limit() {
+        let fetch = |url: &str| -> Result<String> {
+            if url.starts_with("https://api.openalex.org/works/") {
+                assert!(url.contains("10.48550/arxiv.2508.18572"), "{url}");
+                Ok(json!({
+                    "id": "https://openalex.org/W7077869950",
+                    "doi": "https://doi.org/10.48550/arxiv.2508.18572",
+                    "title": "Some Exact Paper Title Here",
+                    "cited_by_count": 81,
+                    "ids": {"doi": "https://doi.org/10.48550/arxiv.2508.18572", "arxiv": "https://arxiv.org/abs/2508.18572"}
+                }).to_string())
+            } else if url.contains("semanticscholar") {
+                Err(anyhow!("文献服务限流（HTTP 429）"))
+            } else {
+                Err(anyhow!("unexpected url: {url}"))
+            }
+        };
+        let seed = StandardMeta {
+            source: "arXiv".into(),
+            title: Some("Some Exact Paper Title Here".into()),
+            arxiv: Some("2508.18572".into()),
+            ..Default::default()
+        };
+        let meta = enrich_citation_count(&fetch, seed);
+        assert_eq!(meta.citation_count, Some(81));
+        assert_eq!(meta.citation_source.as_deref(), Some("OpenAlex"));
+        assert_eq!(meta.citation_url.as_deref(), Some("https://openalex.org/W7077869950"));
+    }
+
+    #[test]
+    fn openalex_upgrades_crossref_citation_count() {
+        let fetch = |url: &str| -> Result<String> {
+            if url.starts_with("https://api.openalex.org/works/") {
+                Ok(json!({
+                    "id": "https://openalex.org/W1234567890",
+                    "doi": "https://doi.org/10.1000/abc",
+                    "title": "A Study of Throughput and Latency",
+                    "cited_by_count": 120,
+                    "ids": {"doi": "https://doi.org/10.1000/abc"}
+                }).to_string())
+            } else {
+                Err(anyhow!("unexpected url: {url}"))
+            }
+        };
+        let seed = StandardMeta {
+            source: "Crossref".into(),
+            title: Some("A Study of Throughput and Latency".into()),
+            doi: Some("10.1000/abc".into()),
+            citation_count: Some(10),
+            citation_source: Some("Crossref".into()),
+            citation_url: Some("https://doi.org/10.1000/abc".into()),
+            ..Default::default()
+        };
+        let meta = enrich_citation_count(&fetch, seed);
+        assert_eq!(meta.citation_count, Some(120));
+        assert_eq!(meta.citation_source.as_deref(), Some("OpenAlex"));
+        assert_eq!(meta.citation_url.as_deref(), Some("https://openalex.org/W1234567890"));
+    }
+
+    #[test]
+    fn opencitations_fallback_accepts_publisher_doi_and_ignores_arxiv_zero() {
+        let fetch = |url: &str| -> Result<String> {
+            if url.starts_with("https://api.openalex.org/works/") {
+                Err(anyhow!("OpenAlex unavailable"))
+            } else if url.contains("semanticscholar") {
+                Err(anyhow!("文献服务限流（HTTP 429）"))
+            } else if url.starts_with("https://api.opencitations.net/index/v2/citation-count/") {
+                assert!(url.ends_with("doi:10.1000/abc"), "{url}");
+                Ok(r#"[{"count":"20"}]"#.to_string())
+            } else {
+                Err(anyhow!("unexpected url: {url}"))
+            }
+        };
+        let seed = StandardMeta {
+            source: "Crossref".into(),
+            title: Some("A Study of Throughput and Latency".into()),
+            doi: Some("10.1000/abc".into()),
+            ..Default::default()
+        };
+        let meta = enrich_citation_count(&fetch, seed);
+        assert_eq!(meta.citation_count, Some(20));
+        assert_eq!(meta.citation_source.as_deref(), Some("OpenCitations"));
+        assert_eq!(meta.citation_url.as_deref(), Some("https://doi.org/10.1000/abc"));
+
+        let arxiv_fetch = |url: &str| -> Result<String> {
+            if url.starts_with("https://api.openalex.org/works/") {
+                Err(anyhow!("OpenAlex unavailable"))
+            } else if url.contains("semanticscholar") {
+                Err(anyhow!("文献服务限流（HTTP 429）"))
+            } else if url.starts_with("https://api.opencitations.net/index/v2/citation-count/") {
+                assert!(url.ends_with("doi:10.48550/arxiv.2508.18572"), "{url}");
+                Ok(r#"[{"count":"0"}]"#.to_string())
+            } else {
+                Err(anyhow!("unexpected url: {url}"))
+            }
+        };
+        let arxiv_seed = StandardMeta {
+            source: "Crossref".into(),
+            title: Some("Some Exact Paper Title Here".into()),
+            doi: Some("10.48550/arxiv.2508.18572".into()),
+            ..Default::default()
+        };
+        let arxiv_meta = enrich_citation_count(&arxiv_fetch, arxiv_seed);
+        assert!(arxiv_meta.citation_count.is_none());
+    }
+
+    #[test]
+    fn title_only_arxiv_citation_uses_arxiv_title_search_then_openalex() {
+        let fetch = |url: &str| -> Result<String> {
+            if url.starts_with("https://api.crossref.org/works?") {
+                Ok(json!({"message": {"items": []}}).to_string())
+            } else if url.starts_with("https://export.arxiv.org/api/query?search_query=ti:") {
+                assert!(url.contains("ti:\"some exact paper title here\""), "{url}");
+                Ok(TITLE_SEARCH_FEED.to_string())
+            } else if url.starts_with("https://api.openalex.org/works/") {
+                assert!(url.contains("10.48550/arxiv.2508.18572"), "{url}");
+                Ok(json!({
+                    "id": "https://openalex.org/W7077869950",
+                    "doi": "https://doi.org/10.48550/arxiv.2508.18572",
+                    "title": "Some Exact Paper Title Here",
+                    "cited_by_count": 81,
+                    "ids": {"doi": "https://doi.org/10.48550/arxiv.2508.18572", "arxiv": "https://arxiv.org/abs/2508.18572"}
+                }).to_string())
+            } else {
+                Err(anyhow!("unexpected url: {url}"))
+            }
+        };
+        let seed = StandardMeta {
+            source: "Semantic Scholar".into(),
+            title: Some("Some Exact Paper Title Here".into()),
+            ..Default::default()
+        };
+        let meta = enrich_citation_count(&fetch, seed);
+        assert_eq!(meta.citation_count, Some(81));
+        assert_eq!(meta.citation_source.as_deref(), Some("OpenAlex"));
+        assert_eq!(meta.arxiv, None);
+    }
+
+    #[test]
+    fn resolve_reference_enriches_local_library_hit_without_mutating_db() {
+        let root = std::env::temp_dir().join(format!("moonlight-local-ref-{}", uuid::Uuid::new_v4()));
+        let lib = Library::new(&root).unwrap();
+        paper(&lib, "p", "A Study of Throughput", "Ada Lovelace", Some("2024"), None, Some("10.1000/abc"), None, Some("A long abstract."));
+        let fetch = |url: &str| -> Result<String> {
+            if url.starts_with("https://api.openalex.org/works/") {
+                assert!(url.contains("10.1000/abc"), "{url}");
+                Ok(json!({
+                    "id": "https://openalex.org/W9876543210",
+                    "doi": "https://doi.org/10.1000/abc",
+                    "title": "A Study of Throughput",
+                    "cited_by_count": 77,
+                    "ids": {"doi": "https://doi.org/10.1000/abc"}
+                }).to_string())
+            } else {
+                Err(anyhow!("unexpected url: {url}"))
+            }
+        };
+        let resolved = resolve_reference_with(&lib, &json!({
+            "text": "[1] A Study of Throughput",
+            "title": "A Study of Throughput"
+        }), &fetch).unwrap();
+        assert_eq!(resolved["source"], "library");
+        assert_eq!(resolved["citation_count"], 77);
+        assert_eq!(resolved["citation_source"], "OpenAlex");
+        assert_eq!(resolved["citation_url"], "https://openalex.org/W9876543210");
+        let stored: Option<i64> = lib.conn().query_row("SELECT citation_count FROM papers WHERE id='p'", [], |row| row.get(0)).unwrap();
+        assert!(stored.is_none());
+        drop(lib);
         std::fs::remove_dir_all(root).unwrap();
     }
 

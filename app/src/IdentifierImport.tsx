@@ -17,6 +17,8 @@ type Result = {
   warning?: string;
   metadata_filled?: boolean;
   category_assigned?: boolean;
+  citation_count?: number | null;
+  citation_source?: string;
   diagnostics?: string[];
 };
 
@@ -84,7 +86,7 @@ export default function IdentifierImport({ open = true, onClose, onImported, des
 
   const submit = async () => {
     const value = input.trim();
-    if (!value) { setError("请输入 arXiv ID / 链接，或 DOI"); return; }
+    if (!value) { setError("请输入论文链接、DOI 或 arXiv ID"); return; }
     if (busy) return;
     const session = sessionRef.current;
     const requestId = newRequestId();
@@ -167,18 +169,18 @@ export default function IdentifierImport({ open = true, onClose, onImported, des
   return <ModalBackdrop onClose={onClose} busy={busy || attaching}>
     <form className="modal identifier-import" onClick={(event) => event.stopPropagation()} onSubmit={(event) => { event.preventDefault(); void submit(); }}>
       <header className="modal-head">
-        <div><h2>通过 DOI / arXiv 导入</h2><p className="muted small">自动下载开放 PDF 并补全标题、作者、年份、期刊与摘要。</p></div>
+        <div><h2>通过链接 / DOI / arXiv 导入</h2><p className="muted small">支持 USENIX/OSDI、NeurIPS、ICML、ACL、CVF、ACM、IEEE、OpenReview 等学术网站，自动提取摘要、引用量并下载 PDF。</p></div>
         <button type="button" className="icon-btn" aria-label="关闭标识符导入" disabled={busy || attaching} onClick={onClose}><X size={18} /></button>
       </header>
-      <label className="field">arXiv ID、arXiv 链接或 DOI
-        <input aria-label="DOI 或 arXiv ID" autoFocus value={input} placeholder="例如 2409.19256 / https://arxiv.org/abs/2409.19256 / 10.1145/3600006.3613139" onChange={(event) => setInput(event.target.value)} disabled={busy} />
+      <label className="field">论文网页链接、DOI 或 arXiv ID
+        <input aria-label="DOI 或 arXiv ID" autoFocus value={input} placeholder="粘贴论文网页链接、arXiv ID、DOI 或 PDF 直链" onChange={(event) => setInput(event.target.value)} disabled={busy} />
       </label>
       <div className="identifier-examples">
         <Link2 size={13} /><span>支持 arXiv v1/v2、doi.org、OpenReview 与常见论文页面链接；需要网络连接。</span>
       </div>
       {activeDestination && <p className="muted small">导入到「{activeDestination.name}」</p>}
       {error && <p className="error-box" role="alert">{error}</p>}
-      {result && result.status === "imported" && <p className="report-box" role="status">已导入《{result.title || "论文"}》{result.source ? `（${result.source} 元数据）` : ""}。</p>}
+      {result && result.status === "imported" && <p className="report-box" role="status">已导入《{result.title || "论文"}》{result.source ? `（${result.source} 元数据）` : ""}{result.citation_count != null ? ` · 引用量 ${result.citation_count.toLocaleString()}` : ""}。</p>}
       {result && result.status === "duplicate" && <p className="report-box" role="status">
         论文库中已存在《{result.title || "这篇论文"}》，已跳过。
       </p>}

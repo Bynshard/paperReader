@@ -131,6 +131,27 @@ function createLanService({ file, networkInterfaces = os.networkInterfaces } = {
       return publicSettings();
     },
 
+    /** Raw main-process snapshot for portable config export. */
+    exportRaw() {
+      return { enabled: settings.enabled, port: settings.port, token: settings.token };
+    },
+
+    /**
+     * Import a portable snapshot (enabled/port/token).  Unlike `save`, the
+     * imported pairing token is accepted so paired tablets keep working.
+     */
+    async importRaw(raw) {
+      if (!raw || typeof raw !== "object") return publicSettings();
+      const enabled = typeof raw.enabled === "boolean" ? raw.enabled : settings.enabled;
+      const port = raw.port === undefined ? settings.port : validPort(raw.port);
+      if (port === null) throw new RangeError(`端口需为 ${MIN_PORT}–${MAX_PORT} 之间的整数`);
+      let token = validToken(raw.token) ?? validToken(settings.token) ?? "";
+      if (enabled && !token) token = newToken();
+      if (!validToken(token)) token = newToken();
+      await persist({ enabled, port, token });
+      return publicSettings();
+    },
+
     /**
      * Persist `{enabled, port}` (plus the token and optional rotation).
      * `rotateToken: true` mints a fresh 32-hex token, which invalidates every

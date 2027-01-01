@@ -146,24 +146,33 @@ def write_notices() -> None:
 
 
 def prune_runtime(site: Path) -> None:
-    """Remove package tests, examples, caches, and bytecode from the bundle.
+    """Remove build/dev/debug files and caches from the bundle.
 
-    These files are never imported by BabelDOC. Type stubs and package metadata
-    stay in place because lazy-loaded scientific packages and version checks use
-    them at runtime.
+    These files are never imported by BabelDOC. Type stubs, package metadata
+    and license files inside ``*.dist-info`` stay in place because lazy-loaded
+    scientific packages and version checks use them at runtime.
     """
+    pruned_dirs = {
+        'test', 'tests', 'testing', 'examples', 'benchmarks', '__pycache__',
+        'doc', 'docs', 'include',
+    }
+    pruned_suffixes = {
+        '.pyc', '.pyo', '.pdb', '.lib', '.a', '.h', '.hpp', '.c', '.cpp',
+        '.cc', '.pxd', '.pyx',
+    }
     removed_files = 0
     removed_dirs = 0
     for path in sorted(site.rglob('*'), reverse=True):
-        if path.is_dir() and path.name.lower() in {
-            'test', 'tests', 'examples', 'benchmarks', '__pycache__',
-        }:
+        relative_parts = path.relative_to(site).parts
+        if any(part.lower().endswith('.dist-info') for part in relative_parts):
+            continue
+        if path.is_dir() and path.name.lower() in pruned_dirs:
             shutil.rmtree(path)
             removed_dirs += 1
-        elif path.is_file() and path.suffix.lower() in {'.pyc', '.pyo'}:
+        elif path.is_file() and path.suffix.lower() in pruned_suffixes:
             path.unlink()
             removed_files += 1
-    print(f'清理 BabelDOC 开发文件：{removed_dirs} 个目录，{removed_files} 个缓存文件')
+    print(f'清理 BabelDOC 开发文件：{removed_dirs} 个目录，{removed_files} 个构建与调试文件')
 
 
 def write_manifest() -> None:

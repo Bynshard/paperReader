@@ -610,6 +610,7 @@ fn dispatch(lib: &Arc<Library>, method: &str, params: &Value) -> Result<Value> {
         "save_glossary" => lib.save_glossary(params),
         "set_short_note" => organization::short_note(lib,params),
         "refresh_citations" => citations::refresh(lib,params),
+        "set_academic_keys" => citations::set_academic_keys(params),
         "refresh_metadata" => lib.refresh_metadata(params),
         "resolve_reference" => pdfmeta::resolve_reference(lib, params),
         "add_category" => lib.add_category(&param_str(params, "name")?),
@@ -1010,7 +1011,7 @@ mod tests {
             "translation_probe", "check_babeldoc", "sync_configure", "sync_start", "sync_status",
             "sync_cancel", "sync_conflicts", "sync_resolve", "shutdown", "purge_paper",
             "empty_trash", "bulk_purge", "set_categories", "set_tags", "set_chat_model",
-            "set_chat_thinking", "fetch_models",
+            "set_chat_thinking", "fetch_models", "set_academic_keys",
             "refresh_metadata", "refresh_citations", "ping", "",
         ];
         for method in host_only {

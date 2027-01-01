@@ -55,6 +55,19 @@ async function collect(targets, dir) {
   return targets;
 }
 
+/** Sign a single Windows executable when MOONLIGHT_SIGN_PFX is configured. */
+export async function signWindowsFile(filePath) {
+  const config = signingConfig();
+  if (!config) {
+    console.log(`[sign] MOONLIGHT_SIGN_PFX not set; leaving ${path.basename(filePath)} unsigned`);
+    return { signed: 0, skipped: true };
+  }
+  await fs.access(config.pfx);
+  await fs.access(filePath);
+  await signOne(config, filePath);
+  return { signed: 1, skipped: false };
+}
+
 /** Sign moonlight.exe + core (or every exe/dll when MOONLIGHT_SIGN_ALL=1). */
 export async function signWindowsApp(appDirectory) {
   const config = signingConfig();

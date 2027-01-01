@@ -17,7 +17,7 @@ import FloatingLayer from "./FloatingLayer";
 import ReaderNav from "./ReaderNav";
 import FindBar from "./FindBar";
 import ShortcutsModal from "./ShortcutsModal";
-import { THEME_MODE_HINTS, THEME_MODE_LABELS, useTheme } from "./theme";
+import { PDF_PAPER_ORDER, PDF_PAPER_PRESETS, THEME_MODE_HINTS, THEME_MODE_LABELS, useTheme } from "./theme";
 import { api, newRequestId, type ChatMessage } from "./api";
 import { useConfirm } from "./ConfirmDialog";
 import ModelPresetPicker, { type PresetSummary } from "./ModelPresetPicker";
@@ -576,6 +576,10 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const [moreOpen, setMoreOpen] = useState(false);
   const moreBtnRef = useRef<HTMLButtonElement>(null);
   const [moreAnchor, setMoreAnchor] = useState<{ x: number; y: number }>({ x: 0, y: 64 });
+  /** Eye-care PDF paper tint menu. */
+  const [paperMenuOpen, setPaperMenuOpen] = useState(false);
+  const paperBtnRef = useRef<HTMLButtonElement>(null);
+  const [paperMenuAnchor, setPaperMenuAnchor] = useState<{ x: number; y: number }>({ x: 0, y: 64 });
   /** Sticky “index status” pill: only shown for scan pages or when opened from ⋯. */
   const [parsePillPinned, setParsePillPinned] = useState(!!showIndex);
   // Auto-crop margins is a per-device display preference: it changes nothing in
@@ -717,6 +721,18 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     try { const saved = Number(localStorage.getItem("moonlight-reader-split")); return saved >= 0.28 && saved <= 0.72 ? saved : 0.5; } catch { return 0.5; }
   });
   const splitDrag = useRef<{ left: number; width: number } | null>(null);
+  // Resizable source / translation split inside the 选段翻译 panel.
+  const [selectionSourceRatio, setSelectionSourceRatio] = useState<number | null>(() => {
+    try {
+      const raw = localStorage.getItem("moonlight-selection-translation-split");
+      if (!raw) return null;
+      const value = Number(raw);
+      return Number.isFinite(value) && value >= 0.15 && value <= 0.78 ? value : null;
+    } catch { return null; }
+  });
+  const [selectionSplitDragging, setSelectionSplitDragging] = useState(false);
+  const selectionSplitRef = useRef<HTMLDivElement | null>(null);
+  const selectionSplitDrag = useRef<{ top: number; height: number } | null>(null);
   const [cachedDigest, setDigest] = useState<Paper["digest"]>(null);
   const digest = cachedDigest && (!cachedDigest.version_id || cachedDigest.version_id === source?.versionId) ? cachedDigest : null;
   const [digestBusy, setDigestBusy] = useState(false);
@@ -748,7 +764,17 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   });
   const sideWidthRef = useRef(sideWidth); sideWidthRef.current = sideWidth;
   const [sideOpen, setSideOpen] = useState(true);
-  const [sideView, setSideView] = useState<"workspace" | "bibliography">("workspace");
+  const [sideView, setSideView] = useState<"workspace" | "translation" | "bibliography">("workspace");
+  const sideViewRef = useRef<"workspace" | "translation" | "bibliography">("workspace");
+  sideViewRef.current = sideView;
+  const previousSideViewRef = useRef<"workspace" | "translation">("workspace");
+  const openBibliographyView = () => {
+    if (sideViewRef.current !== "bibliography") {
+      previousSideViewRef.current = sideViewRef.current === "translation" ? "translation" : "workspace";
+    }
+    setSideView("bibliography");
+    setSideOpen(true);
+  };
   const [navTab, setNavTab] = useState<"outline" | "pages" | "figures" | "annotations" | null>(null);
   /** First-run guidance banner when a credential / BabelDOC error is actionable. */
   const [settingsHint, setSettingsHint] = useState<{ message: string; tab: "translation" | "ai" } | null>(null);
@@ -1434,7 +1460,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     if (previous?.requestId && previous.loading) {
       void api.aiAction("cancel", { request_id: previous.requestId }).catch(() => undefined);
     }
-    setSideView("workspace");
+    setSideView("translation");
     setSideOpen(true);
     const requestId = newRequestId();
     const snapshot: Selection = { ...selected, quote: text };
@@ -1462,6 +1488,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     if (current?.requestId && current.loading) void api.aiAction("cancel", { request_id: current.requestId }).catch(() => undefined);
     selectionTranslationRef.current = null;
     setSelectionTranslation(null);
+    setSideView((current) => current === "translation" ? "workspace" : current);
   };
   const clearSelectionTranslation = () => {
     const current = selectionTranslationRef.current;
@@ -1472,6 +1499,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     try { window.getSelection()?.removeAllRanges(); } catch { /* selection may be unavailable in a webview */ }
     selectionTranslationRef.current = null;
     setSelectionTranslation(null);
+    setSideView((current) => current === "translation" ? "workspace" : current);
     setSelection(null);
     selectionRef.current = null;
     combinedSelectionRef.current = null;
@@ -1546,7 +1574,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     setAnnotationDraft("");
     setAnnotationError("");
     setClipboardFallback(null);
-    if (selectionTranslationRef.current) {
+    if (selectionTranslationRef.current && (sideViewRef.current === "translation" || selectionTranslationRef.current.loading)) {
       const previous = selectionTranslationRef.current;
       if (previous.requestId && previous.loading) {
         void api.aiAction("cancel", { request_id: previous.requestId }).catch(() => undefined);
@@ -1583,6 +1611,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     setSelection(null);
     selectionRef.current = null;
     setTab("ai");
+    setSideView("workspace");
     setSideOpen(true);
     setTimeout(() => composer.current?.focus(), 0);
   };
@@ -1615,7 +1644,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       if (autoTranslateSelection) {
         autoTranslatedSelectionKeyRef.current = `${snapshot.side}:${snapshot.page}:${JSON.stringify(snapshot.rects)}:${spaced}`;
         beginSelectionTranslation(snapshot, spaced);
-      } else if (selectionTranslationRef.current) {
+      } else if (selectionTranslationRef.current && (sideViewRef.current === "translation" || selectionTranslationRef.current.loading)) {
         const previous = selectionTranslationRef.current;
         if (previous.requestId && previous.loading) {
           void api.aiAction("cancel", { request_id: previous.requestId }).catch(() => undefined);
@@ -1870,6 +1899,69 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     window.addEventListener("pointerup", up);
     return () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); };
   }, []);
+  useEffect(() => {
+    const move = (event: PointerEvent) => {
+      const drag = selectionSplitDrag.current;
+      if (!drag || !Number.isFinite(event.clientY)) return;
+      const raw = (event.clientY - drag.top) / Math.max(1, drag.height);
+      const minRatio = Math.min(0.25, Math.max(0.15, 92 / Math.max(1, drag.height)));
+      const maxRatio = Math.max(minRatio, Math.min(0.78, 1 - 104 / Math.max(1, drag.height)));
+      setSelectionSourceRatio(Math.min(maxRatio, Math.max(minRatio, raw)));
+    };
+    const up = () => {
+      if (!selectionSplitDrag.current) return;
+      selectionSplitDrag.current = null;
+      setSelectionSplitDragging(false);
+      setSelectionSourceRatio((value) => {
+        try {
+          if (value != null) localStorage.setItem("moonlight-selection-translation-split", String(value));
+        } catch { /* ignore */ }
+        return value;
+      });
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+    return () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+    };
+  }, []);
+  const startSelectionSplitDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const rect = selectionSplitRef.current?.getBoundingClientRect();
+    if (!rect || rect.height <= 0) return;
+    event.preventDefault();
+    selectionSplitDrag.current = { top: rect.top, height: rect.height };
+    setSelectionSplitDragging(true);
+  };
+  const resetSelectionSplit = () => {
+    setSelectionSourceRatio(null);
+    try { localStorage.removeItem("moonlight-selection-translation-split"); } catch { /* ignore */ }
+  };
+  const handleSelectionSplitKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Home" || event.key === "Enter") {
+      event.preventDefault();
+      resetSelectionSplit();
+      return;
+    }
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    event.preventDefault();
+    const delta = event.key === "ArrowDown" ? 0.05 : -0.05;
+    setSelectionSourceRatio((current) => {
+      const next = Math.min(0.78, Math.max(0.15, Number(((current ?? 0.32) + delta).toFixed(3))));
+      try { localStorage.setItem("moonlight-selection-translation-split", String(next)); } catch { /* ignore */ }
+      return next;
+    });
+  };
+  const openPaperMenu = () => {
+    if (paperMenuOpen) { setPaperMenuOpen(false); return; }
+    const rect = paperBtnRef.current?.getBoundingClientRect();
+    setPaperMenuAnchor(rect ? { x: rect.left + rect.width / 2, y: rect.bottom } : { x: Math.max(140, window.innerWidth - 180), y: 56 });
+    setMoreOpen(false);
+    setShowTranslateMenu(false);
+    setPaperMenuOpen(true);
+  };
   useEffect(() => {
     const move = (event: PointerEvent) => {
       const drag = pinDrag.current;
@@ -2459,16 +2551,14 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       if (!fallback.length) return false;
       setBibliographyTranslations({});
       setBibliographyMetadata({});
-      setSideView("bibliography");
-      setSideOpen(true);
+      openBibliographyView();
       setBibliography({ rows: fallback, active: [fallback[0]!.id], side: "source" });
       resolveBibliographyMetadata(fallback[0]!, true);
       return true;
     }
     setBibliographyTranslations({});
     setBibliographyMetadata({});
-    setSideView("bibliography");
-    setSideOpen(true);
+    openBibliographyView();
     setBibliography({ rows, active: [matches[matches.length - 1].id], side });
     resolveBibliographyMetadata(matches[matches.length - 1]!, true);
     return true;
@@ -2477,8 +2567,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     const pending: ReferenceEntry = { id: `pending:scan:${side}`, number: "", text: "正在扫描参考文献…", page: 1, fraction: 0 };
     setBibliographyTranslations({});
     setBibliographyMetadata({});
-    setSideView("bibliography");
-    setSideOpen(true);
+    openBibliographyView();
     setBibliography({ rows: [pending], active: [pending.id], side });
     const rows = await loadReferenceEntries(side);
     if (!rows.length) {
@@ -2500,8 +2589,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         if (match) {
           setBibliographyTranslations({});
           setBibliographyMetadata({});
-          setSideView("bibliography");
-          setSideOpen(true);
+          openBibliographyView();
           setBibliography({ rows, active: [match.id], side });
           resolveBibliographyMetadata(match, true);
           return;
@@ -2532,10 +2620,9 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
    */
   const openTextReference = async (reference: TextReference, anchor?: { x: number; y: number }, side: "source" | "translated" = "source") => {
     if (reference.kind === "citation") {
-      // Citation clicks should always take over the existing selection panel.
-      // This is especially important when the citation is clicked immediately
-      // after a translated text selection.
-      clearSelectionTranslation();
+      // Release any native text range so the citation click is not mistaken
+      // for an active selection, while preserving any completed translation.
+      try { window.getSelection()?.removeAllRanges(); } catch { /* selection may be unavailable in a webview */ }
       // Open the side panel immediately. Bibliography extraction can scan a
       // long PDF and must not make a citation click appear to do nothing.
     const numbers = referenceNumbers(reference);
@@ -2547,8 +2634,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       if (placeholderRows.length) {
         setBibliographyTranslations({});
         setBibliographyMetadata({});
-        setSideView("bibliography");
-        setSideOpen(true);
+        openBibliographyView();
         setBibliography({ rows: placeholderRows, active: [placeholderRows[0]!.id], side });
       }
       void openBibliographyForReference(reference, side).then((resolved) => {
@@ -2657,17 +2743,15 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   }, [bibliography, bibliographyActiveKey, sideView]);
   const bibliographyView = bibliography && (
     <section className="bibliography-sidebar" role="region" aria-label="参考文献">
-      <div className="side-tabs bibliography-switcher">
-        <button onClick={() => { clearSelectionTranslation(); setSideView("workspace"); setTab("ai"); }}><Sparkles size={14} />阅读助手</button>
-        <button onClick={() => { clearSelectionTranslation(); setSideView("workspace"); setTab("notes"); }}><NotebookPen size={14} />笔记</button>
-        <button className="on" onClick={() => setSideView("bibliography")}><BookOpen size={14} />参考文献</button>
-      </div>
       <header className="bibliography-head">
         <div>
           <strong>参考文献</strong>
           <span className="bibliography-side-label">{bibliography.side === "translated" ? "译文" : "原文"}</span>
         </div>
-        <button type="button" className="icon-btn" aria-label="关闭参考文献" onClick={() => { setBibliography(null); setSideView("workspace"); }}><X size={13} /></button>
+        <button type="button" className="icon-btn" aria-label="关闭参考文献" onClick={() => {
+          setBibliography(null);
+          setSideView(previousSideViewRef.current === "translation" && selectionTranslationRef.current ? "translation" : "workspace");
+        }}><X size={13} /></button>
       </header>
       <p className="bibliography-hint">点击文内引用会在这里获取摘要。条目可定位到参考文献原文，也可以复制或翻译引用。</p>
       <input type="search" className="bibliography-filter" aria-label="筛选参考文献" placeholder="筛选参考文献…" value={bibliographyQuery} onChange={(event) => setBibliographyQuery(event.target.value)} />
@@ -2710,8 +2794,20 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
               {metadataState?.error && searchLinks.length > 0 && <div className="bibliography-search-fallback"><span>找不到摘要时可继续搜索</span>{searchLinks.map((link) => <a key={link.label} href={link.href} target="_blank" rel="noreferrer" onClick={(event) => event.stopPropagation()}>{link.label}</a>)}</div>}
               {metadata && <section className="bibliography-metadata" aria-label="论文摘要">
                 {metadata.title && <h3>{metadata.title}</h3>}
-                {(metadata.authors || metadata.year || metadata.venue || metadata.citation_count != null) && <p className="bibliography-metadata-meta">{[metadata.authors, metadata.year, metadata.venue, metadata.citation_count != null ? `引用量 ${metadata.citation_count}${metadata.citation_source ? ` · ${metadata.citation_source}` : ""}` : ""].filter(Boolean).join(" · ")}</p>}
-                {metadata.citation_url && <a className="bibliography-link" href={metadata.citation_url} target="_blank" rel="noreferrer" onClick={(event) => event.stopPropagation()}>查看引用数据</a>}
+                {metadata.citation_count != null ? (
+                  <div className="bibliography-citation-row">
+                    <span className="bibliography-citation-badge">
+                      引用量 {metadata.citation_count.toLocaleString()}{metadata.citation_source ? ` · ${metadata.citation_source}` : ""}
+                    </span>
+                    {metadata.citation_url && <a className="bibliography-link" href={metadata.citation_url} target="_blank" rel="noreferrer" onClick={(event) => event.stopPropagation()}>查看引用数据</a>}
+                  </div>
+                ) : (
+                  <div className="bibliography-citation-row">
+                    <span className="bibliography-citation-badge muted">引用量暂未收录</span>
+                    {searchLinks[0] && <a className="bibliography-link" href={searchLinks[0].href} target="_blank" rel="noreferrer" onClick={(event) => event.stopPropagation()}>去 {searchLinks[0].label} 查看</a>}
+                  </div>
+                )}
+                {(metadata.authors || metadata.year || metadata.venue) && <p className="bibliography-metadata-meta">{[metadata.authors, metadata.year, metadata.venue].filter(Boolean).join(" · ")}</p>}
                 {abstract ? <>
                   <div className="bibliography-abstract-head"><span>摘要</span>{showAbstractTranslation && <button type="button" className="btn tiny" disabled={metadataState?.abstractTranslation?.loading} onClick={(event) => { event.stopPropagation(); void translateBibliographyAbstract(row, abstract); }}>{metadataState?.abstractTranslation?.loading ? "翻译中…" : metadataState?.abstractTranslation?.text ? "重新翻译摘要" : "翻译摘要"}</button>}</div>
                   <p className="bibliography-abstract">{abstract}</p>
@@ -2759,6 +2855,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     if (saved) {
       selectionTranslationRef.current = null;
       setSelectionTranslation(null);
+      setSideView((current) => current === "translation" ? "workspace" : current);
       onToast("已存入高亮批注");
     }
   };
@@ -2767,6 +2864,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     const quote = quickResult.quote.slice(0, 140);
     setQuickResult(null);
     setTab("ai");
+    setSideView("workspace");
     setSideOpen(true);
     setAiQuestion(`关于这段原文：“${quote}”，请继续深入解释。`);
     setTimeout(() => composer.current?.focus(), 0);
@@ -2883,6 +2981,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       question = selection.quote;
     }
     setTab("ai");
+    setSideView("workspace");
     aiRequest.current = newRequestId();
     setLive({ question, answer: "", sources: [] });
     setAiBusy(true);
@@ -2943,6 +3042,8 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     if (!selection) return;
     setAiQuestion(`关于选段“${selection.quote.slice(0, 140)}”：`);
     setTab("ai");
+    setSideView("workspace");
+    setSideOpen(true);
     setSelection(null);
     setTimeout(() => composer.current?.focus(), 0);
   };
@@ -3220,14 +3321,21 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     </div>;
   }
 
+  const activeSideView: "workspace" | "translation" | "bibliography" =
+    sideView === "bibliography" && bibliography
+      ? "bibliography"
+      : sideView === "translation" && selectionTranslation
+        ? "translation"
+        : "workspace";
+
   return (
     <div className={`reader${zenMode ? " zen" : ""}`} data-zen={zenMode ? "true" : "false"} data-rotation={rotation} data-hand={handMode ? "true" : "false"} data-tool={tool}
       onPointerMove={zenMode && zenPeek ? (event) => {
-        if (moreOpen || showTranslateMenu) return;
+        if (moreOpen || showTranslateMenu || paperMenuOpen) return;
         if (event.target instanceof Element && event.target.closest(".floating-layer")) return;
         if (event.target instanceof Element && !event.target.closest(".reader-head, .zen-reveal")) setZenPeek(false);
       } : undefined}
-      onPointerLeave={zenMode && zenPeek ? () => { if (!moreOpen && !showTranslateMenu) setZenPeek(false); } : undefined}>
+      onPointerLeave={zenMode && zenPeek ? () => { if (!moreOpen && !showTranslateMenu && !paperMenuOpen) setZenPeek(false); } : undefined}>
       {editing && <PaperEditor paper={paper} onClose={() => setEditing(false)} onSaved={(fresh) => { onChanged(fresh); setEditing(false); }} />}
       {/* Batch G7: 12px top hot-zone reveals the header while in 禅模式. */}
       {zenMode && <button className="zen-reveal" aria-label="显示阅读工具栏" onPointerEnter={() => setZenPeek(true)} onClick={() => setZenPeek(true)} />}
@@ -3348,6 +3456,13 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
           <button className="icon-btn shortcuts-btn reader-extra-tool" aria-label="键盘快捷键" title="键盘快捷键（?）" onClick={() => setShortcutsOpen(true)}><Keyboard size={15} /></button>
           <button className="icon-btn theme-btn reader-extra-tool" aria-label="切换配色主题" title={`配色主题：${THEME_MODE_LABELS[theme.mode]}（点击循环：浅色 → 护眼暖纸 → 深色 → 跟随系统）`}
             onClick={theme.cycleMode}>{theme.resolved === "dark" ? <Moon size={15} /> : theme.resolved === "sepia" ? <Palette size={15} /> : <Sun size={15} />}</button>
+          <button ref={paperBtnRef} type="button" className={`pdf-paper-btn reader-extra-tool${theme.effectivePdfPaperColor ? " on" : ""}`}
+            aria-label="护眼纸色" aria-expanded={paperMenuOpen}
+            title={`PDF 护眼纸面底色：${PDF_PAPER_PRESETS[theme.pdfPaper].label}（Zotero 同款正片叠底着色，保留彩图与批注）`}
+            onClick={openPaperMenu}>
+            <span className="pdf-paper-dot" style={{ background: theme.effectivePdfPaperColor ?? "#c7edcc" }} aria-hidden="true" />
+            <span>护眼纸色</span>
+          </button>
           {theme.resolved === "dark" && <button className={theme.effectivePdfNight ? "pill-toggle on pdf-night-btn reader-extra-tool" : "pill-toggle pdf-night-btn reader-extra-tool"} aria-label="PDF 夜间反色" aria-pressed={theme.effectivePdfNight}
             title="Zotero 7 同款 PDF 柔光反色（仅深色主题；高亮颜色不受影响）" onClick={theme.togglePdfNight}><Moon size={13} /><span>PDF 夜间</span></button>}
           <button className="icon-btn" aria-label={sideOpen ? "收起侧栏" : "展开侧栏"} title={sideOpen ? "收起侧栏" : "展开侧栏"} onClick={() => setSideOpen((value) => !value)}>{sideOpen ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}</button>
@@ -3491,7 +3606,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
             <button type="button" className="icon-btn" aria-label="关闭手动复制" onClick={() => setClipboardFallback(null)}><X size={13} /></button>
           </div>
         )}
-        {active && combinedSelection && !selectionTranslation && !(selection && selectionToolbarEnabled) && (
+        {active && combinedSelection && activeSideView !== "translation" && !(selection && selectionToolbarEnabled) && (
           <div className="combined-selection-actions" role="group" aria-label="合并选段操作">
             <button type="button" className="btn tiny primary" onClick={() => {
               const current = selectionRef.current ?? combinedSelection;
@@ -3650,43 +3765,58 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
             {narrow
               ? <div className="sheet-grip" aria-hidden="true" onPointerDown={(event) => { sheetDrag.current = { y0: event.clientY }; }} />
               : <div className="side-resizer" role="separator" aria-label="拖动调整侧栏宽度" onPointerDown={() => { dragging.current = true; }} />}
-            {sideView === "bibliography" && bibliography ? bibliographyView : <>
             <div className="side-tabs">
-              <button className={sideView === "workspace" && tab === "ai" && !selectionTranslation ? "on" : ""} onClick={() => { clearSelectionTranslation(); setSideView("workspace"); setTab("ai"); }}><Sparkles size={14} />阅读助手</button>
-              <button className={sideView === "workspace" && tab === "notes" && !selectionTranslation ? "on" : ""} onClick={() => { clearSelectionTranslation(); setSideView("workspace"); setTab("notes"); }}><NotebookPen size={14} />笔记 {annotations.length > 0 && <span className="badge">{annotations.length}</span>}</button>
-              {bibliography && <button className={sideView === "bibliography" ? "on" : ""} onClick={() => { setSideOpen(true); setSideView("bibliography"); }}><BookOpen size={14} />参考文献</button>}
+              <button className={activeSideView === "workspace" && tab === "ai" ? "on" : ""} onClick={() => { setSideView("workspace"); setTab("ai"); }}><Sparkles size={14} />阅读助手</button>
+              <button className={activeSideView === "workspace" && tab === "notes" ? "on" : ""} onClick={() => { setSideView("workspace"); setTab("notes"); }}><NotebookPen size={14} />笔记 {annotations.length > 0 && <span className="badge">{annotations.length}</span>}</button>
+              {selectionTranslation && <button className={activeSideView === "translation" ? "on" : ""} onClick={() => { setSideOpen(true); setSideView("translation"); }}><Languages size={14} />选段翻译</button>}
+              {bibliography && <button className={activeSideView === "bibliography" ? "on" : ""} onClick={() => openBibliographyView()}><BookOpen size={14} />参考文献</button>}
               {narrow && <button className="icon-btn sheet-toggle" aria-label={sheetFull ? "收起为半屏" : "展开为全屏"} title={sheetFull ? "收起为半屏" : "展开为全屏"} onClick={() => setSheetFull((value) => !value)}>{sheetFull ? <Minimize2 size={15} /> : <Maximize2 size={15} />}</button>}
             </div>
-            {selectionTranslation && sideView === "workspace" && (
+            {activeSideView === "bibliography" && bibliographyView}
+            {activeSideView === "translation" && selectionTranslation && (
               <section className="selection-translation" role="region" aria-label="选段翻译">
                 <header className="selection-translation-head">
                   <strong>选段翻译</strong>
                   <button type="button" className="icon-btn" aria-label="关闭选段翻译" onClick={clearSelectionTranslation}><X size={14} /></button>
                 </header>
-                <div className="selection-translation-source" title={selectionTranslation.quote}>{selectionTranslation.quote}</div>
-                <div className="selection-translation-actions">
-                  <button type="button" className="btn tiny" onClick={() => void copyWithToast(selectionTranslation.quote, "原文")}>复制原文</button>
-                  {selectionTranslation.loading && <button type="button" className="btn tiny" aria-label="停止翻译" onClick={stopSelectionTranslation}>停止翻译</button>}
-                  <button type="button" className="btn tiny" aria-label="清空译文" onClick={clearSelectionTranslation}>清空译文</button>
-                </div>
-                <div className="selection-translation-result">
-                  {selectionTranslation.loading && <p className="muted small">正在翻译…</p>}
-                  {selectionTranslation.error && <p role="alert">{selectionTranslation.error}</p>}
-                  {selectionTranslation.error && onOpenSettings && settingsTabForError(selectionTranslation.error) && (
-                    <button type="button" className="btn tiny settings-cta" onClick={() => onOpenSettings(settingsTabForError(selectionTranslation.error)!)}>前往配置 API / 登录 Codex →</button>
-                  )}
-                  {selectionTranslation.answer && <p className="selection-translation-answer">{selectionTranslation.answer}</p>}
-                </div>
-                <div className="selection-translation-actions">
-                  {!selectionTranslation.loading && !selectionTranslation.attempted && <button type="button" className="btn tiny primary" onClick={() => beginSelectionTranslation(selectionTranslation.selection, selectionTranslation.quote)}>翻译选段</button>}
-                  {!selectionTranslation.loading && selectionTranslation.attempted && selectionTranslation.error && <button type="button" className="btn tiny primary" onClick={() => beginSelectionTranslation(selectionTranslation.selection, selectionTranslation.quote)}>重试翻译</button>}
-                  <button type="button" className="btn tiny" disabled={!selectionTranslation.answer || selectionTranslation.loading || !!selectionTranslation.error} onClick={() => void copyWithToast(selectionTranslation.answer, "译文")}>复制译文</button>
-                  <button type="button" className="btn tiny" disabled={!selectionTranslation.answer || selectionTranslation.loading || !!selectionTranslation.error} onClick={() => void saveSelectionTranslationAsAnnotation()}>存入高亮批注</button>
+                <div className="selection-translation-panes" ref={selectionSplitRef}>
+                  <div className={`selection-translation-top${selectionSourceRatio != null ? " resized" : ""}`}
+                    style={selectionSourceRatio != null ? { flex: `0 0 ${selectionSourceRatio * 100}%` } : undefined}>
+                    <div className="selection-translation-source" title={selectionTranslation.quote}>{selectionTranslation.quote}</div>
+                    <div className="selection-translation-actions">
+                      <button type="button" className="btn tiny" onClick={() => void copyWithToast(selectionTranslation.quote, "原文")}>复制原文</button>
+                      {selectionTranslation.loading && <button type="button" className="btn tiny" aria-label="停止翻译" onClick={stopSelectionTranslation}>停止翻译</button>}
+                      <button type="button" className="btn tiny" aria-label="清空译文" onClick={clearSelectionTranslation}>清空译文</button>
+                    </div>
+                  </div>
+                  <div className={`selection-translation-splitter${selectionSplitDragging ? " dragging" : ""}`}
+                    role="separator" aria-orientation="horizontal" aria-label="拖动调整原文与译文高度"
+                    aria-valuemin={15} aria-valuemax={78} aria-valuenow={Math.round((selectionSourceRatio ?? 0.32) * 100)}
+                    tabIndex={0} title="拖动调整原文与译文高度（双击恢复默认）"
+                    onPointerDown={startSelectionSplitDrag}
+                    onDoubleClick={resetSelectionSplit}
+                    onKeyDown={handleSelectionSplitKeyDown} />
+                  <div className="selection-translation-bottom">
+                    <div className="selection-translation-result">
+                      {selectionTranslation.loading && <p className="muted small">正在翻译…</p>}
+                      {selectionTranslation.error && <p role="alert">{selectionTranslation.error}</p>}
+                      {selectionTranslation.error && onOpenSettings && settingsTabForError(selectionTranslation.error) && (
+                        <button type="button" className="btn tiny settings-cta" onClick={() => onOpenSettings(settingsTabForError(selectionTranslation.error)!)}>前往配置 API / 登录 Codex →</button>
+                      )}
+                      {selectionTranslation.answer && <p className="selection-translation-answer">{selectionTranslation.answer}</p>}
+                    </div>
+                    <div className="selection-translation-actions">
+                      {!selectionTranslation.loading && !selectionTranslation.attempted && <button type="button" className="btn tiny primary" onClick={() => beginSelectionTranslation(selectionTranslation.selection, selectionTranslation.quote)}>翻译选段</button>}
+                      {!selectionTranslation.loading && selectionTranslation.attempted && selectionTranslation.error && <button type="button" className="btn tiny primary" onClick={() => beginSelectionTranslation(selectionTranslation.selection, selectionTranslation.quote)}>重试翻译</button>}
+                      <button type="button" className="btn tiny" disabled={!selectionTranslation.answer || selectionTranslation.loading || !!selectionTranslation.error} onClick={() => void copyWithToast(selectionTranslation.answer, "译文")}>复制译文</button>
+                      <button type="button" className="btn tiny" disabled={!selectionTranslation.answer || selectionTranslation.loading || !!selectionTranslation.error} onClick={() => void saveSelectionTranslationAsAnnotation()}>存入高亮批注</button>
+                    </div>
+                  </div>
                 </div>
               </section>
             )}
 
-            {!selectionTranslation && tab === "notes" && (
+            {activeSideView === "workspace" && tab === "notes" && (
               <div className="notes">
                 <section className="note-workspace">
                   <div className="note-head">
@@ -3746,7 +3876,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
               </div>
             )}
 
-            {!selectionTranslation && tab === "ai" && (
+            {activeSideView === "workspace" && tab === "ai" && (
               <div className="ai">
                 <div className="ai-quick">
                   <button className={aiBusy ? "chip-action disabled" : "chip-action"} onClick={() => void ask("summary")} disabled={aiBusy}><FileText size={14} />总结本页</button>
@@ -3833,7 +3963,6 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
                 )}
               </div>
             )}
-            </>}
           </aside>
         )}
         {!sideOpen && <button className="side-reopen icon-btn" aria-label="展开侧栏" onClick={() => setSideOpen(true)}><PanelRightOpen size={16} /></button>}
@@ -3882,6 +4011,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
           <button className="reader-compact-tool" onClick={() => { setRotation((value) => ((value + 90) % 360) as Rotation); setMoreOpen(false); }}><RotateCw size={14} />向右旋转 90°</button>
           <button className="reader-compact-tool" onClick={() => { setZenMode((value) => !value); setMoreOpen(false); }}><Maximize2 size={14} />禅模式</button>
           <button className="reader-compact-tool" onClick={() => { theme.cycleMode(); setMoreOpen(false); }}><Palette size={14} />切换配色主题</button>
+          <button className="reader-compact-tool" onClick={() => { setMoreOpen(false); openPaperMenu(); }}><span className="pdf-paper-dot" style={{ background: theme.effectivePdfPaperColor ?? "#c7edcc" }} aria-hidden="true" />护眼纸色（{PDF_PAPER_PRESETS[theme.pdfPaper].label}）</button>
           {theme.resolved === "dark" && <button className="reader-compact-tool" aria-pressed={theme.effectivePdfNight} onClick={() => { theme.togglePdfNight(); setMoreOpen(false); }}><Moon size={14} />PDF 夜间反色</button>}
           <button className="reader-compact-tool" onClick={() => { setShortcutsOpen(true); setMoreOpen(false); }}><Keyboard size={14} />键盘快捷键</button>
           {onOpenSettings && <button className="reader-compact-tool" onClick={() => { setMoreOpen(false); onOpenSettings("translation"); }}><Settings size={14} />打开设置</button>}
@@ -3905,6 +4035,33 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
             <div className="menu-sep" />
             <button onClick={() => void exportTranslatedPdf()}><Download size={14} />导出译文 PDF</button>
           </>}
+        </FloatingLayer>
+      )}
+      {paperMenuOpen && (
+        <FloatingLayer x={paperMenuAnchor.x} y={paperMenuAnchor.y} placement="below" gap={6} boundsTop={FLOATING_BOUNDS_TOP}
+          onClose={() => setPaperMenuOpen(false)} className="pdf-paper-menu" label="护眼纸面底色" ignore={paperBtnRef}>
+          <div className="pdf-paper-menu-title">PDF 护眼纸面底色</div>
+          <div className="pdf-paper-swatches" role="group" aria-label="选择护眼纸面预设">
+            {PDF_PAPER_ORDER.map((mode) => {
+              const preset = PDF_PAPER_PRESETS[mode];
+              const active = theme.pdfPaper === mode;
+              return <button key={mode} type="button" className={`pdf-paper-swatch${active ? " on" : ""}`}
+                aria-pressed={active} title={preset.hint} onClick={() => theme.setPdfPaper(mode)}>
+                <span className="pdf-paper-swatch-dot" style={{ background: preset.color }} aria-hidden="true" />
+                <span>{preset.label}</span>
+              </button>;
+            })}
+          </div>
+          <label className="pdf-paper-custom">
+            <span>自定义颜色（{theme.pdfPaperColor.toUpperCase()}）</span>
+            <input type="color" aria-label="自定义护眼背景色" value={theme.pdfPaperColor}
+              onChange={(event) => theme.setPdfPaperColor(event.target.value)} />
+          </label>
+          <p className="pdf-paper-note">
+            {theme.effectivePdfNight
+              ? "深色夜间反色开启时优先使用反色渲染；关闭后即可应用护眼纸色。"
+              : "直接对 PDF 纸面正片叠底着色，保留彩图与批注原色。"}
+          </p>
         </FloatingLayer>
       )}
     </div>

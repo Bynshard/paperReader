@@ -8,8 +8,11 @@
  * credentials, signed URLs or response bodies.
  */
 const { Readable } = require('node:stream');
+const { ZOTERO_HOST_SUFFIXES } = require('./web-translators.cjs');
 
-const PROXY_HOST_SUFFIXES = [
+// Electron's Chromium transport covers every Zotero-style academic host in
+// addition to the original metadata/download hosts (deduplicated).
+const PROXY_HOST_SUFFIXES = [...new Set([
   'arxiv.org', 'openreview.net', 'crossref.org', 'doi.org',
   'pubmed.ncbi.nlm.nih.gov', 'ncbi.nlm.nih.gov', 'ieee.org', 'usenix.org',
   'dl.acm.org', 'acm.org', 'link.springer.com', 'springer.com',
@@ -19,7 +22,8 @@ const PROXY_HOST_SUFFIXES = [
   'proceedings.mlr.press', 'neurips.cc', 'jmlr.org', 'frontiersin.org',
   'journals.plos.org', 'plos.org', 'mdpi.com', 'biomedcentral.com',
   'semanticscholar.org',
-];
+  ...ZOTERO_HOST_SUFFIXES,
+])];
 
 function isProxyEligibleHost(host) {
   const value = String(host || '').toLowerCase();

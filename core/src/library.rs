@@ -2701,6 +2701,11 @@ impl Library {
         let path = PathBuf::from(raw_path);
         anyhow::ensure!(path.is_absolute() && path.is_file(), "PDF 路径不存在或不是绝对路径");
         let field = |key: &str| p.get(key).and_then(Value::as_str).map(str::trim).filter(|value| !value.is_empty()).map(str::to_string);
+        let citation_count = p.get("citation_count").and_then(Value::as_i64).filter(|n| *n >= 0);
+        let citation_source = field("citation_source").map(|value| value.chars().take(100).collect::<String>());
+        let citation_url = field("citation_url")
+            .filter(|value| value.starts_with("https://") || value.starts_with("http://"))
+            .map(|value| value.chars().take(1000).collect::<String>());
         let supplied_doi = field("doi").map(|value| crate::citations::doi(&value)).filter(|value| crate::citations::valid_doi(value));
         let supplied_arxiv = field("arxiv").map(|value| crate::citations::arxiv(&value)).filter(|value| crate::citations::valid_arxiv(value));
         let title = field("title").unwrap_or_default();
@@ -2738,12 +2743,22 @@ impl Library {
             }
         }
         let title_match = downloaded_title_matches(&pdf_meta.title, &title);
+        // Two-line LaTeX conference titles (OSDI, ACL, NeurIPS, ...) often leave
+        // `pdf_meta.title` with only one wrapped line. Confirm against the
+        // extracted title-page header text as well (strict exact containment,
+        // before any references section, requiring >= 18 normalized chars).
+        let compact_record = pdfmeta::normalize_title(&title).replace(' ', "");
+        let header_title_verified = compact_record.chars().count() >= 18 && {
+            let head: String = text.chars().take(1200).collect();
+            let compact_head = pdfmeta::normalize_title(&head).replace(' ', "");
+            compact_head.contains(&compact_record)
+        };
         // An exact body DOI/arXiv is stronger evidence than the extracted title
         // (publisher PDFs often use a different banner/title).  Without one, a
         // high-confidence title is mandatory — never attach on a partial match.
         let doi_verified = supplied_doi.as_ref().zip(pdf_meta.doi.as_ref()).is_some_and(|(wanted, actual)| crate::citations::valid_doi(wanted) && wanted.eq_ignore_ascii_case(&crate::citations::doi(actual)));
         let arxiv_verified = supplied_arxiv.as_ref().zip(pdf_meta.arxiv.as_ref()).is_some_and(|(wanted, actual)| crate::citations::valid_arxiv(wanted) && arxiv_base_id(wanted) == arxiv_base_id(actual));
-        if !doi_verified && !arxiv_verified && title_match != Some(true) {
+        if !doi_verified && !arxiv_verified && title_match != Some(true) && !header_title_verified {
             // An explicit user attachment may still be a scanned PDF with no
             // extractable title metadata; only reject when both titles are
             // readable and actually disagree (title_match == Some(false)).
@@ -2752,7 +2767,7 @@ impl Library {
                 return Err(anyhow!("无法确认下载的 PDF 与所请求题录的对应关系（正文 DOI/arXiv 与标题均不匹配），已拒绝绑定"));
             }
         }
-        let identity_verified = doi_verified || arxiv_verified || title_match == Some(true);
+        let identity_verified = doi_verified || arxiv_verified || title_match == Some(true) || header_title_verified;
         let effective_doi = supplied_doi.clone().or_else(|| pdf_meta.doi.clone().map(|value| crate::citations::doi(&value)).filter(|value| crate::citations::valid_doi(value)));
         let effective_arxiv = supplied_arxiv.clone().or_else(|| pdf_meta.arxiv.clone());
         let rel = format!("files/{sha}.pdf");
@@ -2813,9 +2828,10 @@ impl Library {
         } else {
             let id = Uuid::new_v4().to_string();
             let paper_title = if !title.is_empty() { title.clone() } else if !pdf_meta.title.is_empty() { pdf_meta.title.clone() } else { "Untitled".into() };
+            let now = now_ms();
             self.conn().execute(
-                "INSERT INTO papers(id,title,authors,year,venue,doi,arxiv,abstract,imported_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                params![id, paper_title, if !authors.is_empty() { authors.clone() } else { pdf_meta.authors.clone() }, year.clone().or_else(|| pdf_meta.year.clone()), if !venue.is_empty() { venue.clone() } else { pdf_meta.venue.clone() }, effective_doi, effective_arxiv, abstract_text.clone().or_else(|| pdf_meta.abstract_text.clone()), now_ms(), now_ms()],
+                "INSERT INTO papers(id,title,authors,year,venue,doi,arxiv,abstract,imported_at,updated_at,citation_count,citation_source,citation_updated_at,citation_url) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                params![id, paper_title, if !authors.is_empty() { authors.clone() } else { pdf_meta.authors.clone() }, year.clone().or_else(|| pdf_meta.year.clone()), if !venue.is_empty() { venue.clone() } else { pdf_meta.venue.clone() }, effective_doi, effective_arxiv, abstract_text.clone().or_else(|| pdf_meta.abstract_text.clone()), now, now, citation_count, citation_source.clone(), citation_count.map(|_| now_ms()), citation_url.clone()],
             )?;
             if let Err(error) = self.attach_pdf_bytes(&id, &sha, &rel, &dest, &tmp, bytes_len, pdf_meta.pages, &text) {
                 self.remove_managed_if_unreferenced(&rel);
@@ -2866,6 +2882,22 @@ impl Library {
             }
             out
         };
+        if let Some(new_count) = citation_count {
+            let current: Option<i64> = self.conn().query_row(
+                "SELECT citation_count FROM papers WHERE id=?", [&paper_id], |row| row.get(0),
+            )?;
+            let should_update = match current {
+                None => true,
+                Some(old_count) => new_count > old_count && citation_source.is_some(),
+            };
+            if should_update {
+                let now = now_ms();
+                self.conn().execute(
+                    "UPDATE papers SET citation_count=?,citation_source=?,citation_url=?,citation_updated_at=?,updated_at=max(updated_at+1,?) WHERE id=?",
+                    params![new_count, citation_source.as_deref(), citation_url.as_deref(), now, now, paper_id],
+                )?;
+            }
+        }
         let _ = fs::remove_file(&tmp);
         Ok(json!({
             "status": status, "paper_id": paper_id, "version_id": version_id,
@@ -2891,6 +2923,11 @@ impl Library {
         if let Some(value) = venue.as_deref() { anyhow::ensure!(value.chars().count() <= 1000, "期刊或会议过长"); }
         let abstract_text = field("abstract");
         if let Some(value) = abstract_text.as_deref() { anyhow::ensure!(value.chars().count() <= 20000, "摘要过长"); }
+        let citation_count = p.get("citation_count").and_then(Value::as_i64).filter(|n| *n >= 0);
+        let citation_source = field("citation_source").map(|value| value.chars().take(100).collect::<String>());
+        let citation_url = field("citation_url")
+            .filter(|value| value.starts_with("https://") || value.starts_with("http://"))
+            .map(|value| value.chars().take(1000).collect::<String>());
         let doi = field("doi").map(|value| crate::citations::doi(&value)).filter(|value| crate::citations::valid_doi(value));
         let arxiv = field("arxiv").map(|value| crate::citations::arxiv(&value)).filter(|value| crate::citations::valid_arxiv(value));
         let source_url = match field("source_url") {
@@ -2949,6 +2986,9 @@ impl Library {
                 "path": path, "title": title, "authors": authors,
                 "year": year, "venue": venue, "abstract": abstract_text,
                 "doi": doi, "arxiv": arxiv,
+                "citation_count": citation_count,
+                "citation_source": citation_source,
+                "citation_url": citation_url,
             });
             if let Some(id) = existing.as_ref() { params["paper_id"] = json!(id); }
             let imported = self.import_pdf_with_metadata(&params)?;
@@ -2960,9 +3000,10 @@ impl Library {
         } else {
             let id = Uuid::new_v4().to_string();
             let conn = self.conn();
+            let now = now_ms();
             conn.execute(
-                "INSERT INTO papers(id,title,authors,year,venue,doi,arxiv,abstract,imported_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                params![id, title, authors, year, venue, doi, arxiv, abstract_text, now_ms(), now_ms()],
+                "INSERT INTO papers(id,title,authors,year,venue,doi,arxiv,abstract,imported_at,updated_at,citation_count,citation_source,citation_updated_at,citation_url) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                params![id, title, authors, year, venue, doi, arxiv, abstract_text, now, now, citation_count, citation_source.as_deref(), citation_count.map(|_| now_ms()), citation_url.as_deref()],
             )?;
             (id, "imported", Value::Null, false)
         };
@@ -2988,6 +3029,22 @@ impl Library {
             append_source_url(&tx, &paper_id, source_url.as_deref())?;
             merge_paper_tags(&tx, &paper_id, &tags)?;
             tx.commit()?;
+        }
+        if let Some(new_count) = citation_count {
+            let current: Option<i64> = self.conn().query_row(
+                "SELECT citation_count FROM papers WHERE id=?", [&paper_id], |row| row.get(0),
+            )?;
+            let should_update = match current {
+                None => true,
+                Some(old_count) => new_count > old_count && citation_source.is_some(),
+            };
+            if should_update {
+                let now = now_ms();
+                self.conn().execute(
+                    "UPDATE papers SET citation_count=?,citation_source=?,citation_url=?,citation_updated_at=?,updated_at=max(updated_at+1,?) WHERE id=?",
+                    params![new_count, citation_source.as_deref(), citation_url.as_deref(), now, now, paper_id],
+                )?;
+            }
         }
         Ok(json!({
             "status": status,
@@ -5305,5 +5362,105 @@ mod gateway_tests {
         assert_eq!(lib.list_annotations("p").unwrap().len(), 2, "invalid slice must roll back");
         drop(lib);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn import_and_web_capture_persist_and_upgrade_citation_metrics() {
+        let (lib, root) = temp_library();
+        let source = std::env::temp_dir().join(format!("moonlight-citation-{}", Uuid::new_v4()));
+        fs::create_dir_all(&source).unwrap();
+        let import_pdf = source.join("import.pdf");
+        pdf_with_text(&import_pdf, "Citation Fixture Import", "Body for citation fixture import.");
+        let imported = lib.import_pdf_with_metadata(&json!({
+            "path": import_pdf.to_string_lossy(), "title": "Citation Fixture Import",
+            "doi": "10.1000/citation-import", "citation_count": 42,
+            "citation_source": " OpenAlex ", "citation_url": " https://openalex.org/W42 "
+        })).unwrap();
+        let id = imported["paper_id"].as_str().unwrap().to_string();
+        let paper = lib.get_paper(&id).unwrap();
+        assert_eq!(paper["citation_count"], json!(42));
+        assert_eq!(paper["citation_source"], json!("OpenAlex"));
+        assert_eq!(paper["citation_url"], json!("https://openalex.org/W42"));
+        assert!(paper["citation_updated_at"].as_i64().is_some());
+        // Lower count must not overwrite.
+        lib.import_pdf_with_metadata(&json!({
+            "path": import_pdf.to_string_lossy(), "title": "Citation Fixture Import",
+            "doi": "10.1000/citation-import", "citation_count": 7,
+            "citation_source": "Crossref", "citation_url": "https://doi.org/10.1000/citation-import"
+        })).unwrap();
+        let paper = lib.get_paper(&id).unwrap();
+        assert_eq!(paper["citation_count"], json!(42));
+        assert_eq!(paper["citation_source"], json!("OpenAlex"));
+        // Higher count upgrades.
+        lib.import_pdf_with_metadata(&json!({
+            "path": import_pdf.to_string_lossy(), "title": "Citation Fixture Import",
+            "doi": "10.1000/citation-import", "citation_count": 99,
+            "citation_source": "Semantic Scholar", "citation_url": "https://www.semanticscholar.org/paper/x"
+        })).unwrap();
+        let paper = lib.get_paper(&id).unwrap();
+        assert_eq!(paper["citation_count"], json!(99));
+        assert_eq!(paper["citation_source"], json!("Semantic Scholar"));
+        assert_eq!(paper["citation_url"], json!("https://www.semanticscholar.org/paper/x"));
+
+        // Web capture without PDF creates a record with metrics.
+        let captured = lib.capture_web(&json!({
+            "title": "Citation Capture Paper", "doi": "10.1000/citation-capture",
+            "citation_count": 30, "citation_source": "OpenAlex",
+            "citation_url": "https://openalex.org/W30"
+        })).unwrap();
+        let capture_id = captured["paper_id"].as_str().unwrap().to_string();
+        let cap = lib.get_paper(&capture_id).unwrap();
+        assert_eq!(cap["citation_count"], json!(30));
+        assert_eq!(cap["citation_source"], json!("OpenAlex"));
+        assert_eq!(cap["citation_url"], json!("https://openalex.org/W30"));
+        // Existing duplicate with lower count is not overwritten.
+        lib.capture_web(&json!({
+            "title": "Citation Capture Paper", "doi": "10.1000/citation-capture",
+            "citation_count": 5, "citation_source": "Crossref",
+            "citation_url": "https://doi.org/10.1000/citation-capture"
+        })).unwrap();
+        let cap = lib.get_paper(&capture_id).unwrap();
+        assert_eq!(cap["citation_count"], json!(30));
+        // Duplicate with PDF and higher count upgrades through import_pdf_with_metadata.
+        let capture_pdf = source.join("capture.pdf");
+        pdf_with_text(&capture_pdf, "Citation Capture Paper", "Body for citation capture PDF.");
+        let upgraded = lib.capture_web(&json!({
+            "title": "Citation Capture Paper", "doi": "10.1000/citation-capture",
+            "pdf_path": capture_pdf.to_string_lossy(),
+            "citation_count": 77, "citation_source": "Semantic Scholar",
+            "citation_url": "https://www.semanticscholar.org/paper/capture"
+        })).unwrap();
+        assert_eq!(upgraded["status"], json!("duplicate"));
+        let cap = lib.get_paper(&capture_id).unwrap();
+        assert_eq!(cap["citation_count"], json!(77));
+        assert_eq!(cap["citation_source"], json!("Semantic Scholar"));
+        assert_eq!(cap["citation_url"], json!("https://www.semanticscholar.org/paper/capture"));
+        // New web capture with PDF persists metrics on the initial insert.
+        let new_pdf = source.join("new-capture.pdf");
+        pdf_with_text(&new_pdf, "Fresh Capture Paper", "Body for fresh capture PDF.");
+        let fresh = lib.capture_web(&json!({
+            "title": "Fresh Capture Paper", "doi": "10.1000/fresh-capture",
+            "pdf_path": new_pdf.to_string_lossy(),
+            "citation_count": 12, "citation_source": "Crossref",
+            "citation_url": "https://doi.org/10.1000/fresh-capture"
+        })).unwrap();
+        let fresh_paper = lib.get_paper(fresh["paper_id"].as_str().unwrap()).unwrap();
+        assert_eq!(fresh_paper["citation_count"], json!(12));
+        assert_eq!(fresh_paper["citation_source"], json!("Crossref"));
+        assert_eq!(fresh_paper["citation_url"], json!("https://doi.org/10.1000/fresh-capture"));
+        // A null existing count is upgraded too.
+        lib.conn().execute("INSERT INTO papers(id,title,authors,imported_at,updated_at,doi) VALUES('nullcap','Null Cap','',0,0,'10.1000/null-cap')", []).unwrap();
+        lib.capture_web(&json!({
+            "title": "Null Cap", "doi": "10.1000/null-cap",
+            "citation_count": 8, "citation_source": "OpenAlex",
+            "citation_url": "https://openalex.org/W8"
+        })).unwrap();
+        let nullcap = lib.get_paper("nullcap").unwrap();
+        assert_eq!(nullcap["citation_count"], json!(8));
+        assert_eq!(nullcap["citation_source"], json!("OpenAlex"));
+        assert_eq!(nullcap["citation_url"], json!("https://openalex.org/W8"));
+        drop(lib);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(source).unwrap();
     }
 }

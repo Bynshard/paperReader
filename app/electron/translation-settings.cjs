@@ -658,6 +658,65 @@ function createTranslationSettings({file, safeStorage, env = process.env, call})
     await persistAndReload(next);
     return summary();
   }
+  /** Raw main-process snapshot for portable config export (never sent to renderer). */
+  function exportRaw() {
+    const copy = JSON.parse(JSON.stringify(current));
+    // Accept both historical (`babeldoc`) and portable (`babeldoc_path`) keys.
+    if (copy.babeldoc_path === undefined) copy.babeldoc_path = copy.babeldoc || '';
+    return copy;
+  }
+  /**
+   * Import a portable snapshot, preserving every profile/preset/API key and
+   * re-encrypting it with this machine's safeStorage before hot-reloading the
+   * sidecar gateway.  `babeldoc`/`babeldoc_path` is kept only as a string and
+   * never validated against the local filesystem (paths differ across OSes).
+   */
+  async function importRaw(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('无效的翻译与模型配置');
+    const rawProfiles = raw.profiles && typeof raw.profiles === 'object' && !Array.isArray(raw.profiles) ? raw.profiles : {};
+    const profiles = normalizeProfileMap(rawProfiles);
+    const requestedProvider = PROVIDER_PRESETS.includes(raw.provider_preset) ? raw.provider_preset : '';
+    const profileKeys = Object.keys(profiles);
+    const activeProfileId = requestedProvider && profiles[requestedProvider]
+      ? requestedProvider
+      : (requestedProvider && !profileKeys.length ? requestedProvider : (profileKeys[0] || requestedProvider));
+    const activeProfile = activeProfileId ? profiles[activeProfileId] : null;
+    let base_url = '';
+    try { base_url = validateHttpUrl(raw.base_url); } catch { base_url = activeProfile ? activeProfile.base_url : ''; }
+    if (!base_url) base_url = DEEPSEEK_DEFAULTS.base_url;
+    const provider_preset = requestedProvider || inferPreset(undefined, base_url);
+    const model = (typeof raw.model === 'string' && raw.model.trim())
+      || (activeProfile && activeProfile.model)
+      || DEEPSEEK_DEFAULTS.model;
+    const api_key = (typeof raw.api_key === 'string' && raw.api_key.trim())
+      || (activeProfile && activeProfile.api_key)
+      || '';
+    const qpsValue = Number(raw.qps);
+    const qps = Number.isInteger(qpsValue) && qpsValue >= 1 && qpsValue <= 20
+      ? qpsValue
+      : (activeProfile && activeProfile.qps) || 6;
+    const babeldoc = typeof raw.babeldoc === 'string'
+      ? raw.babeldoc.trim()
+      : (typeof raw.babeldoc_path === 'string' ? raw.babeldoc_path.trim() : '');
+    const chat_thinking = typeof raw.chat_thinking === 'boolean' ? raw.chat_thinking : true;
+    if (!Object.keys(profiles).length || !profiles[provider_preset]) {
+      profiles[provider_preset] = { base_url, model, qps, ...(api_key ? {api_key} : {}) };
+    }
+    const main = { provider_preset, base_url, model, api_key, babeldoc, qps, chat_thinking, profiles };
+    const stored = sanitizeStoredPresets(raw.presets, main);
+    const presets = stored.length ? stored : buildDefaultPresets(main);
+    const ids = new Set(presets.map((preset) => preset.id));
+    const first = presets.length ? presets[0].id : '';
+    const translation_preset_id = pickRoleId(raw.translation_preset_id, ids, DEFAULT_TRANSLATION_PRESET_ID, first);
+    const next = {
+      ...main,
+      presets,
+      translation_preset_id,
+      qa_preset_id: pickRoleId(raw.qa_preset_id, ids, DEFAULT_QA_PRESET_ID, translation_preset_id),
+    };
+    await persistAndReload(next);
+    return summary();
+  }
   /**
    * Bind one role to an already-saved preset (Batch G8).  The sidecar is
    * reloaded so the next question/translation uses the new model immediately.
@@ -727,6 +786,8 @@ function createTranslationSettings({file, safeStorage, env = process.env, call})
       return summary();
     },
     save: (input) => saveConfig(input),
+    exportRaw,
+    importRaw,
     // Renderer facing diagnostics: a broken connection is a value, not a throw.
     test(input){return runProbe(input);},
     checkBabeldoc(input){return runBabeldocCheck(input);},

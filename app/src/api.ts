@@ -1,6 +1,23 @@
 import type { Annotation, AppInfo, Block, ImportedAttachment, JobEvent, Paper, PaperPage, PaperPageOptions, PdfBytes, PdfExportResult, ProviderPreset, ReferenceMetadata, RevealVersionResult, Source, VersionTarget } from "./types";
 import type {SyncProfile,SyncSettings,SyncStatus,SyncConflict} from './types';
 
+export type AcademicStatus = { openalex_configured: boolean; semanticscholar_configured: boolean };
+export type ConfigTransferAction = "export" | "pickImport" | "import";
+export type ConfigTransferResult = {
+  saved?: boolean;
+  cancelled?: boolean;
+  path?: string;
+  encrypted?: boolean;
+  includesSecrets?: boolean;
+  sections?: string[];
+  filePath?: string;
+  exportedAt?: string;
+  imported?: boolean;
+  needsPassphrase?: boolean;
+  warnings?: string[];
+  uiPreferences?: Record<string, unknown>;
+};
+
 type MoonlightBridge = {
   call: (method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<unknown>;
   pickPdfs: () => Promise<unknown[]>;
@@ -21,8 +38,10 @@ type MoonlightBridge = {
   onFlushDrafts?: (cb: () => void | boolean | Promise<void | boolean>) => () => void;
   /** Called after the renderer finished flushing drafts so the shell may quit. */
   translationAction?: (action:string,input?:unknown) => Promise<unknown>;
+  academicAction?: (action:string,input?:unknown) => Promise<AcademicStatus>;
   aiAction?: (action:string,input?:unknown) => Promise<unknown>;
   backup?: (action:string)=>Promise<{cancelled?:boolean;path?:string}>;
+  configTransfer?: (action: ConfigTransferAction, input?: Record<string, unknown>) => Promise<ConfigTransferResult>;
   appInfo: () => Promise<AppInfo>;
   onEvent: (cb: (msg: JobEvent | { event: string; [k: string]: unknown }) => void) => () => void;
   importPaths?: (paths: string[]) => Promise<unknown[]>;
@@ -366,6 +385,10 @@ export type GlossaryTerm={source:string;target:string;domain?:string;enabled?:bo
 export const api = {
   isDesktop: () => typeof window !== "undefined" && !!window.moonlight,
   translationAction: (action:string,input?:unknown) => bridge().translationAction?bridge().translationAction!(action,input):Promise.reject(new Error('请升级桌面客户端以配置翻译 API')),
+  academicAction: (action:string, input?:unknown): Promise<AcademicStatus> => {
+    const desktop = bridge();
+    return desktop.academicAction ? desktop.academicAction(action, input) : Promise.reject(new Error('学术检索 API 设置需要桌面客户端'));
+  },
   listJobs: () => bridge().call('list_jobs') as Promise<import('./types').LibraryJob[]>,
   savePaper: (input:Record<string,unknown>) => bridge().call('save_paper',input) as Promise<Paper>,
   appendNote: (paper_id:string,text:string) => bridge().call('append_note',{paper_id,text}) as Promise<Paper>,
@@ -396,6 +419,10 @@ export const api = {
   refreshCitations: (paper_id:string,force=false) => bridge().call('refresh_citations',{paper_id,force},120000) as Promise<{cached:boolean;citation_count:number;citation_source:string;citation_updated_at:number}>,
   addCategory: (name:string) => bridge().call('add_category',{name}) as Promise<{id:string;name:string}>,
   backup: (action:string) => bridge().backup?bridge().backup!(action):Promise.reject(new Error('需要桌面客户端')),
+  configTransfer: (action: ConfigTransferAction, input?: Record<string, unknown>) => {
+    const transport = bridge();
+    return transport.configTransfer ? transport.configTransfer(action, input) : Promise.reject(new Error('仅桌面版支持导出 / 导入配置文件'));
+  },
 
   aiAction: (action:string,input?:unknown) => {
     if(!bridge().aiAction)return Promise.reject(new Error('此功能需要更新后的桌面客户端'));

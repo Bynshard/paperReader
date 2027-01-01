@@ -42,8 +42,17 @@ function createSyncSettings({file, safeStorage, call}) {
     if (same) for (const key of secrets) if (!next[key]) next[key]=profile[key] || '';
     return next;
   }
-  return {
+  const service = {
     summary,
+    exportRaw() {
+      return { profile: profile ? { ...profile } : null, auto_minutes: autoMinutes };
+    },
+    async importRaw(raw) {
+      if (raw && typeof raw === 'object' && raw.profile) {
+        return service.save({ profile: raw.profile, auto_minutes: raw.auto_minutes ?? 0 });
+      }
+      return summary();
+    },
     async load() {
       try {
         const settings = JSON.parse(await fs.readFile(file,'utf8'));
@@ -101,5 +110,6 @@ function createSyncSettings({file, safeStorage, call}) {
     },
     stop() {clearInterval(timer);},
   };
+  return service;
 }
 module.exports={createSyncSettings,publicProfile};

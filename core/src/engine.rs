@@ -1189,7 +1189,7 @@ pub fn babeldoc_executable(configured: Option<&str>) -> Result<PathBuf> {
             path.display()
         ),
         Some(path) => format!("BabelDOC 不可执行：{}（请检查文件权限）", path.display()),
-        None => "未找到 BabelDOC，无法进行全文翻译：当前安装包缺少内置 BabelDOC 运行时，请重新下载完整安装包；或在 设置 → 翻译引擎 指定外部 babeldoc 可执行文件。".to_string(),
+        None => "未找到 BabelDOC，无法进行全文翻译：轻量主包默认不包含 BabelDOC 运行时。请下载可选扩展包 Moonlight-BabelDOC-*-windows-x64.zip 并解压到应用目录（生成 babeldoc/），或在 设置 → 翻译引擎 指定外部 babeldoc 可执行文件。".to_string(),
     };
     Err(anyhow!(message))
 }
@@ -1215,11 +1215,12 @@ pub fn babeldoc_bin() -> PathBuf {
 
 fn bundled_babeldoc(root: &Path) -> Option<PathBuf> {
     let binary = if cfg!(windows) { "babeldoc.exe" } else { "babeldoc" };
-    let candidates = [
-        root.join("bin").join("babeldoc").join(binary),
-        root.join("tools").join("windows").join("babeldoc").join(binary),
-        root.join(if cfg!(windows) { ".venv/Scripts/babeldoc.exe" } else { ".venv/bin/babeldoc" }),
-    ];
+    let mut candidates = vec![root.join("bin").join("babeldoc").join(binary)];
+    if let Some(parent) = root.parent() {
+        candidates.push(parent.join("babeldoc").join(binary));
+    }
+    candidates.push(root.join("tools").join("windows").join("babeldoc").join(binary));
+    candidates.push(root.join(if cfg!(windows) { ".venv/Scripts/babeldoc.exe" } else { ".venv/bin/babeldoc" }));
     candidates.into_iter().find(|candidate| candidate.exists())
 }
 
@@ -2016,6 +2017,25 @@ mod diagnostic_tests {
         std::fs::write(&repo_tools, b"fixture").unwrap();
         assert_eq!(bundled_babeldoc(&root), Some(repo_tools));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn bundled_babeldoc_discovers_sibling_addon_directory() {
+        let base = std::env::temp_dir().join(format!("moonlight-babeldoc-addon-{}", uuid::Uuid::new_v4()));
+        let root = base.join("Moonlight-win32-x64");
+        let binary = if cfg!(windows) { "babeldoc.exe" } else { "babeldoc" };
+        std::fs::create_dir_all(&root).unwrap();
+        // Addon unzipped next to moonlight.exe: <app-dir>/babeldoc/babeldoc(.exe).
+        let addon = base.join("babeldoc").join(binary);
+        std::fs::create_dir_all(addon.parent().unwrap()).unwrap();
+        std::fs::write(&addon, b"fixture").unwrap();
+        assert_eq!(bundled_babeldoc(&root), Some(addon.clone()));
+        // Packaged resources/bin/babeldoc takes priority over the sibling addon.
+        let packaged = root.join("bin").join("babeldoc").join(binary);
+        std::fs::create_dir_all(packaged.parent().unwrap()).unwrap();
+        std::fs::write(&packaged, b"fixture").unwrap();
+        assert_eq!(bundled_babeldoc(&root), Some(packaged));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

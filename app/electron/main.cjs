@@ -16,10 +16,12 @@ const { createAiService } = require('./ai-service.cjs');
 const { createTranslationSettings, TRANSLATION_SETTINGS_ACTIONS, appInfoSummary } = require('./translation-settings.cjs');
 const { createPdfExport, isInsideDirectory } = require('./pdf-export.cjs');
 const { createSyncSettings } = require('./sync-settings.cjs');
+const { createAcademicSettings } = require('./academic-settings.cjs');
 const { createLanService } = require('./lan-service.cjs');
 const { importBatches, isPdfPath } = require('./import-batches.cjs');
 const { importIdentifier } = require('./import-identifier.cjs');
 const { createBrowserConnector } = require('./browser-connector.cjs');
+const { createConfigTransfer } = require('./config-transfer.cjs');
 const { createDiagnostics, coreNetworkSample, coreDatabaseSample, coreWorkflowSample, consoleSample } = require('./diagnostics.cjs');
 const { createIdentifierFetch } = require('./identifier-proxy.cjs');
 const { isAllowedNavigation } = require('./navigation.cjs');
@@ -77,6 +79,7 @@ function isRendererDocument(raw) {
 let seq = 0;
 let syncSettings;
 let translationSettings;
+let academicSettings;
 // Set once the encrypted settings file has been read: before that, `app:info`
 // still falls back to the boot-time environment.
 let translationSettingsReady = false;
@@ -84,6 +87,7 @@ let pdfExport;
 let aiService;
 let lanService;
 let browserConnector = null;
+let configTransfer = null;
 let diagnostics = null;
 let diagnosticsDir = null;
 let identifierFetch = null;
@@ -206,6 +210,7 @@ async function configureRunningSidecar() {
   try { await callSidecar("reload_gateway", translationSettings.gatewayParams(), 20_000); }
   catch (error) { console.warn("[gateway]", String(error?.message || error).slice(0, 200)); }
   await applyChatThinking(translationSettings.summary().chat_thinking);
+  if (academicSettings) await callSidecar('set_academic_keys', academicSettings.rawKeys(), 10_000).catch(() => undefined);
 }
 
 async function cleanImportTemp() {
@@ -236,6 +241,7 @@ function startSidecar() {
     env: {
       ...process.env,
       ...translationSettings?.environment(),
+      ...academicSettings?.environment(),
       MOONLIGHT_ROOT:projectRoot(),
       ...(useRust && lanService?.serveToken() ? { MOONLIGHT_SERVE_TOKEN: lanService.serveToken() } : {}),
       ...(app.isPackaged?{MOONLIGHT_RCLONE:path.join(process.resourcesPath,'bin',process.platform==='win32'?'rclone.exe':'rclone')}:{}),
@@ -664,6 +670,8 @@ app.whenReady().then(async () => {
     translationSettings=createTranslationSettings({file:path.join(app.getPath('userData'),'translation-credentials.json'),safeStorage,call:callSidecar});
     await translationSettings.load();
     translationSettingsReady=true;
+    academicSettings=createAcademicSettings({file:path.join(app.getPath('userData'),'academic-credentials.json'),safeStorage,call:callSidecar});
+    await academicSettings.load();
     // LAN pairing settings must be known before the sidecar spawns: the
     // --serve/--static flags are fixed for the lifetime of the process.
     lanService=createLanService({file:path.join(app.getPath('userData'),'lan-service.json')});
@@ -723,6 +731,12 @@ app.whenReady().then(async () => {
   ipcMain.handle('sync:settings',()=>syncSettings.summary());
   ipcMain.handle('sync:configure',(_e,input)=>syncSettings.save(input));
   ipcMain.handle('sync:test',(_e,input)=>syncSettings.test(input));
+  ipcMain.handle('academic:action', async (_e, payload) => {
+    const action = payload && payload.action;
+    if (action === 'status') return academicSettings.summary();
+    if (action === 'save') return academicSettings.save(payload.input || {});
+    throw new Error('Unknown academic action');
+  });
   ipcMain.handle("dialog:pick-pdfs", async () => {
     const res = await dialog.showOpenDialog(win, {
       title: "导入论文 PDF",
@@ -744,8 +758,8 @@ app.whenReady().then(async () => {
   ipcMain.handle("dialog:import-identifier", async (_e, payload) => {
     const input = typeof payload === "string" ? payload : payload?.input;
     const text = typeof input === "string" ? input.trim() : "";
-    if (!text) return { status: "error", code: "invalid-input", error: "请输入 arXiv ID、arXiv 链接或 DOI" };
-    if (text.length > 512) return { status: "error", code: "invalid-input", error: "标识符过长，请只粘贴一条标识符" };
+    if (!text) return { status: "error", code: "invalid-input", error: "请输入论文链接、DOI 或 arXiv ID" };
+    if (text.length > 1024) return { status: "error", code: "invalid-input", error: "标识符过长，请只粘贴一条标识符" };
     const requestId = typeof payload?.requestId === "string" ? payload.requestId.slice(0, 120) : "";
     const destinationId = typeof payload?.destinationId === "string" && payload.destinationId.trim() ? payload.destinationId.trim() : "";
     const started = Date.now();
@@ -757,7 +771,7 @@ app.whenReady().then(async () => {
     };
     const tmpDir = path.join(app.getPath("userData"), "import-tmp", `paper-${randomUUID()}`);
     try {
-      const importing = importIdentifier({ input: text, callSidecar, tmpDir, trace, ...(identifierFetch ? { fetchImpl: identifierFetch } : {}) });
+      const importing = importIdentifier({ input: text, callSidecar, tmpDir, trace, academicKeys: academicSettings?.rawKeys(), ...(identifierFetch ? { fetchImpl: identifierFetch } : {}) });
       let result = await withTimeout(
         importing.finally(() => fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined)),
         120000,
@@ -900,6 +914,47 @@ app.whenReady().then(async () => {
   ipcMain.handle('ai:action',(_e,{action,input})=>{
     if(!['preferences','preview','status','configure','login','cancelLogin','logout','run','cancel'].includes(action))throw new Error('Unknown AI action');
     return aiService[action](input);
+  });
+  configTransfer = createConfigTransfer({
+    translationSettings,
+    syncSettings,
+    academicSettings,
+    aiService,
+    lanService,
+    browserConnector,
+    call: callSidecar,
+  });
+  ipcMain.handle('config:transfer', async (_e, { action, input } = {}) => {
+    if (action === 'export') {
+      const choice = await dialog.showSaveDialog(win, {
+        defaultPath: `moonlight-config-${new Date().toISOString().slice(0, 10)}.json`,
+        filters: [{ name: 'JSON 配置文件', extensions: ['json'] }],
+      });
+      if (choice.canceled || !choice.filePath) return { saved: false, cancelled: true };
+      return configTransfer.exportToFile({
+        filePath: choice.filePath,
+        passphrase: input?.passphrase,
+        includeSecrets: input?.includeSecrets !== false,
+        uiPreferences: input?.uiPreferences,
+      });
+    }
+    if (action === 'pickImport') {
+      const choice = await dialog.showOpenDialog(win, {
+        properties: ['openFile'],
+        filters: [{ name: 'JSON 配置文件', extensions: ['json'] }],
+      });
+      if (choice.canceled || !choice.filePaths?.[0]) return { cancelled: true };
+      const filePath = choice.filePaths[0];
+      const meta = await configTransfer.inspectFile({ filePath });
+      return { cancelled: false, filePath, ...meta };
+    }
+    if (action === 'import') {
+      if (!input || typeof input.filePath !== 'string' || !input.filePath.trim()) {
+        throw new Error('请选择要导入的配置文件');
+      }
+      return configTransfer.importFromFile({ filePath: input.filePath, passphrase: input.passphrase });
+    }
+    throw new Error('未知的配置迁移操作');
   });
   ipcMain.handle('library:backup',async(_e,action)=>{
     try {

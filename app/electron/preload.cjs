@@ -52,8 +52,10 @@ contextBridge.exposeInMainWorld("moonlight", {
   configureLan: (input) => ipcRenderer.invoke('lan:configure',input),
   saveText: (defaultName, text) => ipcRenderer.invoke("dialog:save-text", { defaultName, text }),
   translationAction: (action, input) => ipcRenderer.invoke('translation:action', {action,input}),
+  academicAction: (action, input) => ipcRenderer.invoke('academic:action', { action, input }),
   aiAction: (action, input) => ipcRenderer.invoke("ai:action", {action,input}),
   backup: action => ipcRenderer.invoke("library:backup",action),
+  configTransfer: (action, input) => ipcRenderer.invoke('config:transfer', { action, input }),
   appInfo: () => ipcRenderer.invoke("app:info"),
   onEvent: (cb) => {
     const handler = (_e, msg) => cb(msg);

@@ -22,12 +22,22 @@ const { lookup } = require('node:dns');
 const https = require('node:https');
 const { BlockList, isIP } = require('node:net');
 const { Readable } = require('node:stream');
+const {
+  ZOTERO_HOST_SUFFIXES,
+  cleanBibtexBraces,
+  decodeOpenAlexAbstract,
+  detectSpecialUrl,
+  extractWebMetadata: extractWebMetadataWithTranslators,
+} = require('./web-translators.cjs');
 
 const ARXIV_QUERY = 'https://export.arxiv.org/api/query?id_list=';
 const CROSSREF_WORKS = 'https://api.crossref.org/works/';
 const ARXIV_PDF = 'https://arxiv.org/pdf/';
+const OPENALEX_WORKS = 'https://api.openalex.org/works';
+const SEMANTIC_SCHOLAR_API = 'https://api.semanticscholar.org/graph/v1/paper/';
+const SEMANTIC_SCHOLAR_FIELDS = 'title,authors,year,venue,abstract,externalIds,citationCount,url,openAccessPdf';
 const MAX_PDF_BYTES = 80 * 1024 * 1024; // arXiv PDFs are far smaller; refuse anything absurd.
-const MAX_INPUT_LENGTH = 512;
+const MAX_INPUT_LENGTH = 1024;
 const META_TIMEOUT_MS = 20 * 1000;
 const DOWNLOAD_TIMEOUT_MS = 60 * 1000;
 const IMPORT_TIMEOUT_MS = 10 * 60 * 1000;
@@ -351,21 +361,14 @@ function arxivIdentifier(parsed) {
   return result;
 }
 
-const ACADEMIC_HOST_SUFFIXES = [
-  'arxiv.org', 'openreview.net', 'pubmed.ncbi.nlm.nih.gov', 'ncbi.nlm.nih.gov',
-  'pmc.ncbi.nlm.nih.gov', 'ieeexplore.ieee.org', 'ieee.org', 'usenix.org',
-  'dl.acm.org', 'acm.org', 'link.springer.com', 'springer.com',
-  'sciencedirect.com', 'elsevier.com', 'nature.com', 'science.org', 'cell.com',
-  'onlinelibrary.wiley.com', 'wiley.com', 'tandfonline.com', 'sagepub.com',
-  'cambridge.org', 'academic.oup.com', 'oxfordacademic.com', 'aclanthology.org',
-  'openaccess.thecvf.com', 'proceedings.mlr.press', 'neurips.cc', 'jmlr.org',
-  'ijcai.org', 'frontiersin.org', 'journals.plos.org', 'plos.org', 'mdpi.com',
-  'biomedcentral.com', 'springeropen.com', 'semanticscholar.org',
-];
+// Kept for reference by integrations that inspect which academic hosts have a
+// first-class translator: every public web page is accepted now, but these
+// hosts get richer embedded-metadata extraction in web-translators.cjs.
+const ZOTERO_ACADEMIC_SUFFIXES = ZOTERO_HOST_SUFFIXES;
 
-function isCommonAcademicHost(host) {
+function isZoteroAcademicHost(host) {
   const value = String(host || '').toLowerCase();
-  return ACADEMIC_HOST_SUFFIXES.some((suffix) => value === suffix || value.endsWith(`.${suffix}`));
+  return ZOTERO_ACADEMIC_SUFFIXES.some((suffix) => value === suffix || value.endsWith(`.${suffix}`));
 }
 
 function parseIdentifier(input) {
@@ -398,10 +401,28 @@ function parseIdentifier(input) {
       }
       return { kind: 'openreview', id: noteId };
     }
-    if (isCommonAcademicHost(host)) {
-      return { kind: 'web', id: url.href, url: url.href };
+    if (isPrivateHost(host)) {
+      throw new Error(`不支持访问本机或内网地址：${raw}`);
     }
-    throw new Error(`暂时只支持 arXiv 与 doi.org 链接：${raw}`);
+    const special = detectSpecialUrl(url);
+    if (special) {
+      if (special.kind === 'arxiv') {
+        const parsedArxiv = splitArxiv(special.id);
+        if (parsedArxiv) return arxivIdentifier(parsedArxiv);
+      } else if (special.kind === 'pdf') {
+        return {
+          kind: 'pdf',
+          id: special.url,
+          url: special.url,
+          landingPageGuess: special.landingPageGuess || null,
+        };
+      } else {
+        return special;
+      }
+    }
+    // Any other public http(s) page is accepted: the embedded-metadata/Zotero
+    // translator extracts title/authors/abstract/PDF for arbitrary conferences.
+    return { kind: 'web', id: url.href, url: url.href };
   }
 
   throw new Error(`无法识别的标识符：${raw}。请输入 arXiv ID（如 2409.19256）、arXiv 链接或 DOI（如 10.1145/3600006.3613139）`);
@@ -409,9 +430,14 @@ function parseIdentifier(input) {
 
 function parseUrl(raw) {
   try {
-    const url = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
-    if (!/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(url.hostname)) return null;
+    const text = String(raw == null ? '' : raw).trim();
+    if (!text) return null;
+    const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`);
     if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+    const host = url.hostname.toLowerCase();
+    const hasDomain = /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(host);
+    const isLocalhost = host === 'localhost' || host.endsWith('.localhost');
+    if (!hasDomain && !isLocalhost) return null;
     return url;
   } catch {
     return null;
@@ -475,7 +501,7 @@ async function resolveArxiv(identifier, { fetchImpl, timeoutMs = META_TIMEOUT_MS
     .map((match) => tagText(match[1], 'name'))
     .filter(Boolean);
   const metadata = {
-    title,
+    title: cleanBibtexBraces(title),
     authors,
     year: arxivYear(body),
     arxiv: found.id,
@@ -584,7 +610,7 @@ async function resolveDoi(identifier, { fetchImpl, timeoutMs = META_TIMEOUT_MS, 
   const title = firstString(message.title);
   if (!title) throw new Error(`Crossref 没有返回 ${requested} 的标题，已停止导入`);
   const metadata = {
-    title,
+    title: cleanBibtexBraces(title),
     authors: crossrefAuthors(message),
     year: crossrefYear(message),
     venue: firstString(message['container-title']) || firstString(message['short-container-title']),
@@ -650,7 +676,7 @@ async function resolveOpenReview(noteId, { fetchImpl, timeoutMs = META_TIMEOUT_M
   const yearValue = openReviewValue(content, 'year');
   const yearNumber = Number(yearValue);
   const metadata = {
-    title,
+    title: cleanBibtexBraces(title),
     authors,
     year: Number.isFinite(yearNumber) && yearNumber > 1800 ? yearNumber : null,
     venue: collapse(openReviewValue(content, 'venue')),
@@ -668,88 +694,10 @@ async function resolveOpenReview(noteId, { fetchImpl, timeoutMs = META_TIMEOUT_M
 
 // ---- common academic web pages -----------------------------------------
 
-function decodeHtmlEntities(value) {
-  return String(value == null ? '' : value)
-    .replace(/&#x([0-9a-f]+);/gi, (_m, code) => {
-      const n = parseInt(code, 16);
-      try { return Number.isFinite(n) && n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : ''; } catch { return ''; }
-    })
-    .replace(/&#(\d+);/g, (_m, code) => {
-      const n = parseInt(code, 10);
-      try { return Number.isFinite(n) && n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : ''; } catch { return ''; }
-    })
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&#39;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&');
-}
-
-function parseHtmlAttributes(tag) {
-  const attrs = {};
-  const pattern = /([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
-  let match;
-  while ((match = pattern.exec(tag))) {
-    attrs[match[1].toLowerCase()] = decodeHtmlEntities(match[2] ?? match[3] ?? match[4] ?? '');
-  }
-  return attrs;
-}
-
-function extractWebMetadata(html, pageUrl) {
-  const metas = [];
-  const metaPattern = /<meta\b[^>]*>/gi;
-  let tag;
-  while ((tag = metaPattern.exec(html))) metas.push(parseHtmlAttributes(tag[0]));
-  const values = (name) => {
-    const wanted = name.toLowerCase();
-    return metas
-      .filter((attrs) => String(attrs.name || attrs.property || '').toLowerCase() === wanted)
-      .map((attrs) => collapse(attrs.content))
-      .filter(Boolean);
-  };
-  const first = (...names) => {
-    for (const name of names) {
-      const list = values(name);
-      if (list.length) return list[0];
-    }
-    return '';
-  };
-  const title = first('citation_title', 'dc.title', 'og:title', 'twitter:title')
-    || collapse((/<title[^>]*>([\s\S]*?)<\/title>/i.exec(html) || [])[1]);
-  const authors = values('citation_author').length
-    ? values('citation_author')
-    : values('dc.creator');
-  const doi = collapse(first('citation_doi', 'dc.identifier', 'prism.doi'))
-    .replace(/^doi\s*:\s*/i, '')
-    .replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '');
-  const yearText = first('citation_publication_date', 'citation_online_date', 'citation_date', 'citation_year', 'dc.date');
-  const yearMatch = /\b(19|20)\d{2}\b/.exec(yearText);
-  const venue = first('citation_conference_title', 'citation_journal_title', 'citation_venue', 'citation_publisher', 'dc.source');
-  const abstract = first('citation_abstract', 'dc.description', 'og:description');
-  const rawPdf = first('citation_pdf_url', 'og:pdf');
-  let pdfUrl;
-  if (rawPdf) {
-    try {
-      const resolved = new URL(rawPdf, pageUrl);
-      if (isSafeDownloadUrl(resolved.href)) pdfUrl = resolved.href;
-    } catch { /* ignore unsafe link */ }
-  }
-  const metadata = {
-    title,
-    authors,
-    year: yearMatch ? Number(yearMatch[0]) : null,
-    venue,
-    source: 'web',
-  };
-  if (doi) metadata.doi = doi;
-  if (abstract) metadata.abstract = abstract.slice(0, 20000);
-  if (pdfUrl) {
-    metadata.pdfUrl = pdfUrl;
-    metadata.pdfUrls = [pdfUrl];
-  }
-  return metadata;
+function extractWebMetadata(html, pageUrl, { isSafeDownloadUrl: checker } = {}) {
+  return extractWebMetadataWithTranslators(html, pageUrl, {
+    isSafeDownloadUrl: typeof checker === 'function' ? checker : isSafeDownloadUrl,
+  });
 }
 
 async function resolveWebPage(url, { fetchImpl, timeoutMs = META_TIMEOUT_MS, trace } = {}) {
@@ -762,8 +710,539 @@ async function resolveWebPage(url, { fetchImpl, timeoutMs = META_TIMEOUT_MS, tra
     headers: { Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8' },
   });
   const html = await readText(response, label);
-  const metadata = extractWebMetadata(html, String(url));
+  const metadata = extractWebMetadataWithTranslators(html, String(url), { isSafeDownloadUrl });
   if (!metadata.title && !metadata.doi) throw new Error(`网页没有找到可用的论文元数据：${url}`);
+  return metadata;
+}
+
+// ---- OpenAlex / PubMed / PMC / Semantic Scholar -------------------------
+
+function nonNegativeInteger(value) {
+  if (typeof value === 'number') return Number.isInteger(value) && value >= 0 ? value : null;
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) return Number(value.trim());
+  return null;
+}
+
+function normalizeOpenAlexId(workId) {
+  const text = String(workId == null ? '' : workId).trim();
+  const match = /(?:^|\/)(W\d+)\/?$/i.exec(text) || /\b(W\d+)\b/i.exec(text);
+  return match ? match[1].toUpperCase() : '';
+}
+
+function arxivIdFromValue(value) {
+  const text = String(value == null ? '' : value).trim();
+  if (!text) return '';
+  const asDoi = /^10\.48550\/arxiv\.(.+)$/i.exec(text);
+  const candidate = (asDoi ? asDoi[1] : text)
+    .replace(/^arxiv\s*:\s*/i, '')
+    .replace(/^https?:\/\/(?:export\.|www\.)?arxiv\.org\/(?:abs|pdf)\//i, '')
+    .replace(/\.pdf$/i, '')
+    .replace(/[?#].*$/, '')
+    .trim();
+  const parsed = splitArxiv(candidate);
+  return parsed ? parsed.id : '';
+}
+
+function openAlexPdfUrls(work, arxivId) {
+  const candidates = [];
+  const push = (value) => {
+    if (typeof value !== 'string') return;
+    const url = value.trim();
+    if (url) candidates.push(url);
+  };
+  push(work?.best_oa_location?.pdf_url);
+  for (const location of Array.isArray(work?.locations) ? work.locations : []) push(location?.pdf_url);
+  push(work?.open_access?.oa_url);
+  if (arxivId) push(`${ARXIV_PDF}${arxivId}`);
+  const urls = [];
+  const seen = new Set();
+  for (const candidate of candidates) {
+    if (!isSafeDownloadUrl(candidate)) continue;
+    const key = candidate.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    urls.push(candidate);
+  }
+  return urls;
+}
+
+function openAlexFields(work) {
+  const safe = work && typeof work === 'object' ? work : {};
+  const title = cleanBibtexBraces(collapse(safe.title || safe.display_name));
+  const authors = (Array.isArray(safe.authorships) ? safe.authorships : [])
+    .map((entry) => collapse(entry?.author?.display_name || entry?.raw_author_name || ''))
+    .filter(Boolean);
+  const rawYear = safe.publication_year ?? (/\b(1[89]\d{2}|20\d{2})\b/.exec(String(safe.publication_date || '')) || [])[0];
+  const yearNumber = Number(rawYear);
+  const year = Number.isFinite(yearNumber) && yearNumber > 1800 ? yearNumber : null;
+  const venue = collapse(
+    safe.primary_location?.source?.display_name
+    || safe.host_venue?.display_name
+    || safe.primary_location?.source?.host_organization_name
+    || ''
+  );
+  let doi = normalizeDoi(safe.doi || safe.ids?.doi || '');
+  if (!isDoi(doi)) doi = '';
+  let arxiv = arxivIdFromValue(safe.ids?.arxiv || '');
+  if (!arxiv && doi) arxiv = arxivIdFromValue(doi);
+  const abstract = decodeOpenAlexAbstract(safe.abstract_inverted_index);
+  const citationCount = nonNegativeInteger(safe.cited_by_count);
+  const citationUrl = typeof safe.id === 'string' && /^https?:\/\//i.test(safe.id.trim()) ? safe.id.trim() : '';
+  const pdfUrls = openAlexPdfUrls(safe, arxiv);
+  return {
+    title,
+    authors,
+    year,
+    venue,
+    doi,
+    arxiv,
+    abstract,
+    citationCount,
+    citationSource: citationCount == null ? '' : 'OpenAlex',
+    citationUrl,
+    pdfUrls,
+  };
+}
+
+function openAlexWorkToMetadata(work) {
+  const fields = openAlexFields(work);
+  const metadata = {
+    title: fields.title,
+    authors: fields.authors,
+    year: fields.year,
+    venue: fields.venue,
+    source: 'web',
+  };
+  if (fields.doi) metadata.doi = fields.doi;
+  if (fields.arxiv) metadata.arxiv = fields.arxiv;
+  if (fields.abstract) metadata.abstract = fields.abstract.slice(0, 20000);
+  if (fields.citationCount != null) metadata.citation_count = fields.citationCount;
+  if (fields.citationSource) metadata.citation_source = fields.citationSource;
+  if (fields.citationUrl) metadata.citation_url = fields.citationUrl;
+  if (fields.pdfUrls.length) {
+    metadata.pdfUrl = fields.pdfUrls[0];
+    metadata.pdfUrls = [...fields.pdfUrls];
+  }
+  return metadata;
+}
+
+async function resolveOpenAlex(workId, { fetchImpl, timeoutMs = META_TIMEOUT_MS, academicKeys, trace } = {}) {
+  const id = normalizeOpenAlexId(workId);
+  if (!id) throw new Error(`OpenAlex 编号无效：${workId}`);
+  const label = 'OpenAlex 元数据';
+  const headers = { Accept: 'application/json' };
+  const key = typeof academicKeys?.openalex_api_key === 'string' ? academicKeys.openalex_api_key.trim() : '';
+  if (key) headers.Authorization = `Bearer ${key}`;
+  const response = await request(`${OPENALEX_WORKS}/${encodeURIComponent(id)}`, {
+    fetchImpl,
+    timeoutMs,
+    label,
+    trace,
+    headers,
+  });
+  const body = await readJson(response, label);
+  if (!body || typeof body !== 'object' || (!body.title && !body.display_name)) {
+    throw new Error(`OpenAlex 没有返回 ${id} 的资料`);
+  }
+  const metadata = openAlexWorkToMetadata(body);
+  if (!metadata.title) throw new Error(`OpenAlex 没有返回 ${id} 的标题`);
+  if (!metadata.citation_url) metadata.citation_url = `https://openalex.org/${id}`;
+  if (!metadata.citation_source && metadata.citation_count != null) metadata.citation_source = 'OpenAlex';
+  return metadata;
+}
+
+async function resolvePubMed(pmid, { fetchImpl, timeoutMs = META_TIMEOUT_MS, trace } = {}) {
+  const id = String(pmid == null ? '' : pmid).trim();
+  if (!/^\d+$/.test(id)) throw new Error(`PubMed 编号无效：${pmid}`);
+  const label = 'PubMed 元数据';
+  const response = await request(
+    `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=pubmed&id=${id}&retmode=json`,
+    { fetchImpl, timeoutMs, label, trace, headers: { Accept: 'application/json' } }
+  );
+  const body = await readJson(response, label);
+  const result = body && typeof body === 'object' ? body.result : null;
+  const item = result && typeof result === 'object'
+    ? (result[id] || Object.values(result).find((entry) => entry && typeof entry === 'object'))
+    : null;
+  if (!item || typeof item !== 'object') throw new Error(`PubMed 没有找到 ${id} 的资料`);
+  const title = cleanBibtexBraces(collapse(item.title || ''));
+  if (!title) throw new Error(`PubMed 没有返回 ${id} 的标题`);
+  const authors = (Array.isArray(item.authors) ? item.authors : [])
+    .map((author) => collapse(author?.name || ''))
+    .filter(Boolean);
+  const dateText = collapse(item.pubdate || item.epubdate || item.sortpubdate || '');
+  const yearMatch = /\b(1[89]\d{2}|20\d{2})\b/.exec(dateText);
+  const year = yearMatch ? Number(yearMatch[0]) : null;
+  const venue = collapse(item.fulljournalname || item.source || item.bookname || '');
+  let doi = '';
+  let pmcid = '';
+  for (const articleId of Array.isArray(item.articleids) ? item.articleids : []) {
+    if (!articleId) continue;
+    const type = String(articleId.idtype || '').toLowerCase();
+    const value = collapse(articleId.value);
+    if (type === 'doi' && !doi) {
+      const normalized = normalizeDoi(value);
+      if (isDoi(normalized)) doi = normalized;
+    }
+    if (type === 'pmc' && !pmcid && /^PMC\d+$/i.test(value)) pmcid = value.toUpperCase();
+  }
+  if (!doi && item.elocationid) {
+    const match = /(10\.\d{4,9}\/\S+)/.exec(String(item.elocationid));
+    if (match) {
+      const normalized = normalizeDoi(match[1]);
+      if (isDoi(normalized)) doi = normalized;
+    }
+  }
+  if (!doi && typeof item.doi === 'string') {
+    const normalized = normalizeDoi(item.doi);
+    if (isDoi(normalized)) doi = normalized;
+  }
+  const metadata = { title, authors, year, venue, source: 'web' };
+  if (doi) metadata.doi = doi;
+  if (pmcid) metadata.pmcid = pmcid;
+  try {
+    const abstractResponse = await request(
+      `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&id=${id}&retmode=xml`,
+      { fetchImpl, timeoutMs, label: 'PubMed 摘要', trace, headers: { Accept: 'application/xml,text/xml,*/*' } }
+    );
+    const xml = await readText(abstractResponse, 'PubMed 摘要');
+    const chunks = [...xml.matchAll(/<AbstractText(?:\s[^>]*)?>([\s\S]*?)<\/AbstractText>/gi)]
+      .map((match) => plainText(match[1]))
+      .filter(Boolean);
+    if (chunks.length) metadata.abstract = chunks.join(' ').slice(0, 20000);
+  } catch {
+    // The abstract is optional; esummary metadata is still usable.
+  }
+  return metadata;
+}
+
+async function resolvePmc(pmcid, { fetchImpl, timeoutMs = META_TIMEOUT_MS, trace } = {}) {
+  const raw = String(pmcid == null ? '' : pmcid).trim();
+  const match = /^(?:PMC)?(\d+)$/i.exec(raw);
+  if (!match) throw new Error(`PMC 编号无效：${pmcid}`);
+  const id = `PMC${match[1]}`;
+  const pageUrl = `https://pmc.ncbi.nlm.nih.gov/articles/${id}/`;
+  const metadata = await resolveWebPage(pageUrl, { fetchImpl, timeoutMs, trace });
+  const canonicalPdf = `https://pmc.ncbi.nlm.nih.gov/articles/${id}/pdf/`;
+  const existing = Array.isArray(metadata.pdfUrls)
+    ? metadata.pdfUrls
+    : (metadata.pdfUrl ? [metadata.pdfUrl] : []);
+  const merged = [];
+  const seen = new Set();
+  for (const candidate of [canonicalPdf, ...existing]) {
+    if (typeof candidate !== 'string' || !isSafeDownloadUrl(candidate)) continue;
+    const key = candidate.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(candidate);
+  }
+  metadata.pdfUrl = canonicalPdf;
+  metadata.pdfUrls = merged;
+  metadata.source = 'web';
+  return metadata;
+}
+
+function semanticScholarFields(data) {
+  const safe = data && typeof data === 'object' ? data : {};
+  const title = cleanBibtexBraces(collapse(safe.title || ''));
+  const authors = (Array.isArray(safe.authors) ? safe.authors : [])
+    .map((author) => collapse(author?.name || ''))
+    .filter(Boolean);
+  const yearNumber = Number(safe.year);
+  const year = Number.isFinite(yearNumber) && yearNumber > 1800 ? yearNumber : null;
+  const venue = collapse(safe.venue || '');
+  const abstract = typeof safe.abstract === 'string' ? collapse(safe.abstract) : '';
+  const external = safe.externalIds && typeof safe.externalIds === 'object' ? safe.externalIds : {};
+  let doi = normalizeDoi(external.DOI || safe.doi || '');
+  if (!isDoi(doi)) doi = '';
+  let arxiv = arxivIdFromValue(external.ArXiv || external.Arxiv || '');
+  if (!arxiv && doi) arxiv = arxivIdFromValue(doi);
+  const citationCount = nonNegativeInteger(safe.citationCount);
+  const citationUrl = typeof safe.url === 'string' && /^https?:\/\//i.test(safe.url.trim()) ? safe.url.trim() : '';
+  const pdfCandidates = [];
+  const openPdf = safe.openAccessPdf?.url;
+  if (typeof openPdf === 'string') pdfCandidates.push(openPdf.trim());
+  if (arxiv) pdfCandidates.push(`${ARXIV_PDF}${arxiv}`);
+  const pdfUrls = [];
+  const seen = new Set();
+  for (const candidate of pdfCandidates) {
+    if (!isSafeDownloadUrl(candidate)) continue;
+    const key = candidate.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    pdfUrls.push(candidate);
+  }
+  return {
+    title,
+    authors,
+    year,
+    venue,
+    doi,
+    arxiv,
+    abstract,
+    citationCount,
+    citationSource: citationCount == null ? '' : 'Semantic Scholar',
+    citationUrl,
+    pdfUrls,
+  };
+}
+
+function semanticScholarPaperToMetadata(data) {
+  const fields = semanticScholarFields(data);
+  const metadata = {
+    title: fields.title,
+    authors: fields.authors,
+    year: fields.year,
+    venue: fields.venue,
+    source: 'web',
+  };
+  if (fields.doi) metadata.doi = fields.doi;
+  if (fields.arxiv) metadata.arxiv = fields.arxiv;
+  if (fields.abstract) metadata.abstract = fields.abstract.slice(0, 20000);
+  if (fields.citationCount != null) metadata.citation_count = fields.citationCount;
+  if (fields.citationSource) metadata.citation_source = fields.citationSource;
+  if (fields.citationUrl) metadata.citation_url = fields.citationUrl;
+  if (fields.pdfUrls.length) {
+    metadata.pdfUrl = fields.pdfUrls[0];
+    metadata.pdfUrls = [...fields.pdfUrls];
+  }
+  return metadata;
+}
+
+async function resolveSemanticScholar(paperId, { fetchImpl, timeoutMs = META_TIMEOUT_MS, academicKeys, trace } = {}) {
+  const id = String(paperId == null ? '' : paperId).trim();
+  if (!/^[a-f0-9]{40}$/i.test(id)) throw new Error(`Semantic Scholar 编号无效：${paperId}`);
+  const label = 'Semantic Scholar 元数据';
+  const headers = { Accept: 'application/json' };
+  const key = typeof academicKeys?.semanticscholar_api_key === 'string' ? academicKeys.semanticscholar_api_key.trim() : '';
+  if (key) headers['x-api-key'] = key;
+  const response = await request(
+    `${SEMANTIC_SCHOLAR_API}${encodeURIComponent(id)}?fields=${SEMANTIC_SCHOLAR_FIELDS}`,
+    { fetchImpl, timeoutMs, label, trace, headers }
+  );
+  const body = await readJson(response, label);
+  if (!body || typeof body !== 'object') throw new Error(`${label}没有返回 ${id} 的资料`);
+  const metadata = semanticScholarPaperToMetadata(body);
+  if (!metadata.title) throw new Error(`Semantic Scholar 没有返回 ${id} 的标题`);
+  return metadata;
+}
+
+// ---- best-effort enrichment (never fails an import) ---------------------
+
+function matchesCandidateFields(fields, target) {
+  const wantedDoi = normalizeDoi(target && target.doi || '');
+  if (wantedDoi && fields.doi && normalizeDoi(fields.doi) === wantedDoi) return true;
+  const wantedArxiv = splitArxiv(target && target.arxiv || '')?.id || '';
+  const foundArxiv = splitArxiv(fields.arxiv || '')?.id || '';
+  if (wantedArxiv && foundArxiv && wantedArxiv === foundArxiv) return true;
+  const wantedTitle = normalizedTitle(target && target.title || '');
+  if (wantedTitle.length >= 8 && normalizedTitle(fields.title) === wantedTitle) return true;
+  return false;
+}
+
+function applyDiscoveredMetadata(metadata, fields) {
+  if (!collapse(metadata.title) && fields.title) metadata.title = fields.title;
+  const existingAuthors = Array.isArray(metadata.authors) ? metadata.authors.filter((name) => collapse(name)) : [];
+  if (!existingAuthors.length && Array.isArray(fields.authors) && fields.authors.length) {
+    metadata.authors = [...fields.authors];
+  }
+  const year = Number(metadata.year);
+  if (!(Number.isFinite(year) && year > 1800) && fields.year != null) metadata.year = fields.year;
+  if (!collapse(metadata.venue) && fields.venue) metadata.venue = fields.venue;
+  if (!collapse(metadata.doi) && fields.doi) metadata.doi = fields.doi;
+  if (!collapse(metadata.arxiv) && fields.arxiv) metadata.arxiv = fields.arxiv;
+  if (!collapse(metadata.abstract) && fields.abstract) metadata.abstract = fields.abstract.slice(0, 20000);
+}
+
+function applyCitationCount(metadata, count, source, url) {
+  if (count == null) return false;
+  const current = nonNegativeInteger(metadata.citation_count);
+  if (current != null) {
+    if (count < current) return false;
+    if (count === current) {
+      if (source && !metadata.citation_source) metadata.citation_source = source;
+      if (url && !metadata.citation_url) metadata.citation_url = url;
+      return false;
+    }
+  }
+  metadata.citation_count = count;
+  if (source) metadata.citation_source = source;
+  if (url) metadata.citation_url = url;
+  return true;
+}
+
+function mergeSafePdfUrls(metadata, candidates) {
+  const existing = Array.isArray(metadata.pdfUrls)
+    ? metadata.pdfUrls
+    : (metadata.pdfUrl ? [metadata.pdfUrl] : []);
+  const merged = [];
+  const seen = new Set();
+  for (const candidate of [...existing, ...(Array.isArray(candidates) ? candidates : [candidates])]) {
+    if (typeof candidate !== 'string') continue;
+    const url = candidate.trim();
+    if (!url || !isSafeDownloadUrl(url)) continue;
+    const key = url.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(url);
+  }
+  if (merged.length) {
+    metadata.pdfUrls = merged;
+    if (!metadata.pdfUrl) metadata.pdfUrl = merged[0];
+  }
+}
+
+function openAlexDoiUrl(doi) {
+  const encoded = String(doi).split('/').map(encodeURIComponent).join('/');
+  return `${OPENALEX_WORKS}/https://doi.org/${encoded}`;
+}
+
+function openAlexTitleSearchUrl(title) {
+  return `${OPENALEX_WORKS}?search=${encodeURIComponent(title)}&per-page=5`;
+}
+
+function semanticScholarSearchUrl(title) {
+  return `https://api.semanticscholar.org/graph/v1/paper/search?query=${encodeURIComponent(title)}&limit=5&fields=${SEMANTIC_SCHOLAR_FIELDS}`;
+}
+
+async function enrichMetadataAndCitations(metadata, { fetchImpl, academicKeys, trace } = {}) {
+  if (!metadata || typeof metadata !== 'object') return metadata;
+  const report = (line) => {
+    if (typeof trace !== 'function') return;
+    try { trace(String(line)); } catch { /* diagnostics are best-effort */ }
+  };
+  const openalexKey = typeof academicKeys?.openalex_api_key === 'string' ? academicKeys.openalex_api_key.trim() : '';
+  const s2Key = typeof academicKeys?.semanticscholar_api_key === 'string' ? academicKeys.semanticscholar_api_key.trim() : '';
+
+  // ---- OpenAlex ----
+  try {
+    const doi = normalizeDoi(metadata.doi || '');
+    const arxiv = splitArxiv(metadata.arxiv || '')?.id || '';
+    const title = collapse(metadata.title || '');
+    const titleNorm = normalizedTitle(title);
+    const queries = [];
+    if (isDoi(doi)) queries.push({ kind: 'doi', doi, url: openAlexDoiUrl(doi) });
+    if (arxiv) {
+      const arxivDoi = `10.48550/arxiv.${arxiv}`;
+      if (!isDoi(doi) || doi.toLowerCase() !== arxivDoi) queries.push({ kind: 'doi', doi: arxivDoi, url: openAlexDoiUrl(arxivDoi) });
+    }
+    if (titleNorm.length >= 8 && (openalexKey || metadata.citation_count == null)) {
+      queries.push({ kind: 'title', title, url: openAlexTitleSearchUrl(title) });
+    }
+    for (const query of queries) {
+      try {
+        const headers = { Accept: 'application/json' };
+        if (openalexKey) headers.Authorization = `Bearer ${openalexKey}`;
+        report(`学术元数据补全 · OpenAlex 查询（${query.kind === 'title' ? '标题' : 'DOI'}）`);
+        const response = await request(query.url, {
+          fetchImpl,
+          label: 'OpenAlex 元数据',
+          trace: report,
+          headers,
+        });
+        const body = await readJson(response, 'OpenAlex 元数据');
+        let work = null;
+        if (query.kind === 'title') {
+          const results = Array.isArray(body?.results) ? body.results : [];
+          work = results.find((item) => item && normalizedTitle(cleanBibtexBraces(collapse(item.title || item.display_name))) === titleNorm) || null;
+        } else if (body && typeof body === 'object' && (body.title || body.display_name)) {
+          work = body;
+        } else if (Array.isArray(body?.results)) {
+          work = body.results[0] || null;
+        }
+        if (!work) continue;
+        const fields = openAlexFields(work);
+        const matched = query.kind === 'title'
+          ? normalizedTitle(fields.title) === titleNorm
+          : matchesCandidateFields(fields, { doi: query.doi || doi, arxiv, title });
+        if (!matched) continue;
+        applyDiscoveredMetadata(metadata, fields);
+        if (fields.citationCount != null) {
+          const citationUrl = fields.citationUrl || (normalizeOpenAlexId(work.id) ? `https://openalex.org/${normalizeOpenAlexId(work.id)}` : '');
+          applyCitationCount(metadata, fields.citationCount, 'OpenAlex', citationUrl);
+        }
+        mergeSafePdfUrls(metadata, fields.pdfUrls);
+        report('学术元数据补全 · OpenAlex 命中');
+        break;
+      } catch {
+        // A 404/429/network error must never fail the import.
+      }
+    }
+  } catch {
+    // Best effort only.
+  }
+
+  // ---- Semantic Scholar fallback ----
+  try {
+    const pdfList = Array.isArray(metadata.pdfUrls)
+      ? metadata.pdfUrls.filter(Boolean)
+      : (metadata.pdfUrl ? [metadata.pdfUrl] : []);
+    const needsCitation = metadata.citation_count == null;
+    const needsPdf = !pdfList.length;
+    if (needsCitation || needsPdf) {
+      const doi = normalizeDoi(metadata.doi || '');
+      const arxiv = splitArxiv(metadata.arxiv || '')?.id || '';
+      const title = collapse(metadata.title || '');
+      const titleNorm = normalizedTitle(title);
+      const queries = [];
+      if (isDoi(doi)) {
+        queries.push({
+          kind: 'lookup',
+          match: { doi },
+          url: `${SEMANTIC_SCHOLAR_API}DOI:${doi}?fields=${SEMANTIC_SCHOLAR_FIELDS}`,
+        });
+      }
+      if (arxiv) {
+        queries.push({
+          kind: 'lookup',
+          match: { arxiv },
+          url: `${SEMANTIC_SCHOLAR_API}ARXIV:${arxiv}?fields=${SEMANTIC_SCHOLAR_FIELDS}`,
+        });
+      }
+      if (titleNorm.length >= 8) {
+        queries.push({ kind: 'search', title, url: semanticScholarSearchUrl(title) });
+      }
+      for (const query of queries) {
+        try {
+          const headers = { Accept: 'application/json' };
+          if (s2Key) headers['x-api-key'] = s2Key;
+          report('学术元数据补全 · Semantic Scholar 查询');
+          const response = await request(query.url, {
+            fetchImpl,
+            label: 'Semantic Scholar 元数据',
+            trace: report,
+            headers,
+          });
+          const body = await readJson(response, 'Semantic Scholar 元数据');
+          let paper = null;
+          if (query.kind === 'search') {
+            const items = Array.isArray(body?.data) ? body.data : [];
+            paper = items.find((item) => item && normalizedTitle(cleanBibtexBraces(collapse(item.title))) === titleNorm) || null;
+          } else if (body && typeof body === 'object' && (body.title || body.externalIds)) {
+            paper = body;
+          }
+          if (!paper) continue;
+          const fields = semanticScholarFields(paper);
+          const matched = query.kind === 'search'
+            ? normalizedTitle(fields.title) === titleNorm
+            : matchesCandidateFields(fields, { ...query.match, title });
+          if (!matched) continue;
+          applyDiscoveredMetadata(metadata, fields);
+          if (fields.citationCount != null) {
+            applyCitationCount(metadata, fields.citationCount, 'Semantic Scholar', fields.citationUrl);
+          }
+          mergeSafePdfUrls(metadata, fields.pdfUrls);
+          report('学术元数据补全 · Semantic Scholar 命中');
+          break;
+        } catch {
+          // Ignore every provider failure: enrichment is best effort.
+        }
+      }
+    }
+  } catch {
+    // Best effort only.
+  }
+
   return metadata;
 }
 
@@ -834,6 +1313,12 @@ function metadataFields(metadata) {
     const text = collapse(value);
     if (text) fields[key] = key === 'abstract' ? text.slice(0, 20000) : text;
   }
+  const citationCount = nonNegativeInteger(metadata?.citation_count);
+  if (citationCount != null) fields.citation_count = citationCount;
+  const citationSource = collapse(metadata?.citation_source);
+  if (citationSource) fields.citation_source = citationSource.slice(0, 100);
+  const citationUrl = collapse(metadata?.citation_url);
+  if (citationUrl) fields.citation_url = citationUrl.slice(0, 1000);
   return fields;
 }
 
@@ -846,8 +1331,8 @@ function localPath(value) {
 function sourceOf(kind) {
   if (kind === 'arxiv') return 'arxiv';
   if (kind === 'openreview') return 'openreview';
-  if (kind === 'web') return 'web';
-  return 'doi';
+  if (kind === 'doi') return 'doi';
+  return 'web';
 }
 
 // ---- identity verification (ID-01) --------------------------------------
@@ -979,6 +1464,7 @@ async function importMetadataOnly(callSidecar, metadata, source, failures = []) 
   };
   if (metadata?.doi) out.doi = metadata.doi;
   if (metadata?.arxiv) out.arxiv = metadata.arxiv;
+  addCitationFields(out, metadata);
   return out;
 }
 
@@ -1031,7 +1517,16 @@ async function completeDuplicateMetadata(callSidecar, paperId, metadata) {
  *   {status:'duplicate', paper_id, title, source, message, doi?, arxiv?}
  * and rejects with a readable Chinese Error otherwise.
  */
-async function importIdentifier({ input, callSidecar, fetchImpl, tmpDir, download = downloadArxivPdf, downloadUrl = downloadPdfUrl, trace } = {}) {
+function addCitationFields(result, metadata) {
+  if (!result || typeof result !== 'object') return result;
+  const count = nonNegativeInteger(metadata?.citation_count);
+  if (count != null) result.citation_count = count;
+  const source = collapse(metadata?.citation_source);
+  if (source) result.citation_source = source;
+  return result;
+}
+
+async function importIdentifier({ input, callSidecar, fetchImpl, tmpDir, download = downloadArxivPdf, downloadUrl = downloadPdfUrl, trace, academicKeys } = {}) {
   if (typeof callSidecar !== 'function') throw new Error('缺少 sidecar 调用函数，无法导入论文');
   const report = (line) => { if (typeof trace === 'function') { try { trace(String(line)); } catch { /* diagnostics are best-effort */ } } };
   let parsed = parseIdentifier(input);
@@ -1042,8 +1537,34 @@ async function importIdentifier({ input, callSidecar, fetchImpl, tmpDir, downloa
   let metadata;
   if (parsed.kind === 'arxiv') metadata = await resolveArxiv(parsed.version ? parsed.id + parsed.version : parsed.id, { fetchImpl, trace: report });
   else if (parsed.kind === 'openreview') metadata = await resolveOpenReview(parsed.id, { fetchImpl, trace: report });
-  else if (parsed.kind === 'web') metadata = await resolveWebPage(parsed.url, { fetchImpl, trace: report });
+  else if (parsed.kind === 'openalex') metadata = await resolveOpenAlex(parsed.id, { fetchImpl, trace: report, academicKeys });
+  else if (parsed.kind === 'pubmed') metadata = await resolvePubMed(parsed.id, { fetchImpl, trace: report });
+  else if (parsed.kind === 'pmc') metadata = await resolvePmc(parsed.id, { fetchImpl, trace: report });
+  else if (parsed.kind === 'semanticscholar') metadata = await resolveSemanticScholar(parsed.id, { fetchImpl, trace: report, academicKeys });
+  else if (parsed.kind === 'pdf') {
+    let landing = null;
+    if (parsed.landingPageGuess) {
+      try { landing = await resolveWebPage(parsed.landingPageGuess, { fetchImpl, trace: report }); } catch { landing = null; }
+    }
+    metadata = landing || { title: '', authors: [], year: null, venue: '', source: 'web' };
+    const direct = parsed.url || parsed.id;
+    const rest = Array.isArray(metadata.pdfUrls) ? metadata.pdfUrls : (metadata.pdfUrl ? [metadata.pdfUrl] : []);
+    const merged = [];
+    const seen = new Set();
+    for (const candidate of [direct, ...rest]) {
+      if (typeof candidate !== 'string' || !candidate.trim()) continue;
+      const key = candidate.trim().toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(candidate.trim());
+    }
+    if (merged.length) {
+      metadata.pdfUrls = merged;
+      metadata.pdfUrl = merged[0];
+    }
+  } else if (parsed.kind === 'web') metadata = await resolveWebPage(parsed.url, { fetchImpl, trace: report });
   else metadata = await resolveDoi(parsed.id, { fetchImpl, trace: report });
+  await enrichMetadataAndCitations(metadata, { fetchImpl, academicKeys, trace: report });
   report(`元数据解析完成：${collapse(metadata?.title).slice(0, 120) || source}`);
   const directory = tmpDir || path.join(os.tmpdir(), 'moonlight-import');
   const temporaryFiles = new Set();
@@ -1062,15 +1583,15 @@ async function importIdentifier({ input, callSidecar, fetchImpl, tmpDir, downloa
       if (temporary) {
         try {
           const first = await importCandidate(temporary);
-          if (first.metadata_committed) return committedResult(first);
+          if (first.metadata_committed) return await finalize(committedResult(first));
           const identity = pdfMatchesMetadata(metadata, first);
           if (identity.ok === false) {
             failures.push(`arXiv PDF：${identity.reason}`);
             if (first.status !== 'duplicate') await detachFreshImport(first);
           } else if (first.status === 'duplicate') {
-            return await duplicateResult(first, metadata, source, callSidecar);
+            return await finalize(await duplicateResult(first, metadata, source, callSidecar));
           } else {
-            return await completeImported(first, metadata, source, identity);
+            return await finalize(await completeImported(first, metadata, source, identity));
           }
         } catch (error) {
           failures.push(`arXiv PDF：${error?.message || error}`);
@@ -1100,15 +1621,15 @@ async function importIdentifier({ input, callSidecar, fetchImpl, tmpDir, downloa
           failures.push(`候选 PDF ${index + 1} 入库失败：${error && error.message ? error.message : error}`);
           continue;
         }
-        if (first.metadata_committed) return committedResult(first);
+        if (first.metadata_committed) return await finalize(committedResult(first));
         const identity = pdfMatchesMetadata(metadata, first);
         if (identity.ok === false) {
           failures.push(`候选 PDF ${index + 1}：${identity.reason}`);
           if (first.status !== 'duplicate') await detachFreshImport(first);
           continue;
         }
-        if (first.status === 'duplicate') return await duplicateResult(first, metadata, source, callSidecar);
-        return await completeImported(first, metadata, source, identity);
+        if (first.status === 'duplicate') return await finalize(await duplicateResult(first, metadata, source, callSidecar));
+        return await finalize(await completeImported(first, metadata, source, identity));
       }
     }
 
@@ -1116,13 +1637,34 @@ async function importIdentifier({ input, callSidecar, fetchImpl, tmpDir, downloa
     // binding a wrong PDF (ID-01).  A failure here re-surfaces the original
     // reasons, never a generic "success".
     try {
-      return await importMetadataOnly(callSidecar, metadata, source, failures);
+      return await finalize(await importMetadataOnly(callSidecar, metadata, source, failures));
     } catch (metadataError) {
       const detail = failures.length ? `${failures.join('；')}；${metadataError && metadataError.message ? metadataError.message : metadataError}` : (metadataError && metadataError.message ? metadataError.message : metadataError);
       throw new Error(`无法导入这篇论文：${detail}`);
     }
   } finally {
     for (const file of temporaryFiles) await fsp.rm(file, { force: true }).catch(() => {});
+  }
+
+  async function finalize(result) {
+    if (result && typeof result === 'object'
+      && typeof result.paper_id === 'string' && result.paper_id
+      && metadata?.citation_count == null) {
+      try {
+        const refreshed = await callSidecar('refresh_citations', { paper_id: result.paper_id }, 15_000);
+        if (refreshed && typeof refreshed === 'object') {
+          const count = nonNegativeInteger(refreshed.citation_count);
+          if (count != null) {
+            result.citation_count = count;
+            const source = collapse(refreshed.citation_source);
+            if (source) result.citation_source = source;
+          }
+        }
+      } catch {
+        // Older sidecars may lack refresh_citations; never fail a good import.
+      }
+    }
+    return result;
   }
 
   function committedResult(first) {
@@ -1135,6 +1677,7 @@ async function importIdentifier({ input, callSidecar, fetchImpl, tmpDir, downloa
     };
     if (metadata.doi) result.doi = metadata.doi;
     if (metadata.arxiv) result.arxiv = metadata.arxiv;
+    addCitationFields(result, metadata);
     if (!first.identity_verified) result.warning = 'PDF 内没有足够的标识或标题，未能核对它与题录是否对应';
     if (result.status === 'duplicate') result.message = '论文库已有此题录，已核对下载的附件';
     return result;
@@ -1216,6 +1759,7 @@ async function importIdentifier({ input, callSidecar, fetchImpl, tmpDir, downloa
     };
     if (meta.doi) result.doi = meta.doi;
     if (meta.arxiv) result.arxiv = meta.arxiv;
+    addCitationFields(result, meta);
     if (warning) result.warning = warning;
     return result;
   }
@@ -1234,6 +1778,7 @@ async function duplicateResult(first, metadata, source, callSidecar) {
   };
   if (metadata.doi) result.doi = metadata.doi;
   if (metadata.arxiv) result.arxiv = metadata.arxiv;
+  addCitationFields(result, metadata);
   if (filled.updated && filled.updated.length) {
     result.metadata_filled = true;
     result.updated = filled.updated;
@@ -1248,7 +1793,13 @@ module.exports = {
   resolveArxiv,
   resolveDoi,
   resolveOpenReview,
+  resolveOpenAlex,
+  resolvePubMed,
+  resolvePmc,
+  resolveSemanticScholar,
   resolveWebPage,
+  enrichMetadataAndCitations,
+  extractWebMetadata,
   crossrefPdfUrl,
   crossrefPdfUrls,
   downloadArxivPdf,

@@ -233,6 +233,9 @@ function createBrowserConnector({ file, port = 0, call, emit, trace } = {}) {
       }
       const result = await call('capture_web', params);
       const reply = result && typeof result === 'object' ? result : { status: 'imported', pdf_saved: !!temporary };
+      if (reply && reply.paper_id) {
+        await Promise.resolve(call('refresh_citations', { paper_id: reply.paper_id })).catch(() => undefined);
+      }
       if (temporary) {
         await fsp.rm(temporary, { force: true }).catch(() => {});
         temporary = null;
@@ -387,6 +390,46 @@ function createBrowserConnector({ file, port = 0, call, emit, trace } = {}) {
     return task;
   }
 
+  /** Raw main-process snapshot for portable config export. */
+  function exportRaw() {
+    return {
+      enabled: !!settings.enabled,
+      token: settings.token,
+      port: listeningPort || settings.lastPort || settings.requestedPort || 0,
+    };
+  }
+
+  /** Import a portable snapshot (enabled/port/token) and restart the listener. */
+  async function doImport(raw) {
+    if (!raw || typeof raw !== 'object') return summary();
+    if (typeof raw.token === 'string' && /^[A-Za-z0-9_-]{16,}$/.test(raw.token)) {
+      settings.token = raw.token;
+    }
+    if (Number.isInteger(raw.port) && raw.port > 0 && raw.port <= 65535) {
+      settings.lastPort = raw.port;
+      settings.requestedPort = raw.port;
+    }
+    const wantEnabled = typeof raw.enabled === 'boolean' ? raw.enabled : !!settings.enabled;
+    if (wantEnabled) {
+      if (server && server.listening) await closeListener();
+      await listen();
+      error = '';
+      await persist();
+      return summary();
+    }
+    if (activeCaptures > 0) throw new Error('正在保存浏览器采集内容，请稍后停用');
+    await closeListener();
+    error = '';
+    await persist();
+    return summary();
+  }
+
+  function importRaw(raw) {
+    const task = configureQueue.then(() => doImport(raw));
+    configureQueue = task.catch(() => {});
+    return task;
+  }
+
   async function rotate() {
     settings.token = crypto.randomBytes(32).toString('hex');
     await persist();
@@ -436,6 +479,8 @@ function createBrowserConnector({ file, port = 0, call, emit, trace } = {}) {
   return {
     load,
     configure,
+    exportRaw,
+    importRaw,
     rotate,
     stop,
     summary,

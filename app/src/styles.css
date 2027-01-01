@@ -457,8 +457,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .side { position: relative; background: var(--panel); border-left: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; min-width: 280px; max-width: 560px; }
 .side-resizer { position: absolute; left: -3px; top: 0; bottom: 0; width: 6px; cursor: col-resize; z-index: 5; touch-action: none; }
 .side-resizer:hover { background: var(--accent); opacity: 0.25; }
-.side-tabs { display: flex; gap: 2px; padding: 8px 10px 0; border-bottom: 1px solid var(--line); flex-shrink: 0; }
-.side-tabs button { display: inline-flex; align-items: center; gap: 6px; padding: 7px 10px 9px; font-size: 12.5px; color: var(--muted); border-bottom: 2px solid transparent; }
+.side-tabs { display: flex; gap: 2px; padding: 8px 10px 0; border-bottom: 1px solid var(--line); flex-shrink: 0; overflow-x: auto; scrollbar-width: none; }
+.side-tabs button { display: inline-flex; align-items: center; gap: 6px; padding: 7px 10px 9px; font-size: 12.5px; color: var(--muted); border-bottom: 2px solid transparent; white-space: nowrap; flex-shrink: 0; }
 .side-tabs button.on { color: var(--ink); border-bottom-color: var(--accent); font-weight: 600; }
 .side-reopen { position: absolute; right: 10px; top: 10px; background: var(--panel); box-shadow: var(--shadow); z-index: 6; }
 .selection-translation {
@@ -471,11 +471,42 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 }
 .selection-translation-head strong { font-size: 13px; }
 .selection-translation-head .icon-btn { margin-left: auto; }
+.selection-translation-panes {
+  flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
+}
+.selection-translation-top {
+  flex: 0 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
+}
 .selection-translation-source {
-  flex: 0 1 auto; min-height: 0; max-height: 28vh; overflow: auto;
+  flex: 0 1 auto; min-height: 44px; max-height: 28vh; overflow: auto;
   margin: 12px 14px 0; padding: 10px 11px; border: 1px solid var(--line);
   border-radius: 9px; background: #faf9f6; color: var(--muted); font-size: 12px;
   line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
+}
+.selection-translation-top.resized .selection-translation-source {
+  flex: 1 1 auto; max-height: none;
+}
+.selection-translation-splitter {
+  height: 12px; flex: 0 0 12px; cursor: row-resize; touch-action: none;
+  display: flex; align-items: center; justify-content: center; position: relative; margin: 0 14px;
+}
+.selection-translation-splitter::before {
+  content: ""; position: absolute; left: 0; right: 0; top: 50%;
+  border-top: 1px solid var(--line); pointer-events: none;
+}
+.selection-translation-splitter::after {
+  content: ""; width: 36px; height: 4px; border-radius: 999px;
+  background: var(--line); position: relative; z-index: 1;
+  transition: background 0.12s ease, width 0.12s ease;
+}
+.selection-translation-splitter:hover::after,
+.selection-translation-splitter:focus-visible::after,
+.selection-translation-splitter.dragging::after {
+  background: var(--accent); width: 48px;
+}
+.selection-translation-splitter:focus-visible { outline: none; }
+.selection-translation-bottom {
+  flex: 1 1 0; min-height: 96px; display: flex; flex-direction: column; overflow: hidden;
 }
 .selection-translation-actions {
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
@@ -484,6 +515,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .selection-translation-result {
   flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain;
   padding: 4px 14px 16px; overflow-wrap: anywhere; word-break: break-word;
+}
+@media (pointer: coarse) {
+  .selection-translation-splitter { height: 18px; flex-basis: 18px; }
 }
 .selection-translation-result p { margin: 0; }
 .selection-translation-answer {
@@ -524,6 +558,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .bibliography-translation-error { margin: 7px 0 0; color: var(--danger); font-size: 11.5px; line-height: 1.5; }
 .bibliography-metadata { margin-top: 10px; padding: 10px 10px 11px; border-top: 1px solid var(--line); background: color-mix(in srgb, var(--panel) 86%, var(--accent-soft)); border-radius: 8px; }
 .bibliography-metadata h3 { margin: 0 0 5px; font-size: 13px; line-height: 1.45; }
+.bibliography-citation-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 4px 0 7px; }
+.bibliography-citation-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: 11.5px; font-weight: 600; line-height: 1.5; }
+.bibliography-citation-badge.muted { background: var(--bg); color: var(--muted); font-weight: 500; border: 1px solid var(--line); }
 .bibliography-metadata-meta { margin: 0 0 9px; color: var(--muted); font-size: 11px; line-height: 1.5; }
 .bibliography-abstract-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--accent); font-size: 10.5px; font-weight: 700; }
 .bibliography-abstract { margin: 4px 0 0; color: var(--ink); font-size: 12px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }

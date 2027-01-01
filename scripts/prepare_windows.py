@@ -62,7 +62,7 @@ def main():
                         url=base + archive, sha256=expected, binary='rclone.exe'))
     release = json.loads(fetch(f'https://api.github.com/repos/openai/codex/releases/tags/rust-v{CODEX_VERSION}'))
     # Official standalone App Server uses --listen directly; no npm .cmd shim.
-    helpers = ['codex-app-server', 'codex-command-runner', 'codex-windows-sandbox-setup']
+    helpers = ['codex-app-server']
     for component in helpers:
         asset_name = component + '-x86_64-pc-windows-msvc.exe.zip'
         asset = next((a for a in release['assets'] if a['name'] == asset_name), None)

@@ -9,12 +9,19 @@ const {
   resolveArxiv,
   resolveDoi,
   resolveOpenReview,
+  resolveOpenAlex,
+  resolvePubMed,
+  resolvePmc,
+  resolveSemanticScholar,
   resolveWebPage,
+  enrichMetadataAndCitations,
+  extractWebMetadata,
   pdfMatchesMetadata,
   downloadArxivPdf,
   downloadPdfUrl,
   importIdentifier,
   MAX_PDF_BYTES,
+  MAX_INPUT_LENGTH,
 } = require('../electron/import-identifier.cjs');
 
 const ARXIV_TITLE = 'Distilling Long Context Models for Efficient Retrieval';
@@ -259,7 +266,7 @@ test('resolveOpenReview parses note content and provides the canonical PDF', asy
 
 test('common academic URLs resolve embedded metadata and an open PDF link', async () => {
   assert.deepEqual(parseIdentifier('https://pubmed.ncbi.nlm.nih.gov/12345678/'), {
-    kind: 'web', id: 'https://pubmed.ncbi.nlm.nih.gov/12345678/', url: 'https://pubmed.ncbi.nlm.nih.gov/12345678/',
+    kind: 'pubmed', id: '12345678',
   });
   const html = `<!doctype html><html><head>
     <title>Example article | IEEE Xplore</title>
@@ -289,7 +296,7 @@ test('USENIX conference pages are accepted as common academic URLs', async () =>
     <meta name="citation_publication_date" content="2024">
     <meta name="citation_pdf_url" content="https://www.usenix.org/system/files/atc24-gao-bin-cost.pdf">`;
   const meta = await resolveWebPage(page, { fetchImpl: async () => textResponse(html, { contentType: 'text/html' }) });
-  assert.equal(meta.title, '{Cost-Efficient} LLM Serving');
+  assert.equal(meta.title, 'Cost-Efficient LLM Serving');
   assert.deepEqual(meta.authors, ['Bin Gao', 'Zhuomin He']);
   assert.equal(meta.venue, '2024 USENIX Annual Technical Conference (USENIX ATC 24)');
   assert.equal(meta.pdfUrl, 'https://www.usenix.org/system/files/atc24-gao-bin-cost.pdf');
@@ -301,10 +308,14 @@ test('parseIdentifier rejects empty, unknown and over-long input', () => {
   assert.throws(() => parseIdentifier(42), /请输入 arXiv ID/);
   assert.throws(() => parseIdentifier('hello world'), /无法识别的标识符/);
   assert.throws(() => parseIdentifier('10.12/too-short'), /无法识别的标识符/);
-  assert.throws(() => parseIdentifier('https://example.com/paper.pdf'), /只支持 arXiv 与 doi\.org/);
+  assert.throws(() => parseIdentifier('ftp://example.com/paper.pdf'), /无法识别的标识符/);
+  assert.throws(() => parseIdentifier('javascript:alert(1)'), /无法识别的标识符/);
+  assert.throws(() => parseIdentifier('file:///tmp/paper.pdf'), /无法识别的标识符/);
+  assert.throws(() => parseIdentifier('https://localhost/paper.pdf'), /本机或内网/);
   assert.throws(() => parseIdentifier('https://arxiv.org/abs/not-an-id'), /无法从该 arXiv 链接中识别编号/);
   assert.throws(() => parseIdentifier('https://doi.org/not-a-doi'), /无法从该 doi\.org 链接中识别 DOI/);
-  assert.throws(() => parseIdentifier(`10.1000/${'x'.repeat(600)}`), /标识符过长/);
+  assert.throws(() => parseIdentifier(`10.1000/${'x'.repeat(1100)}`), /标识符过长/);
+  assert.equal(parseIdentifier('https://example.com/paper.pdf').kind, 'pdf');
 });
 
 // ---- resolveArxiv -------------------------------------------------------
@@ -1038,4 +1049,362 @@ test('DS-04/07/08: the metadata-first RPC is used before any legacy PDF import',
   assert.equal(sidecar.calls.some((entry) => entry.method === 'import_pdfs'), false, 'the legacy split import must not run');
   const first = sidecar.calls[0];
   assert.equal(first.method, 'import_pdf_with_metadata');
+});
+
+// ---- Zotero-style web translators, special URLs and enrichment ----------
+
+test('parseIdentifier recognizes special academic URLs and direct PDFs', () => {
+  assert.equal(MAX_INPUT_LENGTH, 1024);
+  assert.deepEqual(parseIdentifier('https://huggingface.co/papers/2409.19256'), { kind: 'arxiv', id: '2409.19256' });
+  assert.deepEqual(parseIdentifier('https://openalex.org/works/W2741809807'), { kind: 'openalex', id: 'W2741809807' });
+  assert.deepEqual(parseIdentifier('https://openalex.org/W2741809807'), { kind: 'openalex', id: 'W2741809807' });
+  assert.deepEqual(parseIdentifier('https://pubmed.ncbi.nlm.nih.gov/12345678/'), { kind: 'pubmed', id: '12345678' });
+  assert.deepEqual(parseIdentifier('https://pmc.ncbi.nlm.nih.gov/articles/PMC7654321/'), { kind: 'pmc', id: 'PMC7654321' });
+  assert.deepEqual(parseIdentifier('https://www.ncbi.nlm.nih.gov/pmc/articles/PMC7654321/'), { kind: 'pmc', id: 'PMC7654321' });
+  const hash = 'a'.repeat(40);
+  assert.deepEqual(parseIdentifier(`https://www.semanticscholar.org/paper/Some-Title/${hash}`), {
+    kind: 'semanticscholar', id: hash,
+  });
+  const pdf = parseIdentifier('https://aclanthology.org/2024.acl-long.1.pdf');
+  assert.equal(pdf.kind, 'pdf');
+  assert.equal(pdf.url, 'https://aclanthology.org/2024.acl-long.1.pdf');
+  assert.equal(pdf.landingPageGuess, 'https://aclanthology.org/2024.acl-long.1/');
+  assert.equal(
+    parseIdentifier('https://proceedings.neurips.cc/paper_files/paper/2023/file/abc123-Paper-Conference.pdf').landingPageGuess,
+    'https://proceedings.neurips.cc/paper_files/paper/2023/hash/abc123-Abstract.html'
+  );
+  assert.equal(parseIdentifier('https://eprint.iacr.org/2024/123.pdf').landingPageGuess, 'https://eprint.iacr.org/2024/123');
+  assert.equal(
+    parseIdentifier('https://openaccess.thecvf.com/content/CVPR2024/papers/Some_Author_Paper.pdf').landingPageGuess,
+    'https://openaccess.thecvf.com/content/CVPR2024/html/Some_Author.html'
+  );
+  const generic = parseIdentifier('https://conference.example.org/paper.pdf');
+  assert.equal(generic.kind, 'pdf');
+  assert.equal(generic.landingPageGuess, null);
+});
+
+test('resolveOpenAlex parses work metadata, abstract, OA PDFs and sends the bearer key', async () => {
+  const work = {
+    id: 'https://openalex.org/W42',
+    title: 'Taming {Throughput-Latency} Tradeoff in {LLM} Inference',
+    publication_year: 2024,
+    doi: 'https://doi.org/10.1145/3600006.3613139',
+    ids: { arxiv: 'https://arxiv.org/abs/2409.19256' },
+    cited_by_count: 123,
+    authorships: [
+      { author: { display_name: 'Alice Zhang' } },
+      { author: { display_name: 'Bob Martin' } },
+    ],
+    primary_location: { source: { display_name: 'Proceedings of the 30th ACM SIGKDD' } },
+    abstract_inverted_index: { We: [0], study: [1], retrieval: [2], 'quality.': [3] },
+    best_oa_location: { pdf_url: 'https://oa.example/best.pdf' },
+    locations: [
+      { pdf_url: 'https://oa.example/second.pdf' },
+      { pdf_url: 'http://insecure.example/paper.pdf' },
+    ],
+    open_access: { oa_url: 'https://oa.example/landing' },
+  };
+  const seen = [];
+  const meta = await resolveOpenAlex('https://openalex.org/W42', {
+    academicKeys: { openalex_api_key: 'fixture-openalex-token' },
+    fetchImpl: async (url, init) => {
+      seen.push({ url: String(url), headers: init.headers });
+      assert.equal(String(url), 'https://api.openalex.org/works/W42');
+      return jsonResponse(work);
+    },
+  });
+  assert.equal(seen[0].headers.Authorization, 'Bearer fixture-openalex-token');
+  assert.equal(meta.title, 'Taming Throughput-Latency Tradeoff in LLM Inference');
+  assert.deepEqual(meta.authors, ['Alice Zhang', 'Bob Martin']);
+  assert.equal(meta.year, 2024);
+  assert.equal(meta.venue, 'Proceedings of the 30th ACM SIGKDD');
+  assert.equal(meta.doi, '10.1145/3600006.3613139');
+  assert.equal(meta.arxiv, '2409.19256');
+  assert.equal(meta.abstract, 'We study retrieval quality.');
+  assert.equal(meta.citation_count, 123);
+  assert.equal(meta.citation_source, 'OpenAlex');
+  assert.equal(meta.citation_url, 'https://openalex.org/W42');
+  assert.equal(meta.pdfUrl, 'https://oa.example/best.pdf');
+  assert.deepEqual(meta.pdfUrls, [
+    'https://oa.example/best.pdf',
+    'https://oa.example/second.pdf',
+    'https://oa.example/landing',
+    'https://arxiv.org/pdf/2409.19256',
+  ]);
+});
+
+test('resolvePubMed parses esummary and efetch abstract', async () => {
+  const summary = {
+    result: {
+      12345678: {
+        title: 'A Medical {Study}',
+        authors: [{ name: 'Alice Zhang' }, { name: 'Bob Martin' }],
+        pubdate: '2024 Mar 12',
+        fulljournalname: 'Journal of Tests',
+        articleids: [
+          { idtype: 'pubmed', value: '12345678' },
+          { idtype: 'doi', value: '10.1000/medical.1' },
+          { idtype: 'pmc', value: 'PMC999' },
+        ],
+      },
+    },
+  };
+  const xml = `<PubmedArticle><Abstract>
+    <AbstractText Label="BACKGROUND">First part.</AbstractText>
+    <AbstractText>Second &amp; final.</AbstractText>
+  </Abstract></PubmedArticle>`;
+  const { fetchImpl, calls } = fakeFetch([
+    ['esummary.fcgi', jsonResponse(summary)],
+    ['efetch.fcgi', textResponse(xml, { contentType: 'application/xml' })],
+  ]);
+  const meta = await resolvePubMed('12345678', { fetchImpl });
+  assert.match(calls[0].url, /esummary\.fcgi\?db=pubmed&id=12345678&retmode=json/);
+  assert.equal(meta.title, 'A Medical Study');
+  assert.deepEqual(meta.authors, ['Alice Zhang', 'Bob Martin']);
+  assert.equal(meta.year, 2024);
+  assert.equal(meta.venue, 'Journal of Tests');
+  assert.equal(meta.doi, '10.1000/medical.1');
+  assert.equal(meta.pmcid, 'PMC999');
+  assert.equal(meta.abstract, 'First part. Second & final.');
+});
+
+test('resolvePmc reads the page and adds the canonical PMC PDF', async () => {
+  const html = `<html><head>
+    <meta name="citation_title" content="A PMC Paper">
+    <meta name="citation_author" content="Alice Zhang">
+    <meta name="citation_publication_date" content="2023">
+    <meta name="citation_journal_title" content="PMC Journal">
+    <meta name="citation_pdf_url" content="https://pmc.ncbi.nlm.nih.gov/articles/PMC7654321/pdf/main.pdf">
+  </head></html>`;
+  const meta = await resolvePmc('PMC7654321', {
+    fetchImpl: async (url) => {
+      assert.equal(String(url), 'https://pmc.ncbi.nlm.nih.gov/articles/PMC7654321/');
+      return textResponse(html, { contentType: 'text/html' });
+    },
+  });
+  assert.equal(meta.title, 'A PMC Paper');
+  assert.equal(meta.pdfUrl, 'https://pmc.ncbi.nlm.nih.gov/articles/PMC7654321/pdf/');
+  assert.equal(meta.pdfUrls[0], 'https://pmc.ncbi.nlm.nih.gov/articles/PMC7654321/pdf/');
+  assert.ok(meta.pdfUrls.includes('https://pmc.ncbi.nlm.nih.gov/articles/PMC7654321/pdf/main.pdf'));
+});
+
+test('resolveSemanticScholar parses paper fields and sends x-api-key', async () => {
+  const hash = 'b'.repeat(40);
+  const paper = {
+    title: 'A Semantic Paper',
+    authors: [{ name: 'Alice Zhang' }],
+    year: 2022,
+    venue: 'NeurIPS',
+    abstract: 'An abstract from S2.',
+    externalIds: { DOI: '10.1000/s2.1', ArXiv: '2201.00001' },
+    citationCount: 55,
+    url: `https://www.semanticscholar.org/paper/${hash}`,
+    openAccessPdf: { url: 'https://pdf.example/s2.pdf' },
+  };
+  let seenInit;
+  const meta = await resolveSemanticScholar(hash, {
+    academicKeys: { semanticscholar_api_key: 'fixture-s2-token' },
+    fetchImpl: async (url, init) => {
+      assert.equal(String(url), `https://api.semanticscholar.org/graph/v1/paper/${hash}?fields=title,authors,year,venue,abstract,externalIds,citationCount,url,openAccessPdf`);
+      seenInit = init;
+      return jsonResponse(paper);
+    },
+  });
+  assert.equal(seenInit.headers['x-api-key'], 'fixture-s2-token');
+  assert.equal(meta.title, 'A Semantic Paper');
+  assert.equal(meta.doi, '10.1000/s2.1');
+  assert.equal(meta.arxiv, '2201.00001');
+  assert.equal(meta.citation_count, 55);
+  assert.equal(meta.citation_source, 'Semantic Scholar');
+  assert.equal(meta.abstract, 'An abstract from S2.');
+  assert.equal(meta.pdfUrl, 'https://pdf.example/s2.pdf');
+});
+
+test('enrichMetadataAndCitations never throws and falls back to Semantic Scholar', async () => {
+  const metadata = {
+    title: 'A Semantic Paper',
+    authors: [],
+    year: null,
+    venue: '',
+    source: 'web',
+  };
+  const hash = 'c'.repeat(40);
+  const { fetchImpl, calls } = fakeFetch([
+    ['api.openalex.org', textResponse('not found', { status: 404 })],
+    ['api.semanticscholar.org/graph/v1/paper/search', jsonResponse({
+      data: [{
+        title: 'A Semantic Paper',
+        authors: [{ name: 'Alice Zhang' }],
+        year: 2021,
+        venue: 'ICML',
+        abstract: 'Filled from Semantic Scholar.',
+        externalIds: { DOI: '10.1000/enrich.1' },
+        citationCount: 9,
+        url: `https://www.semanticscholar.org/paper/${hash}`,
+        openAccessPdf: { url: 'https://pdf.example/oa.pdf' },
+      }],
+    })],
+  ]);
+  const diagnostics = [];
+  const result = await enrichMetadataAndCitations(metadata, {
+    fetchImpl,
+    academicKeys: { semanticscholar_api_key: 'fixture-secret-s2-key' },
+    trace: (line) => diagnostics.push(line),
+  });
+  assert.equal(result, metadata);
+  assert.deepEqual(metadata.authors, ['Alice Zhang']);
+  assert.equal(metadata.year, 2021);
+  assert.equal(metadata.doi, '10.1000/enrich.1');
+  assert.equal(metadata.abstract, 'Filled from Semantic Scholar.');
+  assert.equal(metadata.citation_count, 9);
+  assert.equal(metadata.citation_source, 'Semantic Scholar');
+  assert.equal(metadata.pdfUrl, 'https://pdf.example/oa.pdf');
+  assert.equal(diagnostics.join('\n').includes('fixture-secret-s2-key'), false);
+  assert.equal(calls.some((call) => call.init.headers['x-api-key'] === 'fixture-secret-s2-key'), true);
+
+  // Every provider failing still leaves the metadata untouched and never throws.
+  const untouched = { title: 'Broken Network Paper', authors: ['A'], year: 2020, venue: 'V', source: 'web' };
+  const failed = await enrichMetadataAndCitations(untouched, {
+    fetchImpl: async () => { throw new Error('offline'); },
+    trace: () => { throw new Error('trace failure must be ignored'); },
+  });
+  assert.equal(failed, untouched);
+  assert.equal(untouched.citation_count, undefined);
+});
+
+test('importIdentifier enriches DOI metadata with OpenAlex and downloads the OA PDF fallback', async (t) => {
+  const dir = await tempDir(t);
+  const pdfFile = await seedPdf(dir, 'openalex-oa.pdf');
+  const closed = {
+    message: {
+      DOI,
+      title: [DOI_TITLE],
+      author: [{ given: 'Alice', family: 'Zhang' }],
+      'container-title': ['Proceedings of the 30th ACM SIGKDD'],
+      'published-print': { 'date-parts': [[2024, 8, 1]] },
+      link: [],
+    },
+  };
+  const openAlexWork = {
+    id: 'https://openalex.org/W99',
+    title: DOI_TITLE,
+    doi: `https://doi.org/${DOI}`,
+    publication_year: 2024,
+    cited_by_count: 321,
+    authorships: [{ author: { display_name: 'Alice Zhang' } }],
+    primary_location: { source: { display_name: 'Proceedings of the 30th ACM SIGKDD' } },
+    abstract_inverted_index: { Enriched: [0], abstract: [1], text: [2] },
+    ids: { arxiv: '2409.19256' },
+    best_oa_location: { pdf_url: 'https://oa.example/final.pdf' },
+  };
+  const { fetchImpl, calls: fetches } = fakeFetch([
+    ['api.crossref.org/works/', jsonResponse(closed)],
+    ['api.openalex.org/works/', jsonResponse(openAlexWork)],
+  ]);
+  const sidecar = fakeSidecar({
+    import_pdf_with_metadata: (params) => ({
+      status: 'imported', paper_id: 'paper-oa', title: params.title,
+    }),
+    save_paper: (params) => ({ id: params.paper_id, ...params.fields }),
+  });
+  const downloads = [];
+  const diagnostics = [];
+  const result = await importIdentifier({
+    input: DOI,
+    callSidecar: sidecar.call,
+    fetchImpl,
+    tmpDir: dir,
+    academicKeys: { openalex_api_key: 'fixture-openalex-secret' },
+    trace: (line) => diagnostics.push(String(line)),
+    downloadUrl: async (url) => { downloads.push(url); return pdfFile; },
+  });
+  assert.equal(result.status, 'imported');
+  assert.equal(result.paper_id, 'paper-oa');
+  assert.equal(result.citation_count, 321);
+  assert.equal(result.citation_source, 'OpenAlex');
+  assert.deepEqual(downloads, ['https://oa.example/final.pdf']);
+  const openAlexCall = fetches.find((call) => call.url.includes('api.openalex.org'));
+  assert.ok(openAlexCall, 'OpenAlex enrichment must be requested');
+  assert.equal(openAlexCall.init.headers.Authorization, 'Bearer fixture-openalex-secret');
+  const importedParams = sidecar.calls.find((entry) => entry.method === 'import_pdf_with_metadata').params;
+  assert.equal(importedParams.citation_count, 321);
+  assert.equal(importedParams.citation_source, 'OpenAlex');
+  assert.equal(importedParams.citation_url, 'https://openalex.org/W99');
+  assert.equal(importedParams.abstract, 'Enriched abstract text');
+  assert.equal(importedParams.arxiv, '2409.19256');
+  const traceText = diagnostics.join('\n');
+  assert.equal(traceText.includes('fixture-openalex-secret'), false, 'API keys must never reach trace logs');
+  assert.match(traceText, /OpenAlex/);
+});
+
+test('importIdentifier calls refresh_citations best-effort only when citation_count is missing', async (t) => {
+  const dir = await tempDir(t);
+  const pdfFile = await seedPdf(dir, 'refresh.pdf');
+  const refreshes = [];
+  const sidecar = fakeSidecar({
+    import_pdfs: [{ status: 'imported', paper_id: 'paper-r', title: DOI_TITLE }],
+    save_paper: (params) => ({ id: params.paper_id, ...params.fields }),
+    refresh_citations: (params) => { refreshes.push(params); return { cached: false, citation_count: 1 }; },
+  });
+  await importIdentifier({
+    input: DOI,
+    callSidecar: sidecar.call,
+    fetchImpl: fakeFetch([['api.crossref.org/works/', jsonResponse(CROSSREF)]]).fetchImpl,
+    tmpDir: dir,
+    downloadUrl: async () => pdfFile,
+  });
+  assert.deepEqual(refreshes, [{ paper_id: 'paper-r' }]);
+  const refreshCall = sidecar.calls.find((entry) => entry.method === 'refresh_citations');
+  assert.equal(refreshCall.timeoutMs, 15000);
+});
+
+test('importIdentifier imports direct PDF URLs using the landing page and keeps the PDF first', async (t) => {
+  const dir = await tempDir(t);
+  const pdfFile = await seedPdf(dir, 'direct.pdf');
+  const landingHtml = `<html><head>
+    <meta name="citation_title" content="Direct PDF Paper">
+    <meta name="citation_author" content="Alice Zhang">
+    <meta name="citation_publication_date" content="2024">
+    <meta name="citation_pdf_url" content="https://online.example/other.pdf">
+  </head></html>`;
+  const { fetchImpl, calls: fetches } = fakeFetch([
+    ['aclanthology.org', textResponse(landingHtml, { contentType: 'text/html' })],
+    ['api.openalex.org', textResponse('missing', { status: 404 })],
+    ['api.semanticscholar.org', textResponse('missing', { status: 404 })],
+  ]);
+  const sidecar = fakeSidecar({
+    import_pdf_with_metadata: (params) => ({ status: 'imported', paper_id: 'paper-pdf', title: params.title }),
+    save_paper: (params) => ({ id: params.paper_id, ...params.fields }),
+  });
+  const downloads = [];
+  const result = await importIdentifier({
+    input: 'https://aclanthology.org/2024.acl-long.1.pdf',
+    callSidecar: sidecar.call,
+    fetchImpl,
+    tmpDir: dir,
+    downloadUrl: async (url) => { downloads.push(url); return pdfFile; },
+  });
+  assert.equal(result.status, 'imported');
+  assert.equal(result.title, 'Direct PDF Paper');
+  assert.equal(fetches[0].url, 'https://aclanthology.org/2024.acl-long.1/');
+  assert.equal(downloads[0], 'https://aclanthology.org/2024.acl-long.1.pdf');
+});
+
+test('importIdentifier pdf kind still imports when the landing page is unavailable', async (t) => {
+  const dir = await tempDir(t);
+  const pdfFile = await seedPdf(dir, 'direct-only.pdf');
+  const sidecar = fakeSidecar({
+    import_pdf_with_metadata: (params) => ({ status: 'imported', paper_id: 'paper-direct', title: params.title || 'Untitled' }),
+    save_paper: (params) => ({ id: params.paper_id, ...params.fields }),
+  });
+  const downloads = [];
+  const result = await importIdentifier({
+    input: 'https://conference.example.org/papers/abc.pdf',
+    callSidecar: sidecar.call,
+    fetchImpl: async () => new Response('not found', { status: 404 }),
+    tmpDir: dir,
+    downloadUrl: async (url) => { downloads.push(url); return pdfFile; },
+  });
+  assert.equal(result.status, 'imported');
+  assert.equal(downloads[0], 'https://conference.example.org/papers/abc.pdf');
 });

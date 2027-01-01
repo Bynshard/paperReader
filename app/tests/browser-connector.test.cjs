@@ -48,7 +48,7 @@ test('metadata-only capture, invalid PDF and malformed metadata are handled expl
  response=await request('/capture',{method:'POST',body:captureForm({...paper,source_url:'file:///private'})});assert.equal(response.status,400);
  response=await request('/capture',{method:'POST',body:captureForm({...paper,title:''})});assert.equal(response.status,400);
  response=await request('/capture',{method:'POST',body:captureForm({...paper,tags:['x'.repeat(101)]})});assert.equal(response.status,400);
- assert.equal(calls.length,1);
+ assert.deepEqual(calls.map(c=>c[0]),['capture_web','refresh_citations']);
 });
 test('connection codes rotate locally, survive restart, and disabled connector stops listening',async t=>{
  const {connector,request,directory}=await fixture(t);const old=connector.summary().token;

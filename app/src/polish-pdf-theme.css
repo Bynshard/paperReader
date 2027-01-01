@@ -244,3 +244,50 @@
 [data-theme="dark"] .reader-settings-banner .settings-cta { background: var(--panel-strong); color: var(--warn); }
 [data-theme="dark"] .task-human-hint { color: var(--muted); }
 [data-theme="dark"] .task-human-error .task-error pre { background: rgba(0, 0, 0, 0.35); color: var(--ink); }
+
+/* ---------- Zotero-style eye-care PDF paper tinting (multiplied into canvas) ---------- */
+:root[data-pdf-tint="true"] .page-holder {
+  background: var(--pdf-paper-bg, #c7edcc);
+  isolation: isolate;
+}
+:root[data-pdf-tint="true"] .page-canvas canvas {
+  mix-blend-mode: multiply;
+}
+:root[data-pdf-tint="true"][data-pdf-paper="green"][data-theme="light"] { --reader-bg: #b4d8b9; }
+:root[data-pdf-tint="true"][data-pdf-paper="sage"][data-theme="light"] { --reader-bg: #d1e2ce; }
+:root[data-pdf-tint="true"][data-pdf-paper="sepia"][data-theme="light"] { --reader-bg: #e5d8be; }
+
+.pdf-paper-btn {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 4px 8px; border-radius: 999px; border: 1px solid var(--line);
+  background: var(--panel); color: var(--ink); font-size: 11.5px; white-space: nowrap;
+}
+.pdf-paper-btn:hover { border-color: var(--accent-line); }
+.pdf-paper-btn.on { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.pdf-paper-dot {
+  width: 11px; height: 11px; border-radius: 50%; flex: 0 0 11px;
+  border: 1px solid rgba(20, 22, 24, 0.22); display: inline-block;
+}
+.pdf-paper-menu { width: 224px; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+.pdf-paper-menu-title { font-size: 12px; font-weight: 600; color: var(--ink); }
+.pdf-paper-swatches { display: flex; flex-wrap: wrap; gap: 6px; }
+.pdf-paper-swatch {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 9px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--panel); color: var(--ink); font-size: 12px; cursor: pointer;
+}
+.pdf-paper-swatch:hover { border-color: var(--accent-line); }
+.pdf-paper-swatch.on { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.pdf-paper-swatch-dot {
+  width: 14px; height: 14px; border-radius: 50%; flex: 0 0 14px;
+  border: 1px solid rgba(20, 22, 24, 0.22); display: inline-block;
+}
+.pdf-paper-custom {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding-top: 6px; border-top: 1px dashed var(--line); font-size: 12px; color: var(--ink);
+}
+.pdf-paper-custom input[type="color"] {
+  width: 30px; height: 24px; padding: 0; border: 1px solid var(--line);
+  border-radius: 6px; background: transparent; cursor: pointer;
+}
+.pdf-paper-note { margin: 0; font-size: 11px; line-height: 1.5; color: var(--muted); }

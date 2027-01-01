@@ -134,14 +134,27 @@ jobs:
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
+      - name: Upload optional BabelDOC addon ZIP
+        id: upload-babeldoc
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Moonlight-BabelDOC-addon-${{ github.run_number }}
+          path: |
+            release/Moonlight-BabelDOC-*-windows-x64.zip
+            release/Moonlight-BabelDOC-*-windows-x64.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
       - name: Download instructions
         env:
           ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+          BABELDOC_ARTIFACT_URL: ${{ steps.upload-babeldoc.outputs.artifact-url }}
         run: |
           @"
           ## Windows x64 便携版
-          [下载本次构建的 Windows 便携 ZIP]($env:ARTIFACT_URL)
+          [下载本次构建的 Windows 便携 ZIP]($env:ARTIFACT_URL)（主包 `Moonlight-windows-portable`：轻量便携版，含阅读、批注、划词翻译、AI 问答、参考文献、多站点导入、云同步、离线 OCR）
+          [下载可选 BabelDOC 扩展包]($env:BABELDOC_ARTIFACT_URL)（`Moonlight-BabelDOC-addon`：仅离线全文排版翻译需要）
           解压后运行 `Moonlight-win32-x64/moonlight.exe`，请保留整个目录。
-          包内包含 Electron、PDF 阅读器、OCR、Windows Rust 核心、rclone、官方 Codex App Server 和 BabelDOC 运行时。
+          如需离线全文排版翻译，请下载可选扩展包，并将里面的 `babeldoc` 文件夹解压到 `Moonlight-win32-x64/` 根目录即可自动识别。
           使用全文 PDF 翻译前请在设置中配置模型。
           "@ >> $env:GITHUB_STEP_SUMMARY

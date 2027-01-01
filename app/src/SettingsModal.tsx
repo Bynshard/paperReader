@@ -8,7 +8,7 @@ import DuplicateFinder from "./DuplicateFinder";
 import LanPairing from "./LanPairing";
 import TranslationSettings from "./TranslationSettings";
 import BrowserConnectorSettings from "./BrowserConnectorSettings";
-import { THEME_CYCLE, THEME_MODE_HINTS, THEME_MODE_LABELS, useTheme } from "./theme";
+import { PDF_PAPER_ORDER, PDF_PAPER_PRESETS, THEME_CYCLE, THEME_MODE_HINTS, THEME_MODE_LABELS, useTheme } from "./theme";
 import { api } from "./api";
 import { useConfirm } from "./ConfirmDialog";
 import type { AppInfo, Paper, ProviderPreset } from "./types";
@@ -75,6 +75,53 @@ export default function SettingsModal({ info, onClose, onChanged, onOpenPaper, i
   const tab = desktopActions ? desktopTab : "general";
   const [dirty, setDirty] = useState(false);
   const [childBusy, setChildBusy] = useState(false);
+  const [academicStatus, setAcademicStatus] = useState<{ openalex_configured: boolean; semanticscholar_configured: boolean } | null>(null);
+  const [openalexKey, setOpenalexKey] = useState("");
+  const [semanticscholarKey, setSemanticscholarKey] = useState("");
+  const [academicBusy, setAcademicBusy] = useState(false);
+  const [academicNotice, setAcademicNotice] = useState("");
+  const loadAcademicStatus = useCallback(() => {
+    api.academicAction("status").then((status) => setAcademicStatus(status)).catch(() => undefined);
+  }, []);
+  useEffect(() => {
+    if (tab === "general") loadAcademicStatus();
+  }, [tab, loadAcademicStatus]);
+  const saveAcademic = async () => {
+    if (academicBusy) return;
+    setAcademicBusy(true);
+    setAcademicNotice("");
+    try {
+      const input: Record<string, string> = {};
+      if (openalexKey.trim()) input.openalex_api_key = openalexKey.trim();
+      if (semanticscholarKey.trim()) input.semanticscholar_api_key = semanticscholarKey.trim();
+      const status = await api.academicAction("save", input);
+      setAcademicStatus(status);
+      setOpenalexKey("");
+      setSemanticscholarKey("");
+      setAcademicNotice("已保存学术检索 API 设置");
+    } catch (error) {
+      setAcademicNotice(error instanceof Error && error.message ? error.message : "保存失败");
+    } finally {
+      setAcademicBusy(false);
+    }
+  };
+  const clearAcademic = async (provider: "openalex" | "semanticscholar") => {
+    if (academicBusy) return;
+    setAcademicBusy(true);
+    setAcademicNotice("");
+    try {
+      const input = provider === "openalex" ? { clear_openalex: true } : { clear_semanticscholar: true };
+      const status = await api.academicAction("save", input);
+      setAcademicStatus(status);
+      if (provider === "openalex") setOpenalexKey("");
+      else setSemanticscholarKey("");
+      setAcademicNotice(provider === "openalex" ? "已清除 OpenAlex API Key" : "已清除 Semantic Scholar API Key");
+    } catch (error) {
+      setAcademicNotice(error instanceof Error && error.message ? error.message : "清除失败");
+    } finally {
+      setAcademicBusy(false);
+    }
+  };
   const lastInitialTab = useRef<TabKey | undefined>(initialTab);
   const [duplicates, setDuplicates] = useState(false);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
@@ -174,8 +221,64 @@ export default function SettingsModal({ info, onClose, onChanged, onOpenPaper, i
                     <input type="checkbox" aria-label="PDF 夜间反色" checked={theme.pdfNight} onChange={(event) => theme.setPdfNight(event.target.checked)} />
                     <span>PDF 夜间柔光反色（深色主题下仅反转纸面，保留高亮颜色）</span>
                   </label>
+                  <div style={{ marginTop: 12 }}>
+                    <p className="small" style={{ margin: "0 0 6px", fontWeight: 600 }}>PDF 护眼纸面底色</p>
+                    <div className="pdf-paper-swatches" role="group" aria-label="PDF 护眼纸面底色">
+                      {PDF_PAPER_ORDER.map((mode) => {
+                        const preset = PDF_PAPER_PRESETS[mode];
+                        const active = theme.pdfPaper === mode;
+                        return <button key={mode} type="button" className={`pdf-paper-swatch${active ? " on" : ""}`}
+                          aria-pressed={active} title={preset.hint} onClick={() => theme.setPdfPaper(mode)}>
+                          <span className="pdf-paper-swatch-dot" style={{ background: preset.color }} aria-hidden="true" />
+                          <span>{preset.label}</span>
+                        </button>;
+                      })}
+                      <label className={`pdf-paper-swatch${theme.pdfPaper === "custom" ? " on" : ""}`} title={PDF_PAPER_PRESETS.custom.hint} style={{ flexDirection: "row", margin: 0 }}>
+                        <input type="color" aria-label="自定义 PDF 护眼背景色" value={theme.pdfPaperColor}
+                          onChange={(event) => theme.setPdfPaperColor(event.target.value)}
+                          style={{ width: 18, height: 18, padding: 0, border: 0, background: "transparent", cursor: "pointer" }} />
+                        <span>自定义 {theme.pdfPaperColor.toUpperCase()}</span>
+                      </label>
+                    </div>
+                    <p className="pdf-paper-note" style={{ marginTop: 6 }}>
+                      {theme.effectivePdfNight
+                        ? "深色夜间反色开启时优先使用反色渲染；关闭后即可应用护眼纸色。"
+                        : "通过正片叠底直接为 PDF 纸面着色（含留白与扫描页），保留彩图与批注原色。"}
+                    </p>
+                  </div>
+                </section>
+                <section className="settings-section" aria-label="学术检索与引用量 API">
+                  <h3>学术检索与引用量 API（可选）</h3>
+                  <div className="pill-list" role="group" aria-label="学术检索 API 状态">
+                    <span className={`pill${academicStatus?.openalex_configured ? " on" : ""}`}>
+                      OpenAlex {academicStatus?.openalex_configured ? "已配置" : "未配置"}
+                    </span>
+                    <span className={`pill${academicStatus?.semanticscholar_configured ? " on" : ""}`}>
+                      Semantic Scholar {academicStatus?.semanticscholar_configured ? "已配置" : "未配置"}
+                    </span>
+                  </div>
+                  <label className="field">OpenAlex API Key
+                    <input type="password" autoComplete="off" aria-label="OpenAlex API Key" value={openalexKey}
+                      placeholder="留空则保持现有 Key 不变" onChange={(event) => setOpenalexKey(event.target.value)} disabled={academicBusy} />
+                  </label>
+                  <label className="field">Semantic Scholar API Key
+                    <input type="password" autoComplete="off" aria-label="Semantic Scholar API Key" value={semanticscholarKey}
+                      placeholder="留空则保持现有 Key 不变" onChange={(event) => setSemanticscholarKey(event.target.value)} disabled={academicBusy} />
+                  </label>
+                  <p className="muted small">填入免费 OpenAlex API Key 可解锁按标题检索并显著提高会议论文引用量命中率。</p>
+                  <div className="row-actions">
+                    <button className="btn tiny" type="button" disabled={academicBusy} onClick={() => void saveAcademic()}>保存学术 API Key</button>
+                    <button className="btn tiny" type="button" disabled={academicBusy} onClick={() => void clearAcademic("openalex")}>清除 OpenAlex Key</button>
+                    <button className="btn tiny" type="button" disabled={academicBusy} onClick={() => void clearAcademic("semanticscholar")}>清除 Semantic Scholar Key</button>
+                    {academicNotice && <span className="small" role="status">{academicNotice}</span>}
+                  </div>
                 </section>
                 {desktopActions ? <><section className="settings-section">
+                  <div className="row-actions">
+                    <button className="btn tiny" type="button" onClick={() => void switchTab("backup")}>导出 / 导入全部配置 →</button>
+                  </div>
+                </section>
+                <section className="settings-section">
                   <h3>论文库维护</h3>
                   <p className="muted small">检查同一篇论文的重复下载（按 DOI、arXiv ID 与归一化标题）。</p>
                   <div><button className="btn" onClick={() => setDuplicates(true)}><CopyCheck size={14} />查找重复论文</button></div>
@@ -199,7 +302,7 @@ export default function SettingsModal({ info, onClose, onChanged, onOpenPaper, i
             {tab === "translation" && <TranslationSettings onChanged={refreshInfo} onDirtyChange={handleDirtyChange} onBusyChange={handleBusyChange} />}
             {tab === "ai" && <AiSettings onConfigure={() => void switchTab("translation")} />}
             {tab === "cloud" && <CloudSync onChanged={onChanged} onDirtyChange={handleDirtyChange} onBusyChange={handleBusyChange} />}
-            {tab === "backup" && <BackupSettings onBusyChange={handleBusyChange} />}
+            {tab === "backup" && <BackupSettings onBusyChange={handleBusyChange} onChanged={refreshInfo} />}
             {tab === "tablet" && <LanPairing onDirtyChange={handleDirtyChange} onBusyChange={handleBusyChange} />}
           </div>
         </div>

@@ -92,6 +92,36 @@ describe('reader regression',()=>{
     expect(within(panel).getByRole('link', { name: 'Semantic Scholar' })).toBeTruthy();
   });
 
+  it('renders large citation counts with separators and an OpenAlex source link', async () => {
+    mocks.resolveReference.mockResolvedValueOnce({title:'Highly cited paper',authors:'A. Author',year:'2024',venue:'Nature',abstract:'We present a method that improves throughput and reduces memory use.',citation_count:13599,citation_source:'OpenAlex',citation_url:'https://openalex.org/W4387321091'});
+    mount();
+    await screen.findByText('select source');
+    const pane = panes.current.sourceApi;
+    pane.extractReferences = vi.fn().mockResolvedValue([{ id: 'r6', number: '6', text: 'A highly cited paper', page: 8, x: 60, y: 230, destinations: [] }]);
+    await act(async () => { await panes.current.source.onTextReference({ kind: 'citation', label: '[6]', number: '6', queries: ['[6]'], text: '[6]', index: 0, length: 3 }); });
+    const panel = await screen.findByRole('region', { name: '参考文献' });
+    await waitFor(() => expect(mocks.resolveReference).toHaveBeenCalled());
+    const badge = await within(panel).findByText('引用量 13,599 · OpenAlex');
+    expect(badge.className).toContain('bibliography-citation-badge');
+    const link = within(panel).getByRole('link', { name: '查看引用数据' });
+    expect((link as HTMLAnchorElement).href).toBe('https://openalex.org/W4387321091');
+  });
+
+  it('shows a muted badge and quick Google Scholar link when citation count is missing', async () => {
+    mocks.resolveReference.mockResolvedValueOnce({title:'Uncounted paper',authors:'A. Author',year:'2024',venue:'NeurIPS',abstract:'We present a method that improves throughput and reduces memory use.',citation_count:null,citation_source:null,citation_url:null});
+    mount();
+    await screen.findByText('select source');
+    const pane = panes.current.sourceApi;
+    pane.extractReferences = vi.fn().mockResolvedValue([{ id: 'r7', number: '7', text: 'An uncounted paper', page: 8, x: 60, y: 230, destinations: [] }]);
+    await act(async () => { await panes.current.source.onTextReference({ kind: 'citation', label: '[7]', number: '7', queries: ['[7]'], text: '[7]', index: 0, length: 3 }); });
+    const panel = await screen.findByRole('region', { name: '参考文献' });
+    await waitFor(() => expect(mocks.resolveReference).toHaveBeenCalled());
+    const badge = await within(panel).findByText('引用量暂未收录');
+    expect(badge.className).toContain('muted');
+    const link = within(panel).getByRole('link', { name: '去 Google Scholar 查看' });
+    expect((link as HTMLAnchorElement).href).toContain('scholar.google.com/scholar?q=');
+  });
+
   it('matches author–year citations to an unnumbered bibliography row without moving the main PDF', async () => {
     mount();
     await screen.findByText('select source');
@@ -1641,6 +1671,113 @@ describe('repository review fixes: reader / notes / tablet',()=>{
     expect(screen.getByText('总结本页')).toBeTruthy();
   });
 
+  it('keeps 选段翻译 available after opening a citation and restores it from its tab or close button', async () => {
+    mount();
+    await screen.findByText('select source');
+    const pane = panes.current.sourceApi;
+    pane.extractReferences = vi.fn().mockResolvedValue([
+      { id: 'r12', number: '12', text: 'The cited paper', page: 8, x: 60, y: 230, destinations: ['cite.12'] },
+    ]);
+    fireEvent.click(screen.getByText('select source'));
+    fireEvent.click(screen.getByTitle(/在侧栏翻译选段/));
+    expect(await screen.findByRole('region', { name: '选段翻译' })).toBeTruthy();
+    await screen.findByText('译文内容');
+    expect(mocks.translateText).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await panes.current.source.onTextReference({ kind: 'citation', label: '[12]', number: '12', queries: ['[12]'], text: '[12]', index: 0, length: 4 });
+    });
+    const panel = await screen.findByRole('region', { name: '参考文献' });
+    expect(within(panel).getByText('The cited paper')).toBeTruthy();
+    expect(screen.queryByRole('region', { name: '选段翻译' })).toBeNull();
+    const tabs = document.querySelector('.side-tabs') as HTMLElement;
+    const translationTab = within(tabs).getByRole('button', { name: /选段翻译/ });
+
+    fireEvent.click(translationTab);
+    const restored = await screen.findByRole('region', { name: '选段翻译' });
+    expect(within(restored).getByText('selected words')).toBeTruthy();
+    expect(within(restored).getByText('译文内容')).toBeTruthy();
+    expect(mocks.translateText).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(within(document.querySelector('.side-tabs') as HTMLElement).getByRole('button', { name: /参考文献/ }));
+    await screen.findByRole('region', { name: '参考文献' });
+    fireEvent.click(screen.getByRole('button', { name: '关闭参考文献' }));
+    const restoredAgain = await screen.findByRole('region', { name: '选段翻译' });
+    expect(within(restoredAgain).getByText('selected words')).toBeTruthy();
+    expect(within(restoredAgain).getByText('译文内容')).toBeTruthy();
+    expect(mocks.translateText).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves 选段翻译 across tab switches and clears it from its own close and clear controls', async () => {
+    mount();
+    await screen.findByText('select source');
+    fireEvent.click(screen.getByText('select source'));
+    fireEvent.click(screen.getByTitle(/在侧栏翻译选段/));
+    expect(await screen.findByRole('region', { name: '选段翻译' })).toBeTruthy();
+    await screen.findByText('译文内容');
+    const tabs = () => document.querySelector('.side-tabs') as HTMLElement;
+
+    fireEvent.click(within(tabs()).getByText('笔记'));
+    await waitFor(() => expect(screen.queryByRole('region', { name: '选段翻译' })).toBeNull());
+    expect(screen.getByLabelText('整篇阅读笔记')).toBeTruthy();
+    expect(within(tabs()).getByRole('button', { name: /选段翻译/ })).toBeTruthy();
+
+    fireEvent.click(within(tabs()).getByRole('button', { name: /选段翻译/ }));
+    const restored = await screen.findByRole('region', { name: '选段翻译' });
+    expect(within(restored).getByText('selected words')).toBeTruthy();
+    expect(within(restored).getByText('译文内容')).toBeTruthy();
+    expect(mocks.translateText).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(within(tabs()).getByText('阅读助手'));
+    await waitFor(() => expect(screen.queryByRole('region', { name: '选段翻译' })).toBeNull());
+    expect(screen.getByText('总结本页')).toBeTruthy();
+    expect(within(tabs()).getByRole('button', { name: /选段翻译/ })).toBeTruthy();
+    fireEvent.click(within(tabs()).getByRole('button', { name: /选段翻译/ }));
+    expect(await screen.findByRole('region', { name: '选段翻译' })).toBeTruthy();
+
+    fireEvent.click(screen.getByLabelText('清空译文'));
+    await waitFor(() => expect(screen.queryByRole('region', { name: '选段翻译' })).toBeNull());
+    expect(within(tabs()).queryByRole('button', { name: /选段翻译/ })).toBeNull();
+    expect(screen.getByText('总结本页')).toBeTruthy();
+
+    fireEvent.click(screen.getByText('select source'));
+    fireEvent.click(screen.getByTitle(/在侧栏翻译选段/));
+    expect(await screen.findByRole('region', { name: '选段翻译' })).toBeTruthy();
+    fireEvent.click(screen.getByLabelText('关闭选段翻译'));
+    await waitFor(() => expect(screen.queryByRole('region', { name: '选段翻译' })).toBeNull());
+    expect(within(tabs()).queryByRole('button', { name: /选段翻译/ })).toBeNull();
+    expect(screen.getByText('总结本页')).toBeTruthy();
+  });
+
+  it('keeps a completed background 选段翻译 when selecting new text while parked on 参考文献', async () => {
+    mount();
+    await screen.findByText('select source');
+    const pane = panes.current.sourceApi;
+    pane.extractReferences = vi.fn().mockResolvedValue([
+      { id: 'r12', number: '12', text: 'The cited paper', page: 8, x: 60, y: 230, destinations: [] },
+    ]);
+    fireEvent.click(screen.getByText('select source'));
+    fireEvent.click(screen.getByTitle(/在侧栏翻译选段/));
+    expect(await screen.findByRole('region', { name: '选段翻译' })).toBeTruthy();
+    await screen.findByText('译文内容');
+
+    await act(async () => {
+      await panes.current.source.onTextReference({ kind: 'citation', label: '[12]', number: '12', queries: ['[12]'], text: '[12]', index: 0, length: 4 });
+    });
+    await screen.findByRole('region', { name: '参考文献' });
+
+    act(() => {
+      panes.current.source.onSelect({ page: 4, rects: [{ x: .2, y: .2, w: .1, h: .1 }], quote: 'another passage', side: 'source' });
+    });
+    const tabs = document.querySelector('.side-tabs') as HTMLElement;
+    fireEvent.click(within(tabs).getByRole('button', { name: /选段翻译/ }));
+    const restored = await screen.findByRole('region', { name: '选段翻译' });
+    expect(within(restored).getByText('selected words')).toBeTruthy();
+    expect(within(restored).getByText('译文内容')).toBeTruthy();
+    expect(within(restored).queryByText('another passage')).toBeNull();
+    expect(mocks.translateText).toHaveBeenCalledTimes(1);
+  });
+
   it('clamps jumpTo targets to the valid source page range', async () => {
     mount();
     await screen.findByText('select source');
@@ -1670,5 +1807,47 @@ describe('repository review fixes: reader / notes / tablet',()=>{
     await act(async()=>{resolveFirst({text:'旧译文'});resolveSecond({text:'新译文'});await Promise.resolve();});
     expect(await screen.findByText('新译文')).toBeTruthy();
     expect(screen.queryByText('旧译文')).toBeNull();
+  });
+
+  it('resizes, keyboard-adjusts, persists and resets the 选段翻译 source/translation splitter',async()=>{
+    localStorage.removeItem('moonlight-selection-translation-split');
+    mount();
+    fireEvent.click(await screen.findByText('select source'));
+    fireEvent.click(screen.getByRole('button',{name:'在侧栏翻译选段'}));
+    await screen.findByRole('region',{name:'选段翻译'});
+    const panesEl=document.querySelector('.selection-translation-panes') as HTMLElement;
+    const topEl=document.querySelector('.selection-translation-top') as HTMLElement;
+    const splitter=screen.getByRole('separator',{name:'拖动调整原文与译文高度'});
+    Object.defineProperty(panesEl,'getBoundingClientRect',{value:()=>({left:0,top:100,right:360,bottom:600,width:360,height:500}),configurable:true});
+
+    fireEvent.pointerDown(splitter,{clientY:250});
+    act(()=>{window.dispatchEvent(new MouseEvent('pointermove',{clientY:350,bubbles:true}));});
+    act(()=>{window.dispatchEvent(new MouseEvent('pointerup',{clientY:350,bubbles:true}));});
+    expect(topEl.style.flex).toBe('0 0 50%');
+    expect(Number(localStorage.getItem('moonlight-selection-translation-split'))).toBeCloseTo(0.5,2);
+
+    fireEvent.keyDown(splitter,{key:'ArrowDown'});
+    expect(Number(localStorage.getItem('moonlight-selection-translation-split'))).toBeCloseTo(0.55,2);
+
+    fireEvent.doubleClick(splitter);
+    expect(topEl.style.flex).toBe('');
+    expect(localStorage.getItem('moonlight-selection-translation-split')).toBeNull();
+  });
+
+  it('applies Zotero-style eye-care green PDF paper tint from the reader header menu',async()=>{
+    localStorage.removeItem('moonlight-pdf-paper');
+    localStorage.removeItem('moonlight-theme-mode');
+    mount();
+    await screen.findByText('select source');
+    fireEvent.click(screen.getByRole('button',{name:'护眼纸色'}));
+    const menu=within(await screen.findByRole('dialog',{name:'护眼纸面底色'}));
+    fireEvent.click(menu.getByRole('button',{name:'豆沙绿'}));
+    expect(document.documentElement.dataset.pdfTint).toBe('true');
+    expect(document.documentElement.dataset.pdfPaper).toBe('green');
+    expect(document.documentElement.style.getPropertyValue('--pdf-paper-bg')).toBe('#c7edcc');
+    expect(localStorage.getItem('moonlight-pdf-paper')).toBe('green');
+    // Reset cleanly so subsequent tests don't inherit tint state.
+    fireEvent.click(menu.getByRole('button',{name:'原始白底'}));
+    expect(document.documentElement.dataset.pdfTint).toBe('false');
   });
 });
