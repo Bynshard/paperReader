@@ -665,6 +665,17 @@ fn semantic_search_url(title: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
+fn semantic_work_url(kind: &str, identifier: &str) -> Result<String> {
+    let mut url = reqwest::Url::parse("https://api.semanticscholar.org/graph/v1/paper/")?;
+    url.path_segments_mut()
+        .map_err(|_| anyhow!("Semantic Scholar URL 无效"))?
+        .pop_if_empty()
+        .push(&format!("{kind}:{identifier}"));
+    url.query_pairs_mut()
+        .append_pair("fields", "title,abstract,authors,year,venue,externalIds,citationCount,url");
+    Ok(url.to_string())
+}
+
 pub(crate) fn arxiv_title_search_url(title: &str) -> Result<String> {
     let normalized = normalize_title(title);
     Ok(format!("https://export.arxiv.org/api/query?search_query=ti:\"{normalized}\"&max_results=5"))
@@ -712,11 +723,25 @@ fn parse_semantic_search(value: &Value, wanted_title: &str) -> Result<StandardMe
     })
 }
 
-fn parse_openalex_search(value: &Value, wanted_title: &str) -> Result<StandardMeta> {
-    let wanted = normalize_title(wanted_title);
-    let item = value["results"].as_array()
-        .and_then(|items| items.iter().find(|item| normalize_title(item["title"].as_str().unwrap_or("")) == wanted))
-        .ok_or_else(|| anyhow!("OpenAlex 未找到与该标题完全一致的条目"))?;
+fn parse_openalex_work(item: &Value, expected_doi: Option<&str>, expected_arxiv: Option<&str>) -> Result<StandardMeta> {
+    let item_doi = item["doi"].as_str().map(crate::citations::doi);
+    let ids_doi = item["ids"]["doi"].as_str().map(crate::citations::doi);
+    let item_arxiv = item["ids"]["arxiv"].as_str().map(crate::citations::arxiv);
+    let same_doi = |wanted: &str| item_doi.as_deref() == Some(wanted) || ids_doi.as_deref() == Some(wanted);
+    if let Some(expected) = expected_doi {
+        let expected = crate::citations::doi(expected);
+        let same_arxiv = expected.starts_with("10.48550/arxiv.")
+            && arxiv_from_doi(&expected).is_some_and(|derived| item_arxiv.as_deref() == Some(derived.as_str()));
+        ensure!(same_doi(&expected) || same_arxiv, "OpenAlex 返回的论文标识不一致");
+    }
+    if let Some(expected) = expected_arxiv {
+        let expected = crate::citations::arxiv(expected);
+        let same_arxiv = item_arxiv.as_deref() == Some(expected.as_str());
+        ensure!(
+            same_arxiv || same_doi(&crate::citations::arxiv_doi(&expected)),
+            "OpenAlex 返回的论文标识不一致"
+        );
+    }
     let title = item["title"].as_str().map(one_line).filter(|text| !text.is_empty())
         .ok_or_else(|| anyhow!("OpenAlex 未返回标题"))?;
     let authors = item["authorships"].as_array()
@@ -725,8 +750,9 @@ fn parse_openalex_search(value: &Value, wanted_title: &str) -> Result<StandardMe
         .filter(|text| !text.is_empty());
     let year = item["publication_year"].as_i64().map(|value| value.to_string());
     let venue = item["primary_location"]["source"]["display_name"].as_str().map(one_line).filter(|text| !text.is_empty());
-    let doi = item["doi"].as_str().map(crate::citations::doi).filter(|value| valid_doi(value));
-    let arxiv = item["ids"]["arxiv"].as_str().map(crate::citations::arxiv).filter(|value| valid_arxiv(value));
+    let doi = item_doi.filter(|value| valid_doi(value))
+        .or_else(|| ids_doi.filter(|value| valid_doi(value)));
+    let arxiv = item_arxiv.filter(|value| valid_arxiv(value));
     let abstract_text = crate::citations::decode_openalex_abstract(&item["abstract_inverted_index"]);
     let citation_count = item["cited_by_count"].as_i64().filter(|count| *count >= 0);
     Ok(StandardMeta {
@@ -739,8 +765,57 @@ fn parse_openalex_search(value: &Value, wanted_title: &str) -> Result<StandardMe
         doi,
         arxiv,
         citation_count,
-        citation_source: citation_count.map(|_| "OpenAlex".to_string()),
+        citation_source: Some("OpenAlex".into()),
         citation_url: item["id"].as_str().filter(|url| url.starts_with("https://openalex.org/")).map(str::to_string),
+    })
+}
+
+fn parse_openalex_search(value: &Value, wanted_title: &str) -> Result<StandardMeta> {
+    let wanted = normalize_title(wanted_title);
+    let item = value["results"].as_array()
+        .and_then(|items| items.iter().find(|item| normalize_title(item["title"].as_str().unwrap_or("")) == wanted))
+        .ok_or_else(|| anyhow!("OpenAlex 未找到与该标题完全一致的条目"))?;
+    parse_openalex_work(item, None, None)
+}
+
+fn parse_semantic_work(item: &Value, kind: &str, identifier: &str) -> Result<StandardMeta> {
+    let external_doi = item["externalIds"]["DOI"].as_str().map(crate::citations::doi);
+    let external_arxiv = item["externalIds"]["ArXiv"].as_str().map(crate::citations::arxiv);
+    match kind {
+        "DOI" => {
+            let expected = crate::citations::doi(identifier);
+            ensure!(external_doi.as_deref() == Some(expected.as_str()), "Semantic Scholar 返回的论文标识不一致");
+        }
+        "ARXIV" => {
+            let expected = crate::citations::arxiv(identifier);
+            ensure!(external_arxiv.as_deref() == Some(expected.as_str()), "Semantic Scholar 返回的论文标识不一致");
+        }
+        _ => return Err(anyhow!("不支持的 Semantic Scholar 标识类型")),
+    }
+    let title = item["title"].as_str().map(one_line).filter(|text| !text.is_empty())
+        .ok_or_else(|| anyhow!("Semantic Scholar 未返回标题"))?;
+    let authors = item["authors"].as_array()
+        .map(|items| items.iter().filter_map(|author| author["name"].as_str())
+            .map(str::trim).filter(|name| !name.is_empty()).collect::<Vec<_>>().join(", "))
+        .filter(|text| !text.is_empty());
+    let year = item["year"].as_i64().map(|value| value.to_string());
+    let venue = item["venue"].as_str().map(one_line).filter(|text| !text.is_empty());
+    let abstract_text = item["abstract"].as_str().map(one_line).filter(|text| !text.is_empty());
+    let doi = external_doi.filter(|value| valid_doi(value));
+    let arxiv = external_arxiv.filter(|value| valid_arxiv(value));
+    let citation_count = item["citationCount"].as_i64().filter(|count| *count >= 0);
+    Ok(StandardMeta {
+        source: "Semantic Scholar".into(),
+        title: Some(title),
+        authors,
+        year,
+        venue,
+        abstract_text,
+        doi,
+        arxiv,
+        citation_count,
+        citation_source: Some("Semantic Scholar".into()),
+        citation_url: item["url"].as_str().filter(|url| url.starts_with("https://www.semanticscholar.org/")).map(str::to_string),
     })
 }
 
@@ -897,6 +972,25 @@ fn lookup(fetch: &impl Fn(&str) -> Result<String>, doi_id: Option<&str>, arxiv_i
             Ok(meta) => return Ok(meta),
             Err(error) => failures.push(format!("arXiv：{error}")),
         }
+        let openalex_doi = crate::citations::arxiv_doi(identifier);
+        match crate::citations::openalex_work_full_url(&openalex_doi)
+            .and_then(|url| fetch(&url))
+            .and_then(|body| {
+                let value: Value = serde_json::from_str(&body)?;
+                parse_openalex_work(&value, None, Some(identifier))
+            }) {
+            Ok(meta) => return Ok(meta),
+            Err(error) => failures.push(format!("OpenAlex：{error}")),
+        }
+        match semantic_work_url("ARXIV", identifier)
+            .and_then(|url| fetch(&url))
+            .and_then(|body| {
+                let value: Value = serde_json::from_str(&body)?;
+                parse_semantic_work(&value, "ARXIV", identifier)
+            }) {
+            Ok(meta) => return Ok(meta),
+            Err(error) => failures.push(format!("Semantic Scholar：{error}")),
+        }
     }
     if let Some(identifier) = doi_id {
         let attempt = fetch(&crossref_work_url(identifier)?).and_then(|body| {
@@ -907,11 +1001,30 @@ fn lookup(fetch: &impl Fn(&str) -> Result<String>, doi_id: Option<&str>, arxiv_i
             Ok(meta) => return Ok(meta),
             Err(error) => failures.push(format!("Crossref：{error}")),
         }
-        if let Some(derived) = arxiv_from_doi(identifier) {
+        let derived_arxiv = arxiv_from_doi(identifier);
+        match crate::citations::openalex_work_full_url(identifier)
+            .and_then(|url| fetch(&url))
+            .and_then(|body| {
+                let value: Value = serde_json::from_str(&body)?;
+                parse_openalex_work(&value, Some(identifier), derived_arxiv.as_deref())
+            }) {
+            Ok(meta) => return Ok(meta),
+            Err(error) => failures.push(format!("OpenAlex：{error}")),
+        }
+        if let Some(derived) = derived_arxiv {
             match fetch(&arxiv_url(&derived)?).and_then(|xml| parse_arxiv_atom(&xml, &derived)) {
                 Ok(meta) => return Ok(meta),
                 Err(error) => failures.push(format!("arXiv：{error}")),
             }
+        }
+        match semantic_work_url("DOI", identifier)
+            .and_then(|url| fetch(&url))
+            .and_then(|body| {
+                let value: Value = serde_json::from_str(&body)?;
+                parse_semantic_work(&value, "DOI", identifier)
+            }) {
+            Ok(meta) => return Ok(meta),
+            Err(error) => failures.push(format!("Semantic Scholar：{error}")),
         }
     }
     // No identifier (or both registries missed): only an exact title match is
@@ -1614,6 +1727,138 @@ mod tests {
         assert_eq!(resolved["citation_url"], "https://openalex.org/W9876543210");
         let stored: Option<i64> = lib.conn().query_row("SELECT citation_count FROM papers WHERE id='p'", [], |row| row.get(0)).unwrap();
         assert!(stored.is_none());
+        drop(lib);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolve_reference_arxiv_timeout_falls_back_to_openalex() {
+        let root = std::env::temp_dir().join(format!("moonlight-arxiv-fallback-{}", uuid::Uuid::new_v4()));
+        let lib = Library::new(&root).unwrap();
+        let full_requested = std::cell::Cell::new(false);
+        let fetch = |url: &str| -> Result<String> {
+            if url.starts_with("https://export.arxiv.org/api/query") {
+                Err(anyhow!("请求超时（测试注入）"))
+            } else if url.starts_with("https://api.openalex.org/works/") {
+                if url.contains("abstract_inverted_index") {
+                    assert_eq!(
+                        url,
+                        "https://api.openalex.org/works/https://doi.org/10.48550/arxiv.2501.17116?select=id,doi,title,cited_by_count,ids,publication_year,abstract_inverted_index,primary_location,authorships",
+                        "{url}"
+                    );
+                    full_requested.set(true);
+                } else {
+                    assert_eq!(
+                        url,
+                        "https://api.openalex.org/works/https://doi.org/10.48550/arxiv.2501.17116?select=id,doi,title,cited_by_count,ids",
+                        "{url}"
+                    );
+                }
+                Ok(json!({
+                    "id": "https://openalex.org/W250117116",
+                    "doi": "https://doi.org/10.48550/arxiv.2501.17116",
+                    "title": "Resilient Metadata Fallbacks for Scholarly Papers",
+                    "publication_year": 2025,
+                    "cited_by_count": 37,
+                    "ids": {
+                        "doi": "https://doi.org/10.48550/arxiv.2501.17116",
+                        "arxiv": "https://arxiv.org/abs/2501.17116"
+                    },
+                    "abstract_inverted_index": {
+                        "We": [0], "study": [1], "resilient": [2], "fallbacks": [3]
+                    },
+                    "primary_location": {"source": {"display_name": "arXiv"}},
+                    "authorships": [
+                        {"author": {"display_name": "Ada Lovelace"}},
+                        {"author": {"display_name": "Alan Turing"}}
+                    ]
+                }).to_string())
+            } else {
+                Err(anyhow!("unexpected url: {url}"))
+            }
+        };
+        let resolved = resolve_reference_with(&lib, &json!({
+            "text": "arXiv:2501.17116",
+            "title": "Resilient Metadata Fallbacks for Scholarly Papers"
+        }), &fetch).unwrap();
+        assert!(full_requested.get());
+        assert_eq!(resolved["source"], "OpenAlex");
+        assert_eq!(resolved["title"], "Resilient Metadata Fallbacks for Scholarly Papers");
+        assert_eq!(resolved["abstract"], "We study resilient fallbacks");
+        assert_eq!(resolved["authors"], "Ada Lovelace, Alan Turing");
+        assert_eq!(resolved["year"], "2025");
+        assert_eq!(resolved["citation_count"], 37);
+        assert_eq!(resolved["citation_source"], "OpenAlex");
+        drop(lib);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolve_reference_doi_crossref_failure_falls_back_to_openalex_and_rejects_mismatch() {
+        let root = std::env::temp_dir().join(format!("moonlight-doi-fallback-{}", uuid::Uuid::new_v4()));
+        let lib = Library::new(&root).unwrap();
+        let fetch = |url: &str| -> Result<String> {
+            if url.starts_with("https://api.crossref.org/works/") {
+                Err(anyhow!("文献查询失败（HTTP 404），未更新已有数据"))
+            } else if url.starts_with("https://api.openalex.org/works/") {
+                assert!(url.contains("10.1000/abc"), "{url}");
+                if url.contains("abstract_inverted_index") {
+                    assert!(url.contains("select=id,doi,title,cited_by_count,ids,publication_year,abstract_inverted_index,primary_location,authorships"), "{url}");
+                }
+                Ok(json!({
+                    "id": "https://openalex.org/W1000ABC",
+                    "doi": "https://doi.org/10.1000/abc",
+                    "title": "A Study of Throughput & Latency",
+                    "publication_year": 2024,
+                    "cited_by_count": 64,
+                    "ids": {"doi": "https://doi.org/10.1000/abc"},
+                    "abstract_inverted_index": {"We": [0], "study": [1], "throughput": [2]},
+                    "primary_location": {"source": {"display_name": "NeurIPS"}},
+                    "authorships": [
+                        {"author": {"display_name": "Ada Lovelace"}},
+                        {"author": {"display_name": "Alan Turing"}}
+                    ]
+                }).to_string())
+            } else {
+                Err(anyhow!("unexpected url: {url}"))
+            }
+        };
+        let resolved = resolve_reference_with(&lib, &json!({
+            "text": "Metadata fallback test",
+            "doi": "10.1000/abc"
+        }), &fetch).unwrap();
+        assert_eq!(resolved["source"], "OpenAlex");
+        assert_eq!(resolved["title"], "A Study of Throughput & Latency");
+        assert_eq!(resolved["authors"], "Ada Lovelace, Alan Turing");
+        assert_eq!(resolved["year"], "2024");
+        assert_eq!(resolved["venue"], "NeurIPS");
+        assert_eq!(resolved["doi"], "10.1000/abc");
+        assert_eq!(resolved["abstract"], "We study throughput");
+        assert_eq!(resolved["citation_count"], 64);
+        assert_eq!(resolved["citation_source"], "OpenAlex");
+
+        let mismatch = |url: &str| -> Result<String> {
+            if url.starts_with("https://api.crossref.org/works/") {
+                Err(anyhow!("请求超时（测试注入）"))
+            } else if url.starts_with("https://api.openalex.org/works/") {
+                Ok(json!({
+                    "id": "https://openalex.org/W999",
+                    "doi": "https://doi.org/10.1000/other",
+                    "title": "A Different Paper",
+                    "publication_year": 2024,
+                    "cited_by_count": 5,
+                    "ids": {"doi": "https://doi.org/10.1000/other"}
+                }).to_string())
+            } else {
+                Err(anyhow!("unexpected url: {url}"))
+            }
+        };
+        let error = resolve_reference_with(&lib, &json!({
+            "text": "Metadata fallback test",
+            "doi": "10.1000/abc"
+        }), &mismatch).unwrap_err().to_string();
+        assert!(error.contains("OpenAlex 返回的论文标识不一致"), "{error}");
+        assert!(error.contains("标准元数据补全失败"), "{error}");
         drop(lib);
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -40,6 +40,7 @@ type RawLine = {
 type PageData = {
   page: number;
   height: number;
+  width: number;
   lines: RawLine[];
   viewport?: {
     width?: number;
@@ -62,6 +63,7 @@ type RowDraft = {
   number: string;
   page: number;
   pageHeight: number;
+  destinations?: string[];
 };
 
 type ReadLines = (
@@ -70,13 +72,16 @@ type ReadLines = (
 ) => unknown;
 
 const REFERENCES_HEADING = /^(?:(?:[ivxlcdm]+|\d+(?:\.\d+)*)[.)]?\s+)?(?:references|bibliography|works cited|literature cited)\s*:?$/i;
-const BOUNDARY_HEADING = /^(?:appendix|appendices|supplementary|supplemental|supporting information|acknowledg(?:e)?ments?)\b/i;
+const BOUNDARY_HEADING = /^(?:(?:[A-Z]|\d+)(?:\.\d+)*\.?\s+)?(?:artifact\s+)?(?:appendix|appendices|supplementary(?:\s+materials?)?|supplemental(?:\s+materials?)?|supporting\s+information|acknowledg(?:e)?ments?|limitations|ethics\s+statement|broader\s+impact|reproducibility(?:\s+statement)?|neurips\s+paper\s+checklist|checklist)\b/i;
+const APPENDIX_SECTION_HEADING = /^A\s+[A-Z][A-Za-z0-9\s,&:/-]{3,60}$/;
 // PDF text layers often emit the bibliography marker and its first text run as
 // separate items. Accept a marker-only line so the following lines can be
 // accumulated into the same reference row.
-const NUMBERED_START = /^\s*(?:\[(\d{1,4})\]|(\d{1,3})[.)])(?:\s+(.*))?$/;
+const BRACKET_NUMBERED_START = /^\s*\[(\d{1,4})\](?:\s+(.*))?$/;
+const PLAIN_NUMBERED_START = /^\s*(\d{1,3})[.)](?:\s+(.*))?$/;
 const AUTHOR_YEAR_START = /^[A-Z][\p{L}'’\-]+,\s+(?:[A-Z]\.\s*,?\s*)(?:(?:(?:&|and)\s+[A-Z][\p{L}'’\-]+,\s*(?:[A-Z]\.\s*,?\s*)+))?.*?(?:\((?:19|20)\d{2}[a-z]?\)|\b(?:19|20)\d{2}[a-z]?\.)/u;
 const CITATION_DESTINATION = /^(?:cite|citation|ref|reference|bibr|bib)(?:[._:-]|\d|$)/i;
+type NumberedStyle = "bracket" | "plain" | "none";
 
 function asLines(raw: unknown, page: number): RawLine[] {
   const value = Array.isArray(raw)
@@ -132,13 +137,66 @@ function isBoundaryHeading(line: RawLine): boolean {
   return BOUNDARY_HEADING.test(text);
 }
 
-function extractReferenceNumber(line: RawLine): { number: string; text: string } | null {
-  const match = NUMBERED_START.exec(line.text);
+function isAppendixSectionHeading(line: RawLine): boolean {
+  const text = line.text.replace(/\s+/g, " ").trim();
+  if (!APPENDIX_SECTION_HEADING.test(text)) return false;
+  if (/(?:19|20)\d{2}/.test(text)) return false;
+  if (/https?|doi|arxiv/i.test(text)) return false;
+  if (text.endsWith(".")) return false;
+  return true;
+}
+
+function isBoundaryHeadingLine(line: RawLine): boolean {
+  return isBoundaryHeading(line) || isAppendixSectionHeading(line);
+}
+
+function extractReferenceNumber(
+  line: RawLine,
+  style: NumberedStyle,
+): { number: string; text: string } | null {
+  const pattern = style === "bracket"
+    ? BRACKET_NUMBERED_START
+    : style === "plain"
+      ? PLAIN_NUMBERED_START
+      : null;
+  if (!pattern) return null;
+  const match = pattern.exec(line.text);
   if (!match) return null;
-  const number = match[1] ?? match[2] ?? "";
+  const number = match[1] ?? "";
   if (!number) return null;
-  const text = (match[3] ?? "").trim();
+  const text = (match[2] ?? "").trim();
   return { number, text };
+}
+
+function detectNumberedStyle(lines: RawLine[]): NumberedStyle {
+  const bracketNumbers = new Set<string>();
+  for (const line of lines) {
+    const match = BRACKET_NUMBERED_START.exec(line.text);
+    if (!match || !match[1]) continue;
+    bracketNumbers.add(match[1]);
+  }
+  if (bracketNumbers.size >= 2 || (lines.length <= 4 && bracketNumbers.size >= 1)) {
+    return "bracket";
+  }
+
+  const plainEntries: Array<{ num: number; idx: number }> = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!;
+    const match = PLAIN_NUMBERED_START.exec(line.text);
+    if (!match || !match[1]) continue;
+    const num = Number(match[1]);
+    if (!Number.isFinite(num)) continue;
+    const rest = (match[2] ?? "").trim();
+    // Do not treat wrapped page-number-like fragments ("760.") as entries.
+    if (!rest && num > 10) continue;
+    plainEntries.push({ num, idx: index });
+  }
+  const one = plainEntries.find((entry) => entry.num === 1);
+  if (one) {
+    const twoAfterOne = plainEntries.some((entry) => entry.num === 2 && entry.idx > one.idx);
+    if (twoAfterOne || lines.length <= 4) return "plain";
+  }
+  return "none";
 }
 
 function looksLikeAuthorYearStart(line: RawLine): boolean {
@@ -160,7 +218,10 @@ function lineContainsPoint(line: RawLine, x: number, y: number): boolean {
 
 function anchorMatchesLine(anchor: DestinationAnchor, line: RawLine): boolean {
   if (anchor.page !== line.page) return false;
-  return lineContainsPoint(line, anchor.x, anchor.y);
+  const sameColumn = Math.abs(anchor.x - line.x) <= 50
+    || (anchor.x >= line.x - 24 && anchor.x <= line.right + 12);
+  if (!sameColumn) return false;
+  return line.y >= anchor.y - 12 && line.y <= anchor.y + 26;
 }
 
 function distanceToLine(line: RawLine, x: number, y: number): number {
@@ -171,30 +232,210 @@ function distanceToLine(line: RawLine, x: number, y: number): number {
   return Math.hypot(dx, dy);
 }
 
-function sortPageLines(lines: RawLine[]): RawLine[] {
-  if (lines.length < 2) return [...lines];
-  const sortedByX = [...lines].sort((a, b) => a.x - b.x);
-  const xs = [...new Set(sortedByX.map((line) => Math.round(line.x)))]
-    .sort((a, b) => a - b);
-  let split: number | null = null;
-  let bestGap = 0;
-  for (let i = 0; i + 1 < xs.length; i += 1) {
-    const gap = xs[i + 1]! - xs[i]!;
-    if (gap > bestGap) {
-      bestGap = gap;
-      split = (xs[i]! + xs[i + 1]!) / 2;
+const sameVisualLine = (a: RawLine, b: RawLine): boolean => {
+  const minHeight = Math.max(1, Math.min(a.height, b.height));
+  const aMid = (a.y + a.bottom) / 2;
+  const bMid = (b.y + b.bottom) / 2;
+  if (Math.abs(aMid - bMid) <= Math.max(3, minHeight * 0.55)) return true;
+  const overlap = Math.min(a.bottom, b.bottom) - Math.max(a.y, b.y);
+  return overlap >= minHeight * 0.45;
+};
+
+function joinSpanText(current: string, addition: string, gap: number): string {
+  if (!current) return addition;
+  if (!addition) return current;
+  if (/^[.,;:!?)]/.test(addition)) return `${current}${addition}`;
+  if (/[(]$/.test(current)) return `${current}${addition}`;
+  if (gap <= 1.2) {
+    const endsUrl = /https?:\/\/\S*$/.test(current);
+    const wordJoin = /[\p{L}\p{M}\p{N}'’´._~%\-]$/u.test(current)
+      && /^[\p{L}\p{N}]/u.test(addition);
+    if (endsUrl || wordJoin) return `${current}${addition}`;
+  }
+  return `${current} ${addition}`;
+}
+
+/** Group raw word spans into visual lines and join their text cleanly. */
+export function mergeSpansIntoLines(items: RawLine[]): RawLine[] {
+  if (!items.length) return [];
+  const sorted = [...items].sort((a, b) => a.y - b.y || a.x - b.x || a.order - b.order);
+  const groups: RawLine[][] = [];
+  for (const item of sorted) {
+    let target: RawLine[] | null = null;
+    for (let index = groups.length - 1; index >= 0; index -= 1) {
+      const group = groups[index]!;
+      if (group.some((member) => sameVisualLine(member, item))) {
+        target = group;
+        break;
+      }
     }
+    if (target) target.push(item);
+    else groups.push([item]);
   }
-  const minLineHeight = Math.min(...lines.map((line) => line.height));
-  const gapThreshold = Math.max(80, minLineHeight * 4);
-  const useColumns = split != null && bestGap >= gapThreshold
-    && lines.some((line) => line.x < split!) && lines.some((line) => line.x >= split!);
-  if (!useColumns) {
-    return [...lines].sort((a, b) => a.y - b.y || a.x - b.x || a.order - b.order);
+  return groups.map((group) => {
+    const ordered = [...group].sort((a, b) => a.x - b.x || a.order - b.order);
+    let text = ordered[0]!.text;
+    for (let index = 1; index < ordered.length; index += 1) {
+      const previous = ordered[index - 1]!;
+      const next = ordered[index]!;
+      text = joinSpanText(text, next.text, next.x - previous.right);
+    }
+    const minX = Math.min(...ordered.map((item) => item.x));
+    const minY = Math.min(...ordered.map((item) => item.y));
+    const maxRight = Math.max(...ordered.map((item) => item.right));
+    const maxBottom = Math.max(...ordered.map((item) => item.bottom));
+    const lowest = ordered.reduce((best, item) => (item.order < best.order ? item : best), ordered[0]!);
+    return {
+      text,
+      bbox: [minX, minY, maxRight, maxBottom],
+      x: minX,
+      y: minY,
+      right: maxRight,
+      bottom: maxBottom,
+      height: maxBottom - minY,
+      page: lowest.page,
+      order: lowest.order,
+    };
+  }).sort((a, b) => a.y - b.y || a.x - b.x || a.order - b.order);
+}
+
+/**
+ * Merge spans into visual lines for page scanning while keeping widely
+ * separated horizontal clusters (such as left/right columns) apart.
+ */
+function mergeSpansForScan(items: RawLine[]): RawLine[] {
+  if (items.length < 2) return [...items];
+  const sorted = [...items].sort((a, b) => a.y - b.y || a.x - b.x || a.order - b.order);
+  const groups: RawLine[][] = [];
+  for (const item of sorted) {
+    let target: RawLine[] | null = null;
+    for (let index = groups.length - 1; index >= 0; index -= 1) {
+      const group = groups[index]!;
+      if (group.some((member) => sameVisualLine(member, item))) {
+        target = group;
+        break;
+      }
+    }
+    if (target) target.push(item);
+    else groups.push([item]);
   }
-  const left = lines.filter((line) => line.x < split!).sort((a, b) => a.y - b.y || a.x - b.x || a.order - b.order);
-  const right = lines.filter((line) => line.x >= split!).sort((a, b) => a.y - b.y || a.x - b.x || a.order - b.order);
-  return [...left, ...right];
+  const merged: RawLine[] = [];
+  for (const group of groups) {
+    const ordered = [...group].sort((a, b) => a.x - b.x || a.order - b.order);
+    let cluster: RawLine[] = [];
+    let clusterRight = Number.NEGATIVE_INFINITY;
+    const flush = () => {
+      if (!cluster.length) return;
+      merged.push(...mergeSpansIntoLines(cluster));
+      cluster = [];
+      clusterRight = Number.NEGATIVE_INFINITY;
+    };
+    for (const item of ordered) {
+      if (cluster.length && item.x - clusterRight > 14) flush();
+      cluster.push(item);
+      clusterRight = Math.max(clusterRight, item.right);
+    }
+    flush();
+  }
+  return merged.sort((a, b) => a.y - b.y || a.x - b.x || a.order - b.order);
+}
+
+export function detectColumnSplit(items: RawLine[], pageWidth: number): number | null {
+  if (!Array.isArray(items) || items.length < 2) return null;
+  const width = pageWidth > 0 ? pageWidth : Math.max(...items.map((item) => item.right), 0);
+  if (!(width > 0)) return null;
+  const intervals = items
+    .filter((item) => !(item.x < width * 0.35 && item.right > width * 0.65))
+    // Wide spanning lines (such as a paper footer) bridge the column gutter
+    // and would otherwise hide the column split.
+    .filter((item) => item.right - item.x <= width * 0.5)
+    // Ignore tiny fragments (page numbers, wrapped markers) that can sit in
+    // the column gutter and bridge the gap between the two columns.
+    .filter((item) => item.right - item.x >= width * 0.12)
+    .map((item) => [item.x, item.right] as [number, number])
+    .sort((a, b) => a[0] - b[0]);
+  if (intervals.length < 2) return null;
+  const merged: Array<[number, number]> = [];
+  for (const [start, end] of intervals) {
+    const previous = merged[merged.length - 1];
+    if (previous && start <= previous[1]) previous[1] = Math.max(previous[1], end);
+    else merged.push([start, end]);
+  }
+  let bestSplit: number | null = null;
+  let bestGap = 0;
+  for (let index = 0; index + 1 < merged.length; index += 1) {
+    const prevEnd = merged[index]![1];
+    const nextStart = merged[index + 1]![0];
+    const gap = nextStart - prevEnd;
+    if (gap < 8 || gap <= bestGap) continue;
+    const split = (prevEnd + nextStart) / 2;
+    if (split < width * 0.35 || split > width * 0.65) continue;
+    bestGap = gap;
+    bestSplit = split;
+  }
+  if (bestSplit == null) return null;
+  const split = bestSplit;
+  const leftItems = items.filter((item) => item.right <= split + 4);
+  const rightItems = items.filter((item) => item.x >= split - 4);
+  const minRows = items.length <= 4 ? 1 : 2;
+  const rowsOn = (list: RawLine[]) => new Set(list.map((item) => Math.round(item.y / 6))).size;
+  if (leftItems.length < minRows || rightItems.length < minRows) return null;
+  if (rowsOn(leftItems) < minRows || rowsOn(rightItems) < minRows) return null;
+  return split;
+}
+
+export function sortPageLines(items: RawLine[], pageWidth = 0): RawLine[] {
+  if (items.length < 2) return [...items];
+  const split = detectColumnSplit(items, pageWidth);
+  if (split != null) {
+    const leftItems = items.filter((item) => item.right <= split + 4);
+    const leftSet = new Set(leftItems);
+    const rightItems = items.filter((item) => item.x >= split - 4 && !leftSet.has(item));
+    const rightSet = new Set(rightItems);
+    const spanning = items.filter((item) => !leftSet.has(item) && !rightSet.has(item));
+    const columnTop = Math.min(
+      ...leftItems.map((item) => item.y),
+      ...rightItems.map((item) => item.y),
+      Number.POSITIVE_INFINITY,
+    );
+    const leading = spanning.filter((item) => item.bottom <= columnTop + 4);
+    return [
+      ...mergeSpansIntoLines(leading),
+      ...mergeSpansIntoLines(leftItems),
+      ...mergeSpansIntoLines(rightItems),
+    ];
+  }
+  return mergeSpansIntoLines(items);
+}
+
+export function snapCitationAnchors(lines: RawLine[], anchors: DestinationAnchor[]): Map<string, string[]> {
+  const snapped = new Map<string, string[]>();
+  for (const anchor of anchors) {
+    if (!isCitationDestinationName(anchor.name)) continue;
+    let best: RawLine | null = null;
+    let bestDy = Number.POSITIVE_INFINITY;
+    let bestDx = Number.POSITIVE_INFINITY;
+    for (const line of lines) {
+      if (line.page !== anchor.page) continue;
+      const sameColumn = Math.abs(anchor.x - line.x) <= 50
+        || (anchor.x >= line.x - 24 && anchor.x <= line.right + 12);
+      if (!sameColumn) continue;
+      if (line.y < anchor.y - 12 || line.y > anchor.y + 26) continue;
+      const dy = Math.abs(line.y - anchor.y);
+      const dx = Math.abs(line.x - anchor.x);
+      if (dy < bestDy || (dy === bestDy && dx < bestDx)) {
+        best = line;
+        bestDy = dy;
+        bestDx = dx;
+      }
+    }
+    if (!best) continue;
+    const key = `${best.page}:${best.order}`;
+    const names = snapped.get(key) ?? [];
+    if (!names.includes(anchor.name)) names.push(anchor.name);
+    snapped.set(key, names);
+  }
+  return snapped;
 }
 
 function detectRunningHeaderBands(pages: PageData[]): Array<{ y: number }> {
@@ -224,6 +465,17 @@ function isInHeaderBand(line: RawLine, bands: Array<{ y: number }>): boolean {
 function appendText(current: string, addition: string): string {
   if (!current) return addition;
   if (!addition) return current;
+  const currentIsUrl = /https?:\/\/\S+$/.test(current);
+  if (/[A-Za-z]{2,}-$/.test(current) && /^[a-z]/.test(addition) && !currentIsUrl) {
+    return `${current.slice(0, -1)}${addition}`;
+  }
+  if (/https?:?$/.test(current) && /^\/\//.test(addition)) return `${current}${addition}`;
+  if (/https?$/.test(current) && /^s?:\/\//.test(addition)) return `${current}${addition}`;
+  if (/https?:\/\/\S*[-/]$/.test(current) && /^[A-Za-z0-9._~%-]/.test(addition)) return `${current}${addition}`;
+  if (currentIsUrl) {
+    if (/^[/.]/.test(addition)) return `${current}${addition}`;
+    if (/^[a-z0-9._~%-]/.test(addition)) return `${current}${addition}`;
+  }
   if (/[-/]$/.test(current) && /^[A-Za-z0-9]/.test(addition)) return `${current}${addition}`;
   return `${current} ${addition}`;
 }
@@ -275,10 +527,11 @@ async function readPageLines(
   const page = await document.getPage(pageNumber);
   const viewport = typeof page?.getViewport === "function" ? page.getViewport({ scale: 1 }) : undefined;
   const height = Number(viewport?.height) || 800;
+  const width = Number(viewport?.width) || 0;
   const content = await page.getTextContent();
   const raw = await readLines((content as { items?: unknown })?.items ?? content, { page: pageNumber, viewport });
   const lines = asLines(raw, pageNumber);
-  return { page: pageNumber, height, lines, viewport };
+  return { page: pageNumber, height, width, lines, viewport };
 }
 
 async function parseDestinations(document: any): Promise<DestinationAnchor[]> {
@@ -382,44 +635,159 @@ async function pageAnnotations(document: any, pageNumber: number): Promise<Array
   }
 }
 
+function medianNumber(values: number[]): number {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2;
+}
+
 function buildRowsFromLines(
   orderedLines: RawLine[],
   anchors: DestinationAnchor[],
-  numbered: boolean,
+  style: NumberedStyle,
 ): RowDraft[] {
-  const splitNumberedLine = (line: RawLine): RawLine[] => {
-    if (!numbered) return [line];
-    const matches = [...line.text.matchAll(/(?:^|\s)\[(\d{1,4})\]\s*/g)];
-    if (matches.length < 2 || (matches[0]?.index ?? 0) > 0) return [line];
-    return matches.map((match, index) => {
-      const markerEnd = (match.index ?? 0) + match[0].length;
-      const nextStart = index + 1 < matches.length ? matches[index + 1]!.index ?? line.text.length : line.text.length;
-      return { ...line, text: `[${match[1]}] ${line.text.slice(markerEnd, nextStart).trim()}`, order: line.order * 100 + index };
-    }).filter((part) => part.text.length > 0);
+  const splitBracketLine = (line: RawLine): RawLine[] => {
+    const text = line.text;
+    const matches = [...text.matchAll(/\[(\d{1,4})\]/g)];
+    if (!matches.length) return [line];
+    const markers: Array<{ index: number; end: number; number: string }> = [];
+    for (const match of matches) {
+      const index = match.index ?? 0;
+      const previousChar = index > 0 ? text[index - 1]! : "";
+      const previousMarker = markers[markers.length - 1];
+      const adjacent = previousMarker != null && index === previousMarker.end;
+      if (index !== 0 && !/\s/.test(previousChar) && !adjacent) continue;
+      markers.push({ index, end: index + match[0].length, number: match[1]! });
+    }
+    if (!markers.length) return [line];
+    if (markers.length === 1 && markers[0]!.index === 0) return [line];
+    const parts: RawLine[] = [];
+    const prefix = text.slice(0, markers[0]!.index).trim();
+    if (prefix) parts.push({ ...line, text: prefix, order: line.order - 0.001 });
+    for (let index = 0; index < markers.length; index += 1) {
+      const marker = markers[index]!;
+      const nextIndex = index + 1 < markers.length ? markers[index + 1]!.index : text.length;
+      const body = text.slice(marker.end, nextIndex).trim();
+      parts.push({
+        ...line,
+        text: body ? `[${marker.number}] ${body}` : `[${marker.number}]`,
+        order: line.order + index * 0.001,
+      });
+    }
+    return parts.filter((part) => part.text.length > 0);
   };
+  const splitNumberedLine = (line: RawLine): RawLine[] => (
+    style === "bracket" ? splitBracketLine(line) : [line]
+  );
+  const numbered = style !== "none";
   const lines = numbered ? orderedLines.flatMap(splitNumberedLine) : orderedLines;
-  const isAnchorStart = (line: RawLine) => anchors.some((anchor) => anchorMatchesLine(anchor, line));
-  const starts: RawLine[] = [];
-  for (const line of lines) {
-    if (numbered) {
-      if (extractReferenceNumber(line)) starts.push(line);
-    } else if (looksLikeAuthorYearStart(line) || isAnchorStart(line)) {
-      starts.push(line);
+  const snapped = numbered ? new Map<string, string[]>() : snapCitationAnchors(lines, anchors);
+  const startSet = new Set<string>();
+  if (numbered) {
+    if (style === "bracket") {
+      for (const line of lines) {
+        if (extractReferenceNumber(line, "bracket")) startSet.add(`${line.page}:${line.order}`);
+      }
+    } else {
+      let lastNum: number | null = null;
+      for (const line of lines) {
+        const info = extractReferenceNumber(line, "plain");
+        if (!info) continue;
+        const num = Number(info.number);
+        if (!Number.isFinite(num)) continue;
+        if (!info.text && num > 10) continue;
+        const key = `${line.page}:${line.order}`;
+        if (lastNum == null) {
+          if (num === 1) {
+            startSet.add(key);
+            lastNum = num;
+          }
+          continue;
+        }
+        if (num <= lastNum + 15 && num >= lastNum) {
+          startSet.add(key);
+          lastNum = num;
+        }
+      }
+    }
+  } else {
+    for (const line of lines) {
+      const key = `${line.page}:${line.order}`;
+      if (snapped.has(key) || looksLikeAuthorYearStart(line)) startSet.add(key);
+    }
+    const segments: RawLine[][] = [];
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index]!;
+      const prev = index > 0 ? lines[index - 1]! : null;
+      if (!prev || line.page !== prev.page || line.y < prev.y - 20) {
+        segments.push([line]);
+      } else {
+        segments[segments.length - 1]!.push(line);
+      }
+    }
+    for (const segment of segments) {
+      let colMinX = segment[0]!.x;
+      for (const line of segment) colMinX = Math.min(colMinX, line.x);
+      let hangingIndent = false;
+      if (segment.length >= 3) {
+        let indentedCount = 0;
+        for (const line of segment) {
+          if (line.x >= colMinX + 5 && line.x <= colMinX + 35) indentedCount += 1;
+        }
+        hangingIndent = indentedCount >= Math.max(2, Math.floor(segment.length * 0.25));
+      }
+      if (hangingIndent) {
+        for (let index = 0; index < segment.length; index += 1) {
+          const line = segment[index]!;
+          const key = `${line.page}:${line.order}`;
+          if (snapped.has(key) || looksLikeAuthorYearStart(line)) {
+            startSet.add(key);
+            continue;
+          }
+          if (index === 0 && line.x >= colMinX + 5) continue;
+          if (line.x <= colMinX + 3.5) startSet.add(key);
+        }
+        continue;
+      }
+      const authorYearHits = segment.filter((line) => looksLikeAuthorYearStart(line)).length;
+      if (snapped.size === 0 && authorYearHits < 2) {
+        const gaps: number[] = [];
+        for (let index = 1; index < segment.length; index += 1) {
+          const gap = segment[index]!.y - segment[index - 1]!.bottom;
+          if (Number.isFinite(gap) && gap >= 0) gaps.push(gap);
+        }
+        const medianGap = medianNumber(gaps);
+        for (let index = 0; index < segment.length; index += 1) {
+          const line = segment[index]!;
+          const key = `${line.page}:${line.order}`;
+          if (snapped.has(key) || looksLikeAuthorYearStart(line)) {
+            startSet.add(key);
+            continue;
+          }
+          if (index === 0) {
+            startSet.add(key);
+            continue;
+          }
+          const gap = line.y - segment[index - 1]!.bottom;
+          if (gap > medianGap * 1.45 && gap >= 4) startSet.add(key);
+        }
+      }
     }
   }
-  if (!starts.length) return [];
-  const startSet = new Set(starts.map((line) => `${line.page}:${line.order}`));
+  if (!startSet.size) return [];
   const rows: RowDraft[] = [];
   let current: RowDraft | null = null;
   for (const line of lines) {
     const key = `${line.page}:${line.order}`;
     if (startSet.has(key)) {
-      const numberedInfo = numbered ? extractReferenceNumber(line) : null;
+      const numberedInfo = numbered ? extractReferenceNumber(line, style) : null;
       const draft: RowDraft = {
         lines: [numberedInfo ? { ...line, text: numberedInfo.text } : line],
         number: numberedInfo?.number ?? "",
         page: line.page,
         pageHeight: 0,
+        destinations: [...(snapped.get(key) ?? [])],
       };
       rows.push(draft);
       current = draft;
@@ -439,6 +807,7 @@ async function rowsToReferences(
   const annotationCache = new Map<number, Awaited<ReturnType<typeof pageAnnotations>>>();
   const rows: PdfReferenceRow[] = [];
   const rowLines: RawLine[][] = [];
+  const assignedNames = new Set<string>();
   for (const draft of drafts) {
     if (!draft.lines.length) continue;
     let text = "";
@@ -469,12 +838,14 @@ async function rowsToReferences(
     const height = pageHeight || 800;
     const x = first.x;
     const y = first.y;
+    const initialDestinations = [...(draft.destinations ?? [])];
+    for (const name of initialDestinations) assignedNames.add(name);
     rows.push({
       page: draft.page,
       number: draft.number,
       text: text.replace(/\s+/g, " ").trim(),
       url,
-      destinations: [],
+      destinations: initialDestinations,
       bbox: [...first.bbox],
       x,
       y,
@@ -484,37 +855,53 @@ async function rowsToReferences(
     rowLines.push(draft.lines);
   }
 
-  // Assign each named destination to the single closest reference row.
+  // Assign any remaining named destination to the single closest reference
+  // row on the same page, preferring lines in the anchor's horizontal column.
   for (const anchor of anchors) {
+    if (!isCitationDestinationName(anchor.name) || assignedNames.has(anchor.name)) continue;
     let bestIndex = -1;
-    let bestDistance = Infinity;
+    let bestDistance = Number.POSITIVE_INFINITY;
+    let preferredIndex = -1;
+    let preferredDistance = Number.POSITIVE_INFINITY;
     for (let index = 0; index < rows.length; index += 1) {
       const row = rows[index]!;
       if (row.page !== anchor.page) continue;
-      let distance = Infinity;
+      let distance = Number.POSITIVE_INFINITY;
+      let columnAffinity = false;
       for (const line of rowLines[index]!) {
         if (line.page !== anchor.page) continue;
+        if (anchor.x >= line.x - 28 && anchor.x <= line.right + 28) columnAffinity = true;
         distance = Math.min(distance, distanceToLine(line, anchor.x, anchor.y));
       }
       if (distance < bestDistance) {
         bestDistance = distance;
         bestIndex = index;
       }
+      if (columnAffinity && distance < preferredDistance) {
+        preferredDistance = distance;
+        preferredIndex = index;
+      }
+    }
+    if (preferredIndex >= 0) {
+      bestIndex = preferredIndex;
+      bestDistance = preferredDistance;
     }
     if (bestIndex < 0) continue;
     const row = rows[bestIndex]!;
     const height = Math.max(10, (row.bbox[3] ?? row.y + 10) - row.y);
-    if (bestDistance <= Math.max(12, height * 2.5) && !row.destinations.includes(anchor.name)) {
+    if (bestDistance <= Math.max(18, height * 2.8) && !row.destinations.includes(anchor.name)) {
       row.destinations.push(anchor.name);
+      assignedNames.add(anchor.name);
     }
   }
   return rows;
 }
 
 function filterHeaderLines(pages: PageData[]): Map<number, RawLine[]> {
-  const bands = detectRunningHeaderBands(pages);
+  const mergedPages = pages.map((page) => ({ ...page, lines: mergeSpansForScan(page.lines) }));
+  const bands = detectRunningHeaderBands(mergedPages);
   const filtered = new Map<number, RawLine[]>();
-  for (const page of pages) {
+  for (const page of mergedPages) {
     filtered.set(page.page, bands.length ? page.lines.filter((line) => !isInHeaderBand(line, bands)) : [...page.lines]);
   }
   return filtered;
@@ -542,7 +929,8 @@ export async function extractPdfReferences(
     if (!shouldContinue()) return [];
     const page = await readPageLines(document, pageNumber, readLines);
     scanned.set(pageNumber, page);
-    const heading = page.lines.find(isReferencesHeading);
+    const lines = mergeSpansForScan(page.lines);
+    const heading = lines.find(isReferencesHeading);
     if (heading) {
       headingPage = page;
       headingLine = heading;
@@ -555,55 +943,67 @@ export async function extractPdfReferences(
   for (const page of scanned.values()) pageHeights.set(page.page, page.height);
 
   if (headingPage && headingLine) {
-    const regionPages: PageData[] = [];
-    let stopped = false;
-    let boundaryLine: RawLine | null = null;
-    let boundaryPage: PageData | null = null;
+    const scanCache = new Map<number, RawLine[]>();
+    const scanLinesFor = (page: PageData): RawLine[] => {
+      let lines = scanCache.get(page.page);
+      if (!lines) {
+        lines = mergeSpansForScan(page.lines);
+        scanCache.set(page.page, lines);
+      }
+      return lines;
+    };
+    // Use the merged lines up to the first candidate boundary page for
+    // header-band detection without letting repeated appendix pages create
+    // bogus header bands.
+    const fullPages: PageData[] = [];
     for (let pageNumber = headingPage.page; pageNumber <= document.numPages; pageNumber += 1) {
       const page = scanned.get(pageNumber) ?? await readPageLines(document, pageNumber, readLines);
       pageHeights.set(page.page, page.height);
-      let limitY = Infinity;
-      if (pageNumber > headingPage.page) {
-        const boundary = page.lines.find(isBoundaryHeading);
-        if (boundary) {
-          boundaryLine = boundary;
-          boundaryPage = page;
-          limitY = boundary.y;
-          stopped = true;
-        }
-      }
-      const relevant = pageNumber === headingPage.page
-        ? { ...page, lines: page.lines.filter((line) => line.y > headingLine!.y + Math.max(1, headingLine!.height * 0.4) && line.y < limitY) }
-        : { ...page, lines: page.lines.filter((line) => line.y < limitY) };
-      regionPages.push(relevant);
-      if (stopped) break;
+      const merged = { ...page, lines: scanLinesFor(page) };
+      fullPages.push(merged);
+      if (pageNumber > headingPage.page && merged.lines.some(isBoundaryHeadingLine)) break;
     }
-    // Include any header lines above the heading / boundary for header-band
-    // detection, while keeping the content region above.
-    const detectionPages: PageData[] = regionPages.map((page) => {
-      if (page.page === headingPage!.page) {
-        const original = scanned.get(page.page);
-        return original ?? page;
-      }
-      if (boundaryPage && page.page === boundaryPage.page) {
-        return boundaryPage!;
-      }
-      return page;
-    });
-    const filtered = filterHeaderLines(detectionPages);
-    const excludeHeading = new Set<string>();
-    excludeHeading.add(`${headingPage.page}:${headingLine.order}`);
-    if (boundaryLine) excludeHeading.add(`${boundaryPage!.page}:${boundaryLine.order}`);
+    const bands = detectRunningHeaderBands(fullPages);
 
     const contentLines: RawLine[] = [];
-    for (const page of regionPages) {
-      const headers = new Set((filtered.get(page.page) ?? []).map((line) => `${line.page}:${line.order}`));
-      const lines = page.lines.filter((line) => headers.has(`${line.page}:${line.order}`) && !excludeHeading.has(`${line.page}:${line.order}`));
-      contentLines.push(...sortPageLines(lines));
+    let stopped = false;
+    for (const page of fullPages) {
+      if (stopped) break;
+      const filteredItems = bands.length
+        ? page.lines.filter((line) => !isInHeaderBand(line, bands))
+        : [...page.lines];
+      const ordered = sortPageLines(filteredItems, page.width);
+      let pageContent: RawLine[] = [];
+      if (page.page === headingPage.page) {
+        const headingIdx = ordered.findIndex(isReferencesHeading);
+        if (headingIdx < 0) continue;
+        let endIdx = ordered.length;
+        for (let index = headingIdx + 1; index < ordered.length; index += 1) {
+          if (isBoundaryHeadingLine(ordered[index]!)) {
+            endIdx = index;
+            stopped = true;
+            break;
+          }
+        }
+        pageContent = ordered.slice(headingIdx + 1, endIdx);
+      } else {
+        const boundaryIdx = ordered.findIndex(isBoundaryHeadingLine);
+        if (boundaryIdx >= 0) {
+          const before = ordered.slice(0, boundaryIdx);
+          const centered = before.every((line) => (
+            line.y < page.height * 0.28 && line.x > page.width * 0.2
+          ));
+          pageContent = boundaryIdx <= 2 && centered ? [] : before;
+          stopped = true;
+        } else {
+          pageContent = ordered;
+        }
+      }
+      contentLines.push(...pageContent);
     }
 
-    const hasNumbered = contentLines.some((line) => extractReferenceNumber(line));
-    const drafts = buildRowsFromLines(contentLines, anchors, hasNumbered);
+    const style = detectNumberedStyle(contentLines);
+    const drafts = buildRowsFromLines(contentLines, anchors, style);
     for (const draft of drafts) draft.pageHeight = pageHeights.get(draft.page) || 800;
     return rowsToReferences(document, drafts, anchors, pageHeights);
   }
@@ -622,14 +1022,15 @@ export async function extractPdfReferences(
     pageHeights.set(page.page, page.height);
     reread.push(page);
   }
-  const filtered = filterHeaderLines(reread);
+  const mergedReread = reread.map((page) => ({ ...page, lines: mergeSpansForScan(page.lines) }));
+  const filtered = filterHeaderLines(mergedReread);
   const contentLines: RawLine[] = [];
-  for (const page of reread) {
-    const headers = new Set((filtered.get(page.page) ?? []).map((line) => `${line.page}:${line.order}`));
-    const lines = page.lines.filter((line) => headers.has(`${line.page}:${line.order}`));
-    contentLines.push(...sortPageLines(lines));
+  for (const page of mergedReread) {
+    const allowed = new Set((filtered.get(page.page) ?? []).map((line) => `${line.page}:${line.order}`));
+    const lines = page.lines.filter((line) => allowed.has(`${line.page}:${line.order}`));
+    contentLines.push(...sortPageLines(lines, page.width));
   }
-  const drafts = buildRowsFromLines(contentLines, citationAnchors, false);
+  const drafts = buildRowsFromLines(contentLines, citationAnchors, "none");
   for (const draft of drafts) draft.pageHeight = pageHeights.get(draft.page) || 800;
   return rowsToReferences(document, drafts, citationAnchors, pageHeights);
 }

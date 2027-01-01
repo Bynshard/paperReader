@@ -183,9 +183,16 @@ export async function resolvePdfDestination(document: pdfjsLib.PDFDocumentProxy,
     : kind?.name === "FitR" ? target[5] : null;
   if (typeof top !== "number" || !Number.isFinite(top)) return { page, fraction: 0 };
   const viewport = (await document.getPage(page)).getViewport({ scale: 1 });
-  const x = (kind.name === "XYZ" || kind.name === "FitR") && Number.isFinite(target[2]) ? target[2] : viewport.viewBox[0];
-  const [, y] = viewport.convertToViewportPoint(x, top);
-  return { page, fraction: Math.max(0, Math.min(1, y / viewport.height)) };
+  const rawX = (kind.name === "XYZ" || kind.name === "FitR") && Number.isFinite(target[2]) ? target[2] : viewport.viewBox[0];
+  const point = viewport.convertToViewportPoint(rawX, top);
+  const convertedX = Array.isArray(point) && Number.isFinite(point[0]) ? point[0] : rawX;
+  const convertedY = Array.isArray(point) && Number.isFinite(point[1]) ? point[1] : viewport.height;
+  return {
+    page,
+    fraction: Math.max(0, Math.min(1, convertedY / viewport.height)),
+    x: convertedX,
+    y: convertedY,
+  };
 }
 /** Caption/table/algorithm row shown by the reader figures gallery (FEAT-UX-06). */
 export type FigureItem = { label: string; caption: string; page: number; fraction: number };
@@ -243,7 +250,7 @@ type Props = {
   /** Two-finger pinch commit; the pane previews live with a CSS transform. */
   onPinchScale?: (nextScale: number, focal?: { clientX: number; clientY: number }) => void;
   /** Internal PDF link / outline destination (with click anchor for preview). */
-  onInternalLink?: (page: number, fraction: number, anchor?: { x: number; y: number }, info?: { page?: number; fraction?: number; name?: string }) => void;
+  onInternalLink?: (page: number, fraction: number, anchor?: { x: number; y: number }, info?: { page?: number; fraction?: number; x?: number; y?: number; name?: string; reference?: TextReference }) => void;
   /** Multi-slice selection accumulated with Alt held by the reader. */
   combinedSelection?: Selection | null;
   /**
@@ -650,8 +657,16 @@ const PageView = memo(function PageView({ doc, index, scale, rotation, annotatio
       if (!sameLine(node)) break;
       parts.push(node);
     }
-    const text = parts.map((span) => (span.textContent || "").replace(/\s+/g, " ").trim()).filter(Boolean).join(" ");
-    const match = matchTextReference(text);
+    const pieces = parts
+      .map((span) => ({ span, text: (span.textContent || "").replace(/\s+/g, " ").trim() }))
+      .filter((piece) => piece.text.length > 0);
+    const text = pieces.map((piece) => piece.text).join(" ");
+    if (!text) return null;
+    let anchorPiece = pieces.findIndex((piece) => piece.span === anchor.span);
+    if (anchorPiece < 0) anchorPiece = Math.min(Math.max(0, anchor.index), pieces.length - 1);
+    const offset = pieces.slice(0, anchorPiece).reduce((sum, piece) => sum + piece.text.length + 1, 0)
+      + Math.floor(pieces[anchorPiece]!.text.length / 2);
+    const match = matchTextReference(text, offset) ?? matchTextReference(text);
     return match?.kind === "citation" ? match : null;
   };
 
@@ -1134,17 +1149,26 @@ export default function PdfPane(props: Props) {
   const resolveDest = useCallback(async (dest: unknown, anchor?: { x: number; y: number }, reference?: TextReference) => {
     const document = state.current.doc;
     if (!document || dest == null) return;
-    if (reference?.kind === "citation") {
+    const isNamedCitationDest = typeof dest === "string" && /(?:cite|citation|ref|reference|bibr|bib)/i.test(dest);
+    if (reference?.kind === "citation" && (!latest.current.onInternalLink || !isNamedCitationDest)) {
       latest.current.onTextReference?.(reference, anchor);
       return;
     }
     try {
       const target = await resolvePdfDestination(document, dest);
-      if (target && state.current.doc === document) latest.current.onInternalLink?.(target.page, target.fraction, anchor, {
-        ...target,
-        ...(typeof dest === "string" ? { name: dest } : {}),
-      });
-    } catch { /* malformed destination */ }
+      if (target && state.current.doc === document) {
+        latest.current.onInternalLink?.(target.page, target.fraction, anchor, {
+          ...target,
+          ...(typeof dest === "string" ? { name: dest } : {}),
+          ...(reference ? { reference } : {}),
+        });
+      } else if (reference?.kind === "citation") {
+        latest.current.onTextReference?.(reference, anchor);
+      }
+    } catch {
+      if (reference?.kind === "citation") latest.current.onTextReference?.(reference, anchor);
+      /* malformed destination */
+    }
   }, []);
   const find = useCallback(async (query: string, options: FindOptions = {}): Promise<FindMatch[]> => {
     const document = state.current.doc;

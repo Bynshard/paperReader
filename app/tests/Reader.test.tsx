@@ -141,6 +141,30 @@ describe('reader regression',()=>{
     expect(pane.goTo).not.toHaveBeenCalled();
   });
 
+  it('prioritises the first-author row for author–year citations and jumps from 定位原文', async () => {
+    mount();
+    await screen.findByText('select source');
+    const pane = panes.current.sourceApi;
+    const firstAuthorText = 'Ruizhe Wang, Yeyun Gong, Peng Cheng. Optimizing large language model training using fp4 quantization, 2025.';
+    const coAuthorText = 'Alice Smith, Ruizhe Wang, and Bob Jones. Another efficient training paper, 2025.';
+    pane.extractReferences = vi.fn().mockResolvedValue([
+      { id: 'wang-first', number: '', text: firstAuthorText, page: 8, fraction: .5, destinations: [] },
+      { id: 'wang-coauthor', number: '', text: coAuthorText, page: 8, fraction: .7, destinations: [] },
+    ]);
+    pane.goTo.mockClear();
+    await act(async () => {
+      await panes.current.source.onTextReference({
+        kind: 'citation', label: '(Wang et al., 2025)', number: '2025', queries: [],
+        text: '(Wang et al., 2025)', index: 0, length: 19, citationAuthor: 'Wang', citationYear: '2025',
+      });
+    });
+    const panel = await screen.findByRole('region', { name: '参考文献' });
+    expect(within(panel).getByText(firstAuthorText).closest('li')?.classList.contains('on')).toBe(true);
+    expect(within(panel).getByText(coAuthorText).closest('li')?.classList.contains('on')).toBe(false);
+    fireEvent.click(within(within(panel).getByText(firstAuthorText).closest('li') as HTMLElement).getByRole('button', { name: '定位原文' }));
+    expect(pane.goTo).toHaveBeenCalledWith(8, .5, undefined);
+  });
+
   it('opens a captured paper’s web sources from the reader without a PDF and from its metadata editor',async()=>{
     const urls = ['https://example.org/article', 'http://example.org/list', 'file:///private.pdf'];
     render(<Reader paper={{...paper,versions:[],source_urls:urls}} onBack={vi.fn()} onChanged={vi.fn()} onToast={vi.fn()}/>);

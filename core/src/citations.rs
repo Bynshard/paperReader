@@ -14,6 +14,7 @@ fn keys_store()->&'static Mutex<(String, String)>{
         Mutex::new((openalex,s2))
     })
 }
+#[allow(dead_code)]
 pub(crate) fn has_openalex_key()->bool{
     keys_store().lock().map(|k|!k.0.is_empty()).unwrap_or(false)
 }
@@ -42,14 +43,39 @@ fn request(url:reqwest::Url)->Result<String>{
         (keys.0.clone(),keys.1.clone())
     };
     let client=HTTP.get_or_init(||reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).user_agent("Moonlight/0.1 (https://github.com/Bynshard/paperReader)").build().expect("citation HTTP client"));
-    let mut req=client.get(url);
-    if (host=="openalex.org"||host.ends_with(".openalex.org"))&&!openalex_key.is_empty(){req=req.bearer_auth(&openalex_key);}
-    if (host=="semanticscholar.org"||host.ends_with(".semanticscholar.org"))&&!s2_key.is_empty(){req=req.header("x-api-key",&s2_key);}
-    let response=req.send()?;
-    if response.status().as_u16()==429{return Err(anyhow!("文献服务限流，请稍后重试；已有数据已保留"));}
-    ensure!(response.status().is_success(),"文献查询失败（HTTP {}），未更新已有数据",response.status());
-    let mut text=String::new();response.take(2_000_001).read_to_string(&mut text)?;
-    ensure!(text.len()<=2_000_000,"文献服务响应过大");Ok(text)
+    let target=url.clone();
+    let send=|target:&reqwest::Url|{
+        let mut req=client.get(target.clone());
+        if (host=="openalex.org"||host.ends_with(".openalex.org"))&&!openalex_key.is_empty(){req=req.bearer_auth(&openalex_key);}
+        if (host=="semanticscholar.org"||host.ends_with(".semanticscholar.org"))&&!s2_key.is_empty(){req=req.header("x-api-key",&s2_key);}
+        req.send()
+    };
+    let mut retried=false;
+    loop{
+        let response=match send(&target){
+            Ok(response)=>response,
+            Err(error)=>{
+                let transient=error.is_timeout()||error.is_connect()||error.is_request();
+                if transient&&!retried{
+                    retried=true;
+                    std::thread::sleep(Duration::from_millis(400));
+                    continue;
+                }
+                return Err(error.into());
+            }
+        };
+        let status=response.status();
+        if matches!(status.as_u16(),502|503|504)&&!retried{
+            retried=true;
+            std::thread::sleep(Duration::from_millis(400));
+            continue;
+        }
+        if status.as_u16()==429{return Err(anyhow!("文献服务限流，请稍后重试；已有数据已保留"));}
+        ensure!(status.is_success(),"文献查询失败（HTTP {}），未更新已有数据",status);
+        let mut text=String::new();response.take(2_000_001).read_to_string(&mut text)?;
+        ensure!(text.len()<=2_000_000,"文献服务响应过大");
+        return Ok(text);
+    }
 }
 // Metadata lookups share the same throttle and timeout as citation metrics.
 pub(crate) fn fetch_text(url:&str)->Result<String>{request(reqwest::Url::parse(url)?)}
@@ -73,6 +99,16 @@ pub(crate) fn openalex_doi_url(identifier:&str)->Result<String>{
         for segment in identifier.split('/'){segments.push(segment);}
     }
     url.set_query(Some("select=id,doi,title,cited_by_count,ids"));
+    Ok(url.to_string())
+}
+pub(crate) fn openalex_work_full_url(identifier:&str)->Result<String>{
+    let mut url=reqwest::Url::parse("https://api.openalex.org/works")?;
+    {
+        let mut segments=url.path_segments_mut().map_err(|_|anyhow!("OpenAlex URL 无效"))?;
+        segments.push("https:").push("").push("doi.org");
+        for segment in identifier.split('/'){segments.push(segment);}
+    }
+    url.set_query(Some("select=id,doi,title,cited_by_count,ids,publication_year,abstract_inverted_index,primary_location,authorships"));
     Ok(url.to_string())
 }
 pub(crate) fn openalex_by_doi(fetch:&impl Fn(&str)->Result<String>,identifier:&str,expected_arxiv:Option<&str>,expected_title:Option<&str>)->Result<(i64,String,String)>{

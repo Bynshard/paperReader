@@ -13,6 +13,7 @@ import MarkdownAnswer from "./MarkdownAnswer";
 import DocumentParsing from "./DocumentParsing";
 import ImportedFiles from "./ImportedFiles";
 import PdfPane, { type FindMatch, type PaneApi, type Selection, type TextReference } from "./PdfPane";
+import { matchLinkedReference, type PdfReferenceRow } from "./pdfReferences";
 import FloatingLayer from "./FloatingLayer";
 import ReaderNav from "./ReaderNav";
 import FindBar from "./FindBar";
@@ -2556,11 +2557,28 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       resolveBibliographyMetadata(fallback[0]!, true);
       return true;
     }
+    let selected = matches[matches.length - 1]!;
+    if (author && year) {
+      const authorPattern = new RegExp(`\\b${escapedAuthor}\\b`, "i");
+      const rank = (row: ReferenceEntry) => {
+        const head = String(row.text ?? "").slice(0, 50);
+        const firstSegment = head.split(/[,.\u3002\uff0c]/, 1)[0] ?? "";
+        return authorPattern.test(firstSegment) ? 2 : 1;
+      };
+      let bestScore = -1;
+      for (const row of matches) {
+        const score = rank(row);
+        if (score >= bestScore) {
+          bestScore = score;
+          selected = row;
+        }
+      }
+    }
     setBibliographyTranslations({});
     setBibliographyMetadata({});
     openBibliographyView();
-    setBibliography({ rows, active: [matches[matches.length - 1].id], side });
-    resolveBibliographyMetadata(matches[matches.length - 1]!, true);
+    setBibliography({ rows, active: [selected.id], side });
+    resolveBibliographyMetadata(selected, true);
     return true;
   };
   const openBibliographyPanel = async (side: "source" | "translated" = activeSide) => {
@@ -2576,16 +2594,25 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     }
     setBibliography({ rows, active: [rows[0]!.id], side });
   };
-  const handleInternalLink = async (side: "source" | "translated", page: number, fraction: number, anchor?: { x: number; y: number }, info?: { page?: number; fraction?: number; name?: string }) => {
+  const handleInternalLink = async (side: "source" | "translated", page: number, fraction: number, anchor?: { x: number; y: number }, info?: { page?: number; fraction?: number; x?: number; y?: number; name?: string; reference?: TextReference }) => {
     if (info) {
       const isStructuralDestination = typeof info.name === "string"
         && STRUCTURAL_DESTINATION_PATTERN.test(info.name)
         && !CITATION_DESTINATION_HINT.test(info.name);
       if (!isStructuralDestination) {
         const rows = await loadReferenceEntries(side);
-        const match = rows.find((row) => typeof info.name === "string" && info.name
-          ? Array.isArray(row.destinations) && row.destinations.includes(info.name)
-          : row.page === page && Math.abs(referenceFraction(row) - fraction) <= 0.05);
+        const query = {
+          page,
+          fraction,
+          ...(typeof info.name === "string" && info.name ? { name: info.name } : {}),
+          ...(Number.isFinite(info.x) ? { x: Number(info.x) } : {}),
+          ...(Number.isFinite(info.y) ? { y: Number(info.y) } : {}),
+        };
+        let match = matchLinkedReference(rows as unknown as PdfReferenceRow[], query) as unknown as ReferenceEntry | undefined;
+        if (!match && typeof info.name === "string" && info.name) {
+          const name = info.name;
+          match = rows.find((row) => Array.isArray(row.destinations) && row.destinations.includes(name));
+        }
         if (match) {
           setBibliographyTranslations({});
           setBibliographyMetadata({});
@@ -2593,6 +2620,9 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
           setBibliography({ rows, active: [match.id], side });
           resolveBibliographyMetadata(match, true);
           return;
+        }
+        if (info.reference?.kind === "citation") {
+          if (await openBibliographyForReference(info.reference, side)) return;
         }
         // PDF link annotations often cover the visible `[13]` text. Their
         // destination name is then the only click target, and publishers use
@@ -2780,6 +2810,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
                 <span className="bibliography-text">{row.text}</span>
               </button>
               {!row.id.startsWith("pending:") && <div className="bibliography-actions">
+                <button type="button" className="btn tiny" onClick={(event) => { event.stopPropagation(); jumpToBibliographyRow(row); }}>定位原文</button>
                 <button type="button" className="btn tiny" onClick={(event) => { event.stopPropagation(); void copyBibliographyRow(row); }}>复制引用</button>
                 <button type="button" className="btn tiny" disabled={translation?.loading} onClick={(event) => { event.stopPropagation(); void translateBibliographyRow(row); }}>
                   {translation?.loading ? "翻译中…" : translation?.text ? "重新翻译" : "翻译引用"}

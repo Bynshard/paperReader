@@ -83,8 +83,8 @@ describe('virtual PDF pages',()=>{
       })})),
     } as unknown as Parameters<typeof resolvePdfDestination>[0];
     expect(await resolvePdfDestination(document,[3,{name:'XYZ'},null,null,null])).toEqual({page:4,fraction:0});
-    expect(await resolvePdfDestination(document,'chapter-two')).toEqual({page:6,fraction:0.175});
-    expect(await resolvePdfDestination(document,[4,{name:'FitR'},20,400,420,620])).toEqual({page:5,fraction:0.25});
+    expect(await resolvePdfDestination(document,'chapter-two')).toEqual({page:6,fraction:0.175,x:0,y:140});
+    expect(await resolvePdfDestination(document,[4,{name:'FitR'},20,400,420,620])).toEqual({page:5,fraction:0.25,x:8,y:200});
     expect(await resolvePdfDestination(document,[10,{name:'Fit'}])).toBeNull();
   });
   it('bounds backing pixels at high zoom on a HiDPI screen without changing layout size',async()=>{
@@ -396,6 +396,56 @@ describe('in-text reference matching (FEAT-AI-01)',()=>{
       Object.defineProperty(span,'getBoundingClientRect',{value:()=>({left:10,top:10,right:90,bottom:30,width:80,height:20})});
       fireEvent.click(link,{clientX:40,clientY:20});
       expect(found).toHaveBeenCalledWith(expect.objectContaining({kind:'citation',citationAuthor:'Wang',citationYear:'2019'}),{x:40,y:20});
+    } finally { view.unmount(); }
+  });
+  it('routes a named citation destination to the bibliography with its authoritative name',async()=>{
+    textLayer.current='Tofu (Wang et al., 2025) utilizes a fused kernel';
+    const custom={numPages:1,getPage:async()=>({
+      getViewport:({scale}:any)=>({width:600*scale,height:800*scale,viewBox:[0,0,600,800],transform:[scale,0,0,-scale,0,800*scale],
+        convertToViewportPoint:(x:number,y:number)=>[x,800-y],convertToViewportRectangle:(rect:number[])=>rect}),
+      render:()=>({promise:Promise.resolve(),cancel:pdf.cancel}),
+      getTextContent:async()=>({items:[{str:textLayer.current,transform:[1,0,0,10,10,760],width:220}]}),
+      getAnnotations:async()=>[{subtype:'Link',rect:[10,700,90,720],dest:'cite.msfp4'}],
+      cleanup:pdf.cleanup,
+    }),getDestination:vi.fn(async(name:string)=>name==='cite.msfp4'?[0,{name:'XYZ'},315,672]:null)};
+    pdf.getDocument.mockImplementationOnce(()=>({promise:Promise.resolve(custom),destroy:pdf.destroy}));
+    pdf.numPages=1;
+    const onInternalLink=vi.fn();const onTextReference=vi.fn();
+    const view=render(<PdfPane bytes={new Uint8Array([2])} scale={1} annotations={[]} side="source" onInternalLink={onInternalLink} onTextReference={onTextReference}/>);
+    try {
+      await waitFor(()=>expect(view.container.querySelector('.pdf-link')).not.toBeNull());
+      const link=view.container.querySelector<HTMLButtonElement>('.pdf-link')!;
+      Object.defineProperty(link,'getBoundingClientRect',{value:()=>({left:10,top:10,right:90,bottom:30,width:80,height:20})});
+      const span=view.container.querySelector<HTMLElement>('.textLayer span')!;
+      Object.defineProperty(span,'getBoundingClientRect',{value:()=>({left:10,top:10,right:90,bottom:30,width:80,height:20})});
+      fireEvent.click(link,{clientX:40,clientY:20});
+      await waitFor(()=>expect(onInternalLink).toHaveBeenCalled());
+      const [, , , info]=onInternalLink.mock.calls[0]!;
+      expect(info).toMatchObject({name:'cite.msfp4',reference:expect.objectContaining({kind:'citation',citationYear:'2025'})});
+      expect(info.page).toBe(1);
+      expect(onTextReference).not.toHaveBeenCalled();
+    } finally { view.unmount(); }
+  });
+  it('resolves the clicked citation on a multi-citation line instead of always the first one',async()=>{
+    nativeLink.current={subtype:'Link',rect:[130,10,170,30],dest:[0,{name:'Fit'}]};
+    textLayer.current='see [1]';
+    const found=vi.fn();
+    const view=render(<PdfPane bytes={new Uint8Array([1])} scale={1} annotations={[]} side="source" onTextReference={found}/>);
+    try {
+      await waitFor(()=>expect(view.container.querySelector('.pdf-link')).not.toBeNull());
+      const layer=view.container.querySelector('.textLayer')!;
+      const first=layer.querySelector<HTMLElement>('span')!;
+      first.textContent='see [1]';
+      Object.defineProperty(first,'getBoundingClientRect',{value:()=>({left:20,top:10,right:100,bottom:30,width:80,height:20})});
+      const second=document.createElement('span');
+      second.textContent='[2]';
+      Object.defineProperty(second,'getBoundingClientRect',{value:()=>({left:130,top:10,right:170,bottom:30,width:40,height:20})});
+      layer.append(second);
+      const link=view.container.querySelector<HTMLButtonElement>('.pdf-link')!;
+      Object.defineProperty(link,'getBoundingClientRect',{value:()=>({left:130,top:10,right:170,bottom:30,width:40,height:20})});
+      fireEvent.click(link,{clientX:150,clientY:20});
+      expect(found).toHaveBeenCalledTimes(1);
+      expect(found.mock.calls[0][0]).toMatchObject({kind:'citation',number:'2',queries:['[2]']});
     } finally { view.unmount(); }
   });
   it('never resolves a reference while a text selection or a pan gesture is in progress',async()=>{
