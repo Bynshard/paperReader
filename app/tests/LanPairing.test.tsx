@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import LanPairing from "../src/LanPairing";
 
@@ -86,6 +86,9 @@ describe("tablet pairing card", () => {
     await screen.findByText(PAIR_URL);
 
     fireEvent.click(screen.getByRole("button", { name: /重置配对令牌/ }));
+    // The destructive reset must be confirmed before it reaches the bridge.
+    const dialog = await screen.findByRole("alertdialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "重置令牌" }));
 
     await waitFor(() =>
       expect(bridge.configureLan).toHaveBeenCalledWith({ enabled: true, port: 8765, rotateToken: true }),

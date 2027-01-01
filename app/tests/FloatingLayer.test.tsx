@@ -1,4 +1,4 @@
-import { render } from '@testing-library/react';
+import { fireEvent, render } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import FloatingLayer from '../src/FloatingLayer';
 import { getRectOverlapArea, type AnchorRect } from '../src/popoverPosition';
@@ -61,5 +61,34 @@ describe('FloatingLayer anchorRect placement', () => {
     expect(left + width).toBeLessThanOrEqual(1024 - 10);
     expect(top).toBeGreaterThanOrEqual(56);
     expect(top + height).toBeLessThanOrEqual(768 - 10);
+  });
+});
+
+describe('FloatingLayer dismissal guards', () => {
+  it('ignores IME-composing Escape key events', () => {
+    const onClose = vi.fn();
+    render(<FloatingLayer x={100} y={100} onClose={onClose}><p>menu</p></FloatingLayer>);
+    fireEvent.keyDown(document, { key: 'Escape', isComposing: true });
+    fireEvent.keyDown(document, { key: 'Escape', keyCode: 229 });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not dismiss on outside pointerdown while a modal dialog is open', () => {
+    const overlay = document.createElement('div');
+    overlay.className = 'modal-backdrop';
+    overlay.innerHTML = '<div role="dialog" aria-modal="true"></div>';
+    document.body.appendChild(overlay);
+    const onClose = vi.fn();
+    try {
+      render(<FloatingLayer x={100} y={100} onClose={onClose}><p>menu</p></FloatingLayer>);
+      fireEvent.pointerDown(document.body);
+      expect(onClose).not.toHaveBeenCalled();
+    } finally {
+      overlay.remove();
+    }
+    fireEvent.pointerDown(document.body);
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

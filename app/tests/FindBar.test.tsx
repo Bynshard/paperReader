@@ -1,4 +1,4 @@
-import { render, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import FindBar from '../src/FindBar';
 import type { PaneApi } from '../src/PdfPane';
@@ -41,5 +41,26 @@ describe('find bar preferred page', () => {
     await waitFor(() => expect(resolveFind).toBeTypeOf('function'), { timeout: 2000 });
     resolveFind?.(rows);
     await waitFor(() => expect(onJump).toHaveBeenCalledWith(6, [5, 6, 7, 8]), { timeout: 2000 });
+  });
+
+  it('ignores IME-composing Escape key events', () => {
+    const onClose = vi.fn();
+    render(<FindBar {...searchProps} pane={paneFor(async () => rows)} onJump={vi.fn()} onResults={vi.fn()} onClose={onClose} />);
+    const input = screen.getByLabelText('文内查找关键词');
+    fireEvent.keyDown(input, { key: 'Escape', isComposing: true });
+    fireEvent.keyDown(input, { key: 'Escape', keyCode: 229 });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not abort and restart a scan when Enter is pressed while busy', async () => {
+    const find = vi.fn(() => new Promise<typeof rows>(() => undefined));
+    render(<FindBar {...searchProps} query="attention" pane={paneFor(find)} onJump={vi.fn()} onResults={vi.fn()} onClose={vi.fn()} />);
+    const input = screen.getByLabelText('文内查找关键词');
+    await waitFor(() => expect(find).toHaveBeenCalledTimes(1), { timeout: 2000 });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(find).toHaveBeenCalledTimes(1);
   });
 });

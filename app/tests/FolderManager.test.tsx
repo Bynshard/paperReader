@@ -13,6 +13,14 @@ describe('library organization',()=>{
   render(<FolderManager items={folders} onChanged={changed} onClose={vi.fn()}/>);
   fireEvent.change(screen.getByLabelText('目录名称'),{target:{value:'性能'}});fireEvent.change(screen.getByLabelText('上级目录'),{target:{value:'child'}});fireEvent.click(screen.getByRole('button',{name:'新建目录'}));
   await waitFor(()=>expect(saveCategory).toHaveBeenCalledWith({id:undefined,name:'性能',parent_id:'child'}));await screen.findByText('目录已保存');
+  expect((screen.getByLabelText('编辑目录') as HTMLSelectElement).value).toBe('');
+ });
+ it('excludes the current folder and its descendants from merge targets', () => {
+  render(<FolderManager items={folders} onChanged={vi.fn()} onClose={vi.fn()}/>);
+  fireEvent.change(screen.getByLabelText('编辑目录'),{target:{value:'parent'}});
+  const options = Array.from((screen.getByLabelText('合并目标目录') as HTMLSelectElement).options).map((option) => option.textContent);
+  expect(options).not.toContain('强化学习 / RLHF');
+  expect(options).not.toContain('强化学习');
  });
  it('adds tags and a directory to exactly the selected papers',async()=>{
   bulkAssign.mockResolvedValue({updated:2});const close=vi.fn();render(<OrganizePapers ids={['a','b']} categories={folders} tags={[]} onSaved={vi.fn().mockResolvedValue(undefined)} onClose={close}/>);
@@ -33,6 +41,9 @@ describe('library organization',()=>{
   fireEvent.click(screen.getByRole('button',{name:'清空所选论文的全部标签'}));
   expect(screen.getByLabelText('批量标签')).toHaveProperty('disabled', true);
   fireEvent.click(screen.getByRole('button',{name:'移除所选归类'}));
+  const dialog=await waitFor(()=>{const card=document.querySelector('.confirm-card');expect(card).not.toBeNull();return card as HTMLElement;});
+  expect(bulkUnassign).not.toHaveBeenCalled();
+  fireEvent.click(within(dialog).getByRole('button',{name:'清空全部标签'}));
   await waitFor(()=>expect(bulkUnassign).toHaveBeenCalledWith({paper_ids:['a','b'],category_id:undefined,tags:[],all_tags:true}));
   await waitFor(()=>expect(close).toHaveBeenCalled());
  });

@@ -580,4 +580,119 @@ describe('repository review fixes: find all hits / OCR / rotated annotation spac
       expect(saved.h).toBeCloseTo(expected.h,5);
     } finally { view.unmount(); }
   });
+
+  it('ISS-02: renders combinedSelection draft highlights across pages for the matching side only',async()=>{
+    const combined={
+      page:1,
+      rects:[{x:.1,y:.1,w:.2,h:.03}],
+      extraSlices:[{page:2,rects:[{x:.15,y:.2,w:.25,h:.03}]}],
+      quote:'first second',
+      side:'source' as const,
+    };
+    const view=render(<PdfPane bytes={new Uint8Array([1])} scale={1} annotations={[]} side="source" combinedSelection={combined}/>);
+    try {
+      await waitFor(()=>expect(view.container.querySelectorAll('.highlight.draft[data-selection-slice="true"]').length).toBeGreaterThanOrEqual(1));
+      const p1=view.container.querySelector('[data-page="1"] .highlight.draft[data-selection-slice="true"]');
+      expect(p1).not.toBeNull();
+      view.rerender(<PdfPane bytes={new Uint8Array([1])} scale={1} annotations={[]} side="translated" combinedSelection={combined}/>);
+      expect(view.container.querySelectorAll('.highlight.draft[data-selection-slice="true"]')).toHaveLength(0);
+      view.rerender(<PdfPane bytes={new Uint8Array([1])} scale={1} annotations={[]} side="source" combinedSelection={null}/>);
+      expect(view.container.querySelectorAll('.highlight.draft[data-selection-slice="true"]')).toHaveLength(0);
+    } finally { view.unmount(); }
+  });
+
+  it('ISS-05: opens highlight popover on plain click only, not on drag, double-click, or active selection',async()=>{
+    vi.useFakeTimers({shouldAdvanceTime:true});
+    const onHighlightClick=vi.fn();
+    const ann={id:'h1',paper_id:'p',version_kind:'source',page:0,rects:[{x:.1,y:.1,w:.4,h:.2}],quote:'highlighted',color:'yellow',comment:'',style:'highlight',created_at:1};
+    const view=render(<PdfPane bytes={new Uint8Array([1])} scale={1} side="source" annotations={[ann] as any} onHighlightClick={onHighlightClick}/>);
+    try {
+      await waitFor(()=>expect(view.container.querySelector('.highlight[data-annotation-id="h1"]')).not.toBeNull());
+      const holder=view.container.querySelector<HTMLElement>('.page-holder[data-page="1"]')!;
+      const scroll=view.container.querySelector<HTMLElement>('.pane-scroll')!;
+      Object.defineProperty(holder,'getBoundingClientRect',{value:()=>({left:0,top:0,right:600,bottom:800,width:600,height:800}),configurable:true});
+      const inner=holder.querySelector<HTMLElement>('.page-inner')!;
+      Object.defineProperty(inner,'getBoundingClientRect',{value:()=>({left:0,top:0,right:600,bottom:800,width:600,height:800}),configurable:true});
+      const span=holder.querySelector<HTMLElement>('.textLayer span')!;
+
+      // Drag (>6px) must not open popover.
+      act(()=>{span.dispatchEvent(pointerEvent('pointerdown',{clientX:120,clientY:120,pointerId:1,pointerType:'mouse'}));});
+      act(()=>{span.dispatchEvent(pointerEvent('pointermove',{clientX:160,clientY:120,pointerId:1,pointerType:'mouse'}));});
+      fireEvent.click(span,{clientX:160,clientY:120,detail:1});
+      act(()=>{vi.advanceTimersByTime(250);});
+      expect(onHighlightClick).not.toHaveBeenCalled();
+
+      // Double click (detail: 2) must not open popover.
+      act(()=>{span.dispatchEvent(pointerEvent('pointerdown',{clientX:120,clientY:120,pointerId:2,pointerType:'mouse'}));});
+      fireEvent.click(span,{clientX:120,clientY:120,detail:2});
+      act(()=>{vi.advanceTimersByTime(250);});
+      expect(onHighlightClick).not.toHaveBeenCalled();
+
+      // Active non-collapsed text selection must not open popover.
+      const sel=vi.spyOn(window,'getSelection').mockReturnValue({isCollapsed:false,rangeCount:1,toString:()=>'selected text'} as unknown as ReturnType<typeof window.getSelection>);
+      act(()=>{span.dispatchEvent(pointerEvent('pointerdown',{clientX:120,clientY:120,pointerId:3,pointerType:'mouse'}));});
+      fireEvent.click(span,{clientX:120,clientY:120,detail:1});
+      act(()=>{vi.advanceTimersByTime(250);});
+      expect(onHighlightClick).not.toHaveBeenCalled();
+      sel.mockRestore();
+
+      // Plain click opens popover after debounce.
+      act(()=>{scroll.dispatchEvent(pointerEvent('pointerdown',{clientX:120,clientY:120,pointerId:4,pointerType:'mouse'}));});
+      fireEvent.click(span,{clientX:120,clientY:120,detail:1});
+      act(()=>{vi.advanceTimersByTime(250);});
+      expect(onHighlightClick).toHaveBeenCalledTimes(1);
+      expect(onHighlightClick.mock.calls[0][0].id).toBe('h1');
+      expect(onHighlightClick.mock.calls[0][1]).toEqual({x:120,y:120});
+    } finally {
+      vi.useRealTimers();
+      view.unmount();
+    }
+  });
+
+  it('ISS-07: keeps scrollTop at 0 on initial page 1 open and across fit-width auto-zoom',async()=>{
+    let api:PaneApi|null=null;
+    const bytes=new Uint8Array([1]);
+    const view=render(<PdfPane bytes={bytes} scale={1.15} annotations={[]} initialPage={1} initialFraction={0} side="source" registerApi={(value)=>{api=value;}}/>);
+    try {
+      await waitFor(()=>expect(api).not.toBeNull());
+      const scroll=view.container.querySelector<HTMLElement>('.pane-scroll')!;
+      expect(scroll.scrollTop).toBe(0);
+      // Simulate initial fit-width zoom firing when scrollTop sits at 0 (or at paddingStart=18).
+      scroll.scrollTop=18;
+      act(()=>{api!.prepareZoom?.();});
+      view.rerender(<PdfPane bytes={bytes} scale={1.63} annotations={[]} initialPage={1} initialFraction={0} side="source" registerApi={(value)=>{api=value;}}/>);
+      expect(scroll.scrollTop).toBe(0);
+    } finally { view.unmount(); }
+  });
+
+  it('caches extractReferences per document and invalidates when bytes change',async()=>{
+    pdf.numPages=2;
+    pdf.getPage.mockImplementation(async(pageNumber:number)=>({
+      getViewport:({scale}:any)=>({width:600*scale,height:800*scale,transform:[scale,0,0,-scale,0,800*scale]}),
+      render:()=>({promise:Promise.resolve(),cancel:pdf.cancel}),
+      getTextContent:async()=>({items:pageNumber===2
+        ? [{str:'References',transform:[1,0,0,12,40,760],width:80},{str:'[1] First cited paper.',transform:[1,0,0,10,40,730],width:180}]
+        : [{str:'Body text',transform:[1,0,0,10,40,760],width:80}]}),
+      getAnnotations:async()=>[],
+      cleanup:pdf.cleanup,
+    }));
+    let api:PaneApi|null=null;
+    const view=render(<PdfPane bytes={new Uint8Array([1])} scale={1} annotations={[]} side="source" registerApi={(value)=>{api=value;}}/>);
+    try {
+      await waitFor(()=>expect(api).not.toBeNull());
+      const first=await api!.extractReferences!();
+      const callsAfterFirst=pdf.getPage.mock.calls.length;
+      const second=await api!.extractReferences!();
+      expect(second).toBe(first);
+      expect(pdf.getPage.mock.calls.length).toBe(callsAfterFirst);
+
+      // Switching document bytes invalidates the cache.
+      view.rerender(<PdfPane bytes={new Uint8Array([2])} scale={1} annotations={[]} side="source" registerApi={(value)=>{api=value;}}/>);
+      await waitFor(()=>expect(pdf.getPage.mock.calls.length).toBeGreaterThan(callsAfterFirst));
+      const nextCalls=pdf.getPage.mock.calls.length;
+      const third=await api!.extractReferences!();
+      expect(third).not.toBe(first);
+      expect(pdf.getPage.mock.calls.length).toBeGreaterThan(nextCalls);
+    } finally { view.unmount(); }
+  });
 });

@@ -1,6 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { resolveAnchorRectPopoverPosition, type AnchorRect, type PopoverPlacement } from "./popoverPosition";
+import { hasOpenDialog } from "./ModalBackdrop";
 
 type Placement = "below" | "above" | "auto";
 
@@ -43,7 +44,7 @@ export default function FloatingLayer({ x, y, placement = "auto", gap = 8, bound
     ? `${anchorRect.left}:${anchorRect.top}:${anchorRect.width}:${anchorRect.height}`
     : "";
 
-  useLayoutEffect(() => {
+  const positionPanel = useCallback(() => {
     const element = ref.current;
     if (!element) return;
     const rect = element.getBoundingClientRect();
@@ -94,16 +95,41 @@ export default function FloatingLayer({ x, y, placement = "auto", gap = 8, bound
     setReady(true);
   }, [x, y, placement, gap, boundsTop, anchorKey, avoid]);
 
+  useLayoutEffect(() => { positionPanel(); }, [positionPanel]);
+
+  // Re-run positioning whenever the panel's real content size changes (e.g. a
+  // streaming AI answer grows the card, or an expanding annotation textarea /
+  // context preview changes its height).  Throttled to one pass per frame.
+  useEffect(() => {
+    const element = ref.current;
+    if (!element || typeof ResizeObserver === "undefined") return;
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => positionPanel());
+    });
+    observer.observe(element);
+    return () => {
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+    };
+  }, [positionPanel]);
+
   useEffect(() => {
     if (!onClose) return;
     const down = (event: PointerEvent) => {
       const target = event.target as Node;
       if (ref.current?.contains(target)) return;
       if (ignore?.current?.contains(target)) return;
+      // A modal dialog is open: an outside click belongs to that dialog, not
+      // this floating surface — unless this layer itself lives inside it.
+      if (hasOpenDialog() && !ref.current?.closest('[role="dialog"][aria-modal="true"], [role="alertdialog"], .modal-backdrop')) return;
       onClose(event);
     };
     const key = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      if (event.isComposing || event.keyCode === 229) return;
+      if (hasOpenDialog() && !ref.current?.closest('[role="dialog"][aria-modal="true"], [role="alertdialog"], .modal-backdrop')) return;
       event.stopPropagation();
       onClose();
     };

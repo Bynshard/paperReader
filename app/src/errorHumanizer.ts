@@ -29,7 +29,7 @@ type Classifier = {
  */
 const CLASSIFIERS: Classifier[] = [
   {
-    test: /\b401\b|unauthori[sz]ed|invalid[ _-]?api[ _-]?key|incorrect api key|invalid[ _-]?key|authentication (?:failed|error)|not (?:logged|signed) in/,
+    test: /\b401\b|unauthori[sz]ed|invalid[ _-]?api[ _-]?key|incorrect api key|invalid[ _-]?key|authentication (?:failed|error)|not (?:logged|signed) in|model credential(?:s)? (?:is |are )?not configured|credential(?:s)? (?:is |are )?not configured|api[ _-]?key (?:is )?(?:not configured|missing|required)|未配置.{0,12}(?:模型|api|凭据|密钥)/,
     title: 'API Key 无效或未配置',
     hint: '请前往「设置 → 模型与 API（DeepSeek）」检查文档翻译所用的 API Key，保存后重试。',
     action: 'open-settings',
@@ -104,4 +104,19 @@ export function cleanIpcError(raw: unknown, fallback = "操作失败，请稍后
     .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|[A-Fa-f0-9]{32,})\b/g, "[已隐藏]")
     .trim();
   return text || fallback;
+}
+
+const AI_CREDENTIAL_PATTERN = /model credential|credential(?:s)?\s+(?:is|are)\s+not configured|未配置.{0,12}(?:模型|api|凭据|密钥)|\b401\b|unauthori[sz]ed|invalid[ _-]?api[ _-]?key|incorrect api key|invalid[ _-]?key|authentication (?:failed|error)|not (?:logged|signed) in/i;
+
+/** Convert raw AI/translation IPC errors into concise, actionable Chinese copy. */
+export function humanizeAiError(raw: unknown, fallback = "请求失败，请稍后重试"): string {
+  const cleaned = cleanIpcError(raw, fallback);
+  if (AI_CREDENTIAL_PATTERN.test(cleaned)) {
+    return "尚未配置 AI 模型凭据或 API Key，请前往设置填写 API Key 或登录 Codex 后重试。";
+  }
+  const human = humanizeError(cleaned);
+  if (human.title !== "任务执行失败") {
+    return `${human.title}：${human.hint}`;
+  }
+  return cleaned;
 }

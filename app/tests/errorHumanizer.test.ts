@@ -1,11 +1,12 @@
 import {describe,it,expect} from 'vitest';
-import {ERROR_ACTION_LABELS,humanizeError,cleanIpcError,type ErrorAction} from '../src/errorHumanizer';
+import {ERROR_ACTION_LABELS,humanizeError,humanizeAiError,cleanIpcError,type ErrorAction} from '../src/errorHumanizer';
 
 type Case = { label: string; raw: string; title: string; action?: ErrorAction };
 
 const cases: Case[] = [
   { label: '401 unauthorized', raw: 'HTTP 401 Unauthorized', title: 'API Key 无效或未配置', action: 'open-settings' },
   { label: 'invalid_api_key', raw: 'openai: invalid_api_key (check your key)', title: 'API Key 无效或未配置', action: 'open-settings' },
+  { label: 'model credential not configured', raw: 'model credential is not configured', title: 'API Key 无效或未配置', action: 'open-settings' },
   { label: 'incorrect API key', raw: 'Error: Incorrect API key provided', title: 'API Key 无效或未配置', action: 'open-settings' },
   { label: '402 insufficient balance', raw: '402 Payment Required: insufficient balance', title: 'API 账户余额不足', action: 'retry' },
   { label: '429 insufficient_quota wins over rate limit', raw: '429 Too Many Requests insufficient_quota', title: 'API 账户余额不足', action: 'retry' },
@@ -50,6 +51,15 @@ describe('humanizeError',()=>{
  it('strips Electron IPC framing from renderer-visible backup errors',()=>{
   expect(cleanIpcError(new Error("Error invoking remote method 'library:backup': Error: 恢复失败"))).toBe('恢复失败');
   expect(cleanIpcError('', '默认提示')).toBe('默认提示');
+ });
+
+ it('humanizes unconfigured AI credential IPC errors into actionable Chinese guidance',()=>{
+  const msg=humanizeAiError(new Error("Error invoking remote method 'ai:action': Error: model credential is not configured"));
+  expect(msg).not.toContain('Error invoking remote method');
+  expect(msg).not.toContain('model credential is not configured');
+  expect(msg).toContain('凭据');
+  expect(msg).toContain('API Key');
+  expect(msg).toContain('Codex');
  });
 
  it('exposes a Chinese label for every suggested action',()=>{

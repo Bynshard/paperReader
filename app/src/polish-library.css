@@ -5,19 +5,20 @@
    ============================================================ */
 
 /* A cleaner surface hierarchy for the library. White cards sit on a cool
-   neutral canvas, while the single green accent carries selection and actions. */
-.app:not(.is-reading) .sidebar { background: #eef3f0; border-right-color: #dbe5e0; }
-.app:not(.is-reading) .main { background: #f6f8f7; }
+   neutral canvas, while the single green accent carries selection and actions.
+   Scoped to light mode so dark/sepia theme tokens stay intact. */
+:root:not([data-theme="dark"]):not([data-theme="sepia"]) .app:not(.is-reading) .sidebar { background: #eef3f0; border-right-color: #dbe5e0; }
+:root:not([data-theme="dark"]):not([data-theme="sepia"]) .app:not(.is-reading) .main { background: #f6f8f7; }
 .app:not(.is-reading) .library { padding: 24px 28px 16px; }
 .app:not(.is-reading) .library-head { margin-bottom: 16px; }
 .app:not(.is-reading) .library-heading h1 { font-size: 21px; letter-spacing: -0.02em; }
 .app:not(.is-reading) .search-box { max-width: 520px; }
-.app:not(.is-reading) .search { height: 40px; border-radius: 12px !important; background: #fff !important; box-shadow: 0 1px 2px rgba(24, 55, 45, 0.04); }
+:root:not([data-theme="dark"]):not([data-theme="sepia"]) .app:not(.is-reading) .search { height: 40px; border-radius: 12px !important; background: #fff; box-shadow: 0 1px 2px rgba(24, 55, 45, 0.04); }
 .app:not(.is-reading) .quick-filters { margin: 0 0 14px; }
-.app:not(.is-reading) .filter-pill { height: 30px; background: #fff; }
-.app:not(.is-reading) .paper-data-table { border-radius: 14px; border-color: #dce6e1; box-shadow: 0 8px 28px rgba(25, 57, 47, 0.05); }
-.app:not(.is-reading) .paper-table-header-scroll { background: #f2f6f4; }
-.app:not(.is-reading) .paper-table-row:hover { background: #fbfdfc; }
+:root:not([data-theme="dark"]):not([data-theme="sepia"]) .app:not(.is-reading) .filter-pill { height: 30px; background: #fff; }
+:root:not([data-theme="dark"]):not([data-theme="sepia"]) .app:not(.is-reading) .paper-data-table { border-radius: 14px; border-color: #dce6e1; box-shadow: 0 8px 28px rgba(25, 57, 47, 0.05); }
+:root:not([data-theme="dark"]):not([data-theme="sepia"]) .app:not(.is-reading) .paper-table-header-scroll { background: #f2f6f4; }
+:root:not([data-theme="dark"]):not([data-theme="sepia"]) .app:not(.is-reading) .paper-table-row:hover { background: #fbfdfc; }
 .app:not(.is-reading) .paper-table-row.inspected { box-shadow: inset 3px 0 0 var(--accent), 0 4px 16px rgba(25, 57, 47, 0.08); }
 
 /* ---------- quick filter pills (Zotero 7 / 小绿鲸) ---------- */
@@ -86,10 +87,16 @@
   position: sticky; right: 0; z-index: 3; background: inherit;
   box-shadow: -8px 0 12px -8px rgba(0, 0, 0, 0.12);
   border-left: 1px solid var(--line);
+  padding: 6px 6px;
 }
 .paper-table-th.col-actions { z-index: 4; }
 .paper-table-row.deleted .paper-table-cell.col-actions { opacity: 0.72; }
 .table-actions { flex-wrap: nowrap; }
+@media (pointer: coarse) {
+  .paper-table-th.col-actions,
+  .paper-table-cell.col-actions { width: 204px !important; min-width: 204px; }
+  .table-actions { min-width: 0; width: 100%; gap: 4px; }
+}
 
 /* Title subtitle: authors + 译 badge + at most two category/tag chips. */
 .table-title-sub {
@@ -104,9 +111,12 @@
 }
 .title-chip {
   flex-shrink: 0; max-width: 88px; padding: 0 5px; border-radius: 999px;
-  background: #f1efe9; border: 1px solid #e7e4da; color: #6a675f;
+  border: 1px solid transparent;
   font-size: 10px; line-height: 15px; overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap;
+}
+:root:not([data-theme="dark"]):not([data-theme="sepia"]) .title-chip {
+  background: #f1efe9; border-color: #e7e4da; color: #6a675f;
 }
 .title-chip.tag { cursor: pointer; }
 .title-chip.tag:hover { color: var(--accent); border-color: var(--accent-line); }
@@ -209,3 +219,13 @@
   border: 1px dashed var(--line); border-radius: 8px;
   color: var(--muted); font-size: 12px; line-height: 1.55;
 }
+
+/* ---------- responsive inspector drawer + batch-bar clearance ---------- */
+@media (max-width: 1050px) {
+  .inspector {
+    position: fixed; right: 0; top: 0; bottom: 0;
+    width: min(360px, 92vw); z-index: 75;
+    box-shadow: var(--shadow-lg);
+  }
+}
+.library:has(.batch-bar) .paper-list { padding-bottom: 84px; }

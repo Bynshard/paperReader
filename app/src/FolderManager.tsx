@@ -5,6 +5,7 @@ import { api } from "./api";
 import { useConfirm } from "./ConfirmDialog";
 import type { Category } from "./types";
 import { folderRows, canParent } from "./folders";
+import { cleanIpcError } from "./errorHumanizer";
 
 export default function FolderManager({ items, onChanged, onClose }: { items: Category[]; onChanged: () => Promise<void>; onClose: () => void }) {
   const askConfirm = useConfirm();
@@ -27,17 +28,18 @@ export default function FolderManager({ items, onChanged, onClose }: { items: Ca
   const run = async (action: () => Promise<string | void>, done: string) => {
     setBusy(true); setError("");
     try { const detail = await action(); await onChanged(); setMessage(detail || done); }
-    catch (e) { setError((e as Error).message); }
+    catch (e) { setError(cleanIpcError(e)); }
     finally { setBusy(false); }
   };
   const save = async () => {
     setBusy(true); setError("");
+    const creating = !id;
     try {
       const saved = await api.saveCategory({ id: id || undefined, name, parent_id: parent || null });
       await onChanged();
-      setId(saved.id);
+      if (creating) { setId(""); setName(""); setParent(""); } else setId(saved.id);
       setMessage("目录已保存");
-    } catch (e) { setError((e as Error).message); }
+    } catch (e) { setError(cleanIpcError(e)); }
     finally { setBusy(false); }
   };
   const remove = () => {
@@ -89,7 +91,7 @@ export default function FolderManager({ items, onChanged, onClose }: { items: Ca
           <label className="inline-label">合并到
             <select aria-label="合并目标目录" disabled={busy} value={mergeTarget} onChange={(event) => setMergeTarget(event.target.value)}>
               <option value="">选择目标目录</option>
-              {rows.filter((row) => row.id !== id).map((row) => <option key={row.id} value={row.id}>{row.path}</option>)}
+              {rows.filter((row) => canParent(items, row.id, id)).map((row) => <option key={row.id} value={row.id}>{row.path}</option>)}
             </select>
           </label>
           <button type="button" className="btn tiny" disabled={busy || !mergeTarget} onClick={merge}><Merge size={13} />合并目录</button>

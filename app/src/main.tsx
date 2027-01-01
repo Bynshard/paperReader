@@ -6,9 +6,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import "./styles.css";
 import "./polish-library.css";
 import "./polish-reader.css";
-import "./polish-pdf-theme.css";
 import "./polish-settings.css";
 import "./polish-chat.css";
+import "./polish-pdf-theme.css";
 import { applyThemeDocument, prefersDarkScheme, readStoredPdfNight, readStoredThemeMode, resolveTheme } from "./theme";
 
 // Apply the saved theme before the first paint so the library never flashes white.

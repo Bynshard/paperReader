@@ -116,7 +116,14 @@ export default function PaperTable(props: Props) {
     onExport: (paper, format) => latest.current.onExport(paper, format),
     // Keep the menu item disabled when the host cannot copy (older desktop build).
     onCopyCitation: latest.current.onCopyCitation ? (paper, format) => latest.current.onCopyCitation?.(paper, format) : undefined,
-    onTrash: (paper) => latest.current.onTrash(paper),
+    onTrash: (paper) => {
+      void askConfirm({
+        title: `将《${paper.title}》移入回收站？`,
+        description: "可以在回收站中恢复。",
+        confirmLabel: "移到回收站",
+        danger: true,
+      }).then((ok) => { if (ok) latest.current.onTrash(paper); });
+    },
     onRestore: (paper) => latest.current.onRestore(paper),
     onPurge: props.onPurge ? (paper) => latest.current.onPurge?.(paper) : undefined,
     onTranslateQuick: latest.current.onTranslateQuick ? (paper) => latest.current.onTranslateQuick?.(paper) : undefined,
@@ -203,7 +210,7 @@ export default function PaperTable(props: Props) {
       },
     },
     {
-      id: "actions", header: "操作", size: 116, minSize: 108, maxSize: 190, enableHiding: false, enableResizing: false,
+      id: "actions", header: "操作", size: latest.current.onAutoTag ? 152 : 120, minSize: latest.current.onAutoTag ? 144 : 112, maxSize: 190, enableHiding: false, enableResizing: false,
       cell: ({ row }) => { const paper = row.original; return <div className="table-actions">
         <button className="icon-btn" aria-label={`阅读 ${paper.title}`} title="打开阅读器" onClick={(event) => { event.stopPropagation(); latest.current.onOpen(paper); }}><BookOpen size={16} /></button>
         <button className="icon-btn" aria-label={`${paper.short_note ? "编辑" : "添加"}速记 ${paper.title}`} title={paper.short_note ? "编辑速记" : "添加速记"} disabled={paper.deleted} onClick={(event) => { event.stopPropagation(); latest.current.onNote(paper); }}><PencilLine size={15} /></button>
@@ -298,12 +305,18 @@ export default function PaperTable(props: Props) {
       }
       return;
     }
-    if (!["ArrowDown", "ArrowUp", "Enter"].includes(event.key)) return;
-    if (event.key === "Enter" && event.target === event.currentTarget && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
-      const paper = inspected ?? props.papers[0];
-      if (paper) { event.preventDefault(); latest.current.onOpen(paper); }
+    // Enter activates the focused row/title; every other focused control keeps
+    // its native activation. It must never fall through to arrow navigation.
+    if (event.key === "Enter") {
+      if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+      if (event.target === event.currentTarget || target.closest?.(".paper-title")) {
+        const rowId = target.closest?.("[data-paper-id]")?.getAttribute("data-paper-id");
+        const paper = (rowId ? props.papers.find((row) => row.id === rowId) : undefined) ?? inspected ?? props.papers[0];
+        if (paper) { event.preventDefault(); latest.current.onOpen(paper); }
+      }
       return;
     }
+    if (!["ArrowDown", "ArrowUp"].includes(event.key)) return;
     event.preventDefault();
     const next = Math.max(0, Math.min(props.papers.length - 1, index + (event.key === "ArrowDown" ? 1 : -1)));
     const paper = props.papers[next];

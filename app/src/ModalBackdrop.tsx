@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 
-const visibleBackdrop = ":is(.modal-backdrop, .confirm-overlay, .shortcuts-backdrop):not([hidden] *)";
+const visibleBackdrop = ":is(.modal-backdrop, .confirm-overlay, .shortcuts-backdrop):not([hidden]):not([hidden] *)";
 
 export function hasOpenDialog() {
   return document.querySelector(visibleBackdrop) !== null;
@@ -18,17 +18,21 @@ function tabStops(backdrop: HTMLElement) {
       getComputedStyle(element).visibility !== "hidden" && element.getClientRects().length > 0);
 }
 
-export default function ModalBackdrop({ children, onClose, busy = false, className = "modal-backdrop" }: {
+export default function ModalBackdrop({ children, onClose, busy = false, className = "modal-backdrop", visible = true }: {
   children: ReactNode;
   onClose: () => void;
   busy?: boolean;
   className?: string;
+  /** When `false` the backdrop stays mounted but hidden (minimised modal). */
+  visible?: boolean;
 }) {
   const backdrop = useRef<HTMLDivElement>(null);
   const pointerStartedOutside = useRef(false);
   const pointerEndedOutside = useRef(false);
+  const wasVisible = useRef(visible);
 
   useLayoutEffect(() => {
+    if (!visible) return;
     const panel = backdrop.current;
     if (!panel || topBackdrop() !== panel) return;
     const previous = document.activeElement;
@@ -42,7 +46,18 @@ export default function ModalBackdrop({ children, onClose, busy = false, classNa
     };
   }, []);
 
+  // Re-focus the panel when the modal is restored (visible: false → true).
   useEffect(() => {
+    const panel = backdrop.current;
+    if (!panel) return;
+    if (visible && !wasVisible.current && topBackdrop() === panel) {
+      (tabStops(panel)[0] ?? panel).focus();
+    }
+    wasVisible.current = visible;
+  }, [visible]);
+
+  useEffect(() => {
+    if (!visible) return;
     const keyDown = (event: KeyboardEvent) => {
       const panel = backdrop.current;
       if (!panel || topBackdrop() !== panel || event.isComposing || event.keyCode === 229) return;
@@ -62,11 +77,12 @@ export default function ModalBackdrop({ children, onClose, busy = false, classNa
     };
     window.addEventListener("keydown", keyDown, true);
     return () => window.removeEventListener("keydown", keyDown, true);
-  }, [busy, onClose]);
+  }, [busy, onClose, visible]);
 
   return <div
     ref={backdrop}
     className={className}
+    hidden={!visible}
     tabIndex={-1}
     onPointerDown={(event) => {
       pointerStartedOutside.current = event.target === event.currentTarget;
@@ -77,7 +93,7 @@ export default function ModalBackdrop({ children, onClose, busy = false, classNa
     onClick={(event) => {
       const outside = pointerStartedOutside.current && pointerEndedOutside.current && event.target === event.currentTarget;
       pointerStartedOutside.current = false;
-      if (outside && !busy) onClose();
+      if (outside && !busy && visible) onClose();
     }}
   >
     {children}

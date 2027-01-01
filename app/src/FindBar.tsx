@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { CaseSensitive, ChevronDown, ChevronUp, Loader2, Search, X } from "lucide-react";
+import { cleanIpcError } from "./errorHumanizer";
 import type { FindMatch, PaneApi } from "./PdfPane";
 
 type Props = {
@@ -13,16 +14,20 @@ type Props = {
   /** Prefer a hit on this one-based page (the page the user clicked in the library). */
   preferredPage?: number;
   pages?: ReadonlySet<number>;
+  /** Which pane the find runs against (source vs translated). */
+  side?: "source" | "translated";
+  onSideChange?: (side: "source" | "translated") => void;
 };
 
 /** In-document find bar: debounced search, case option, all-hit highlights. */
-export default function FindBar({ pane, onJump, onResults, onClose, query, onQueryChange, focusRequest, preferredPage, pages }: Props) {
+export default function FindBar({ pane, onJump, onResults, onClose, query, onQueryChange, focusRequest, preferredPage, pages, side = "source", onSideChange }: Props) {
   const [matches, setMatches] = useState<FindMatch[] | null>(null);
   const [index, setIndex] = useState(0);
   const [busy, setBusy] = useState(false);
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [error, setError] = useState("");
   const input = useRef<HTMLInputElement>(null);
+  const lastFocus = useRef<number | undefined>(undefined);
   const token = useRef(0);
   const attempts = useRef(0);
   const debounceTimer = useRef(0);
@@ -36,7 +41,15 @@ export default function FindBar({ pane, onJump, onResults, onClose, query, onQue
     window.clearTimeout(retryTimer.current);
   }, []);
 
-  useEffect(() => { input.current?.focus(); input.current?.select(); }, [focusRequest]);
+  useEffect(() => {
+    // Auto-focus only on first mount or when a fresh focus request arrives; a
+    // rerender from unrelated props must not steal the user's current focus.
+    if (lastFocus.current === undefined || focusRequest > lastFocus.current) {
+      input.current?.focus();
+      input.current?.select();
+    }
+    lastFocus.current = focusRequest;
+  }, [focusRequest]);
 
   const land = useCallback((rows: FindMatch[], next: number) => {
     const match = rows[next];
@@ -77,7 +90,7 @@ export default function FindBar({ pane, onJump, onResults, onClose, query, onQue
       setMatches(rows); setIndex(next); land(rows, next);
     } catch (e) {
       if (current !== token.current) return;
-      setError((e as Error).message); setMatches([]); onResults([], 0);
+      setError(cleanIpcError(e, "查找失败，请稍后重试")); setMatches([]); onResults([], 0);
     } finally {
       if (scan.current === controller) scan.current = undefined;
       if (current === token.current) setBusy(false);
@@ -109,9 +122,18 @@ export default function FindBar({ pane, onJump, onResults, onClose, query, onQue
     <input ref={input} aria-label="文内查找关键词" placeholder="在本文中查找…" value={query}
       onChange={(event) => { cancelPending(); onQueryChange(event.target.value); }}
       onKeyDown={(event) => {
-        if (event.key === "Enter" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) { event.preventDefault(); if (matches && matches.length) step(event.shiftKey ? -1 : 1); else void run(query.trim()); }
-        if (event.key === "Escape") { event.stopPropagation(); onClose(); }
+        if (event.key === "Enter" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
+          event.preventDefault();
+          if (busy) return;
+          if (matches && matches.length) step(event.shiftKey ? -1 : 1);
+          else void run(query.trim());
+        }
+        if (event.key === "Escape" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) { event.stopPropagation(); onClose(); }
       }} />
+    {onSideChange && <div className="segmented find-side-toggle" role="group" aria-label="查找原文或译文">
+      <button type="button" className={side === "source" ? "on" : ""} aria-pressed={side === "source"} onClick={() => onSideChange("source")}>原文</button>
+      <button type="button" className={side === "translated" ? "on" : ""} aria-pressed={side === "translated"} onClick={() => onSideChange("translated")}>译文</button>
+    </div>}
     <button className={caseSensitive ? "icon-btn on" : "icon-btn"} aria-label="区分大小写" aria-pressed={caseSensitive} title="区分大小写" onClick={() => { cancelPending(); setCaseSensitive((value) => !value); }}><CaseSensitive size={15} /></button>
     <span className="find-count" role="status">
       {busy ? <Loader2 className="spin" size={13} /> : matches === null ? "" : matches.length ? `${index + 1}/${matches.length}` : "无匹配"}

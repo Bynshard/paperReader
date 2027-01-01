@@ -51,11 +51,18 @@ type Listener = (state: ParseJobState) => void;
 
 type InternalJob = ParseJobState & {
   controller: AbortController;
-  listeners: Set<Listener>;
   promise?: Promise<void>;
 };
 
 const jobs = new Map<string, InternalJob>();
+
+/**
+ * Subscriptions live independently of the `jobs` map so a Reader can register
+ * its listener *before* `startParseJob` has created the job (the UI may mount
+ * and subscribe while the PDF is still being fetched). `notify` broadcasts to
+ * this map, never to a per-job listener set that might not exist yet.
+ */
+const listenersByKey = new Map<string, Set<Listener>>();
 
 function snapshot(job: InternalJob): ParseJobState {
   return {
@@ -68,7 +75,9 @@ function snapshot(job: InternalJob): ParseJobState {
 
 function notify(job: InternalJob) {
   const state = snapshot(job);
-  for (const listener of [...job.listeners]) {
+  const listeners = listenersByKey.get(job.key);
+  if (!listeners) return;
+  for (const listener of [...listeners]) {
     try { listener(state); } catch { /* UI listeners must not stop the task */ }
   }
 }
@@ -79,11 +88,20 @@ export function getParseJob(key: string): ParseJobState | null {
 }
 
 export function subscribeParseJob(key: string, listener: Listener): () => void {
+  let set = listenersByKey.get(key);
+  if (!set) {
+    set = new Set();
+    listenersByKey.set(key, set);
+  }
+  set.add(listener);
   const job = jobs.get(key);
-  if (!job) return () => undefined;
-  job.listeners.add(listener);
-  listener(snapshot(job));
-  return () => { job.listeners.delete(listener); };
+  if (job) listener(snapshot(job));
+  return () => {
+    const current = listenersByKey.get(key);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) listenersByKey.delete(key);
+  };
 }
 
 export function cancelParseJob(key: string): boolean {
@@ -155,7 +173,7 @@ export function startParseJob(options: BackgroundParseOptions): ParseJobState {
   const job: InternalJob = {
     key: options.key, running: true, done: 0, total: options.targets.length,
     current: options.targets[0] ?? 0, progress: "", error: "", cancelled: false,
-    failed: 0, startedAt: Date.now(), controller, listeners: new Set(),
+    failed: 0, startedAt: Date.now(), controller,
   };
   jobs.set(options.key, job);
   notify(job);

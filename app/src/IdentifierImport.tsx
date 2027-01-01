@@ -2,6 +2,8 @@ import ModalBackdrop from "./ModalBackdrop";
 import { useEffect, useRef, useState } from "react";
 import { ArrowDownToLine, FileUp, Link2, Loader2, X } from "lucide-react";
 import { api, newRequestId } from "./api";
+import { cleanIpcError } from "./errorHumanizer";
+import { writeClipboard } from "./clipboard";
 
 type Destination = { id: string; name: string };
 type Result = {
@@ -41,6 +43,8 @@ export default function IdentifierImport({ open = true, onClose, onImported, des
   const requestIdRef = useRef("");
   const stopTraceRef = useRef<(() => void) | null>(null);
   const mounted = useRef(true);
+  const wasOpen = useRef(open);
+  const sessionRef = useRef(0);
 
   useEffect(() => {
     mounted.current = true;
@@ -51,6 +55,28 @@ export default function IdentifierImport({ open = true, onClose, onImported, des
     };
   }, []);
 
+  // A fresh import session whenever the dialog is (re)opened: clear any stale
+  // form input, result, error, diagnostics and attachment state.
+  useEffect(() => {
+    if (open && !wasOpen.current) {
+      stopTrace();
+      sessionRef.current += 1;
+      requestIdRef.current = "";
+      setInput("");
+      setBusy(false);
+      setError("");
+      setResult(null);
+      setRunDestination(null);
+      setLogs([]);
+      setShowDiagnostics(false);
+      setCopied(false);
+      setAttaching(false);
+      setAttached(false);
+    }
+    wasOpen.current = open;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
   const stopTrace = () => {
     stopTraceRef.current?.();
     stopTraceRef.current = null;
@@ -60,6 +86,7 @@ export default function IdentifierImport({ open = true, onClose, onImported, des
     const value = input.trim();
     if (!value) { setError("请输入 arXiv ID / 链接，或 DOI"); return; }
     if (busy) return;
+    const session = sessionRef.current;
     const requestId = newRequestId();
     const destinationSnapshot = destination ? { ...destination } : null;
     requestIdRef.current = requestId;
@@ -74,7 +101,7 @@ export default function IdentifierImport({ open = true, onClose, onImported, des
       const response = (await (destinationSnapshot
         ? api.importIdentifier(value, requestId, destinationSnapshot.id)
         : api.importIdentifier(value, requestId))) as Result & { status?: string };
-      if (!mounted.current) return;
+      if (!mounted.current || session !== sessionRef.current) return;
       setResult(response);
       if (Array.isArray(response?.diagnostics)) setLogs(response.diagnostics);
       if (response?.status === "imported") {
@@ -85,15 +112,15 @@ export default function IdentifierImport({ open = true, onClose, onImported, des
         const joined = response.category_assigned && destinationSnapshot;
         onImported(`已存在这篇论文：${title}${joined ? `，已加入「${destinationSnapshot.name}」` : ""}`);
       } else if (response?.status === "error") {
-        setError(response.error || "导入失败");
+        setError(cleanIpcError(response.error || "导入失败"));
       } else if (response?.error) {
-        setError(response.error);
+        setError(cleanIpcError(response.error));
       }
     } catch (e) {
-      if (mounted.current) setError((e as Error).message);
+      if (mounted.current && session === sessionRef.current) setError(cleanIpcError(e));
     } finally {
       stopTrace();
-      if (mounted.current) setBusy(false);
+      if (mounted.current && session === sessionRef.current) setBusy(false);
     }
   };
 
@@ -108,25 +135,40 @@ export default function IdentifierImport({ open = true, onClose, onImported, des
       const title = result.title || (paper as { title?: string } | undefined)?.title || "论文";
       onImported(`已将 PDF 添加到《${title}》`, paper);
     } catch (e) {
-      setError((e as Error).message);
+      // A user dismissing the file picker is not an error — stay quiet.
+      const message = cleanIpcError(e, "");
+      if (/已取消|cancel/i.test(message)) { setAttaching(false); return; }
+      setError(message);
     } finally {
       setAttaching(false);
     }
   };
 
   const copyDiagnostics = async () => {
-    await api.copyIdentifierDiagnostics?.(logs.join("\n"));
-    setCopied(true);
+    const text = logs.join("\n");
+    try {
+      if (api.copyIdentifierDiagnostics) await api.copyIdentifierDiagnostics(text);
+      else await writeClipboard(text);
+      setCopied(true);
+    } catch {
+      try {
+        // Legacy clipboard fallback when the desktop bridge is unavailable.
+        await writeClipboard(text);
+        setCopied(true);
+      } catch (fallbackError) {
+        setError(cleanIpcError(fallbackError, "复制日志失败"));
+      }
+    }
   };
 
   if (!open) return null;
   const activeDestination = runDestination ?? destination;
   const joined = result?.status === "duplicate" && result.category_assigned && activeDestination;
-  return <ModalBackdrop onClose={onClose} busy={false}>
+  return <ModalBackdrop onClose={onClose} busy={busy || attaching}>
     <form className="modal identifier-import" onClick={(event) => event.stopPropagation()} onSubmit={(event) => { event.preventDefault(); void submit(); }}>
       <header className="modal-head">
         <div><h2>通过 DOI / arXiv 导入</h2><p className="muted small">自动下载开放 PDF 并补全标题、作者、年份、期刊与摘要。</p></div>
-        <button type="button" className="icon-btn" aria-label="关闭标识符导入" onClick={onClose}><X size={18} /></button>
+        <button type="button" className="icon-btn" aria-label="关闭标识符导入" disabled={busy || attaching} onClick={onClose}><X size={18} /></button>
       </header>
       <label className="field">arXiv ID、arXiv 链接或 DOI
         <input aria-label="DOI 或 arXiv ID" autoFocus value={input} placeholder="例如 2409.19256 / https://arxiv.org/abs/2409.19256 / 10.1145/3600006.3613139" onChange={(event) => setInput(event.target.value)} disabled={busy} />
@@ -145,7 +187,7 @@ export default function IdentifierImport({ open = true, onClose, onImported, des
       {result?.metadata_only && result.status !== "imported" && <p className="muted small">这篇论文目前只有题录，尚未关联 PDF。</p>}
       {result?.metadata_only && result.paper_id && !attached && <button type="button" className="btn tiny" disabled={attaching} onClick={() => void attachLocal()}><FileUp size={13} />{attaching ? "正在添加…" : "选择本地 PDF"}</button>}
       {attached && <p className="report-box" role="status">已添加本地 PDF。</p>}
-      {(error || result?.status === "error") && onImportLocal && <button type="button" className="btn tiny" onClick={onImportLocal}><FileUp size={13} />从本地导入 PDF</button>}
+      {(error || result?.status === "error") && onImportLocal && <button type="button" className="btn tiny" onClick={() => { onClose(); onImportLocal(); }}><FileUp size={13} />从本地导入 PDF</button>}
       {busy && <p className="muted small" role="status"><Loader2 className="spin" size={13} /> 正在解析标识符、下载 PDF 并入库…</p>}
       <div className="identifier-diagnostics">
         <button type="button" className="link" onClick={() => setShowDiagnostics((value) => !value)}>诊断日志</button>
@@ -154,8 +196,8 @@ export default function IdentifierImport({ open = true, onClose, onImported, des
         {copied && <span className="muted small" role="status">已复制日志</span>}
       </div>
       <div className="modal-actions">
-        <button type="button" className="btn" onClick={onClose}>关闭</button>
-        <button className="btn primary" disabled={busy || !input.trim()}><ArrowDownToLine size={15} />{busy ? "导入中…" : "开始导入"}</button>
+        <button type="button" className="btn" disabled={busy || attaching} onClick={onClose}>关闭</button>
+        <button className="btn primary" disabled={busy || attaching || !input.trim()}><ArrowDownToLine size={15} />{busy ? "导入中…" : "开始导入"}</button>
       </div>
     </form>
   </ModalBackdrop>;

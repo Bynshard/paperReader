@@ -19,6 +19,7 @@ import SynthesisModal from "./SynthesisModal";
 import LibraryAgentModal from "./LibraryAgentModal";
 import { useConfirm } from "./ConfirmDialog";
 import { api } from "./api";
+import { cleanIpcError, humanizeAiError } from "./errorHumanizer";
 import type { CitationFormat } from "./PaperMenu";
 import type { JobProgress } from "./PaperTable";
 import { jobPercent } from "./PaperTable";
@@ -81,6 +82,7 @@ export default function App() {
   }, []);
   const tabsRef = useRef<WorkspaceTab[]>([]);
   tabsRef.current = tabs;
+  const closingTabsRef = useRef(new Set<string>());
   const completedSync = useRef<string>();
   const openRequest = useRef(0);
   const readerJumpSequence = useRef(0);
@@ -116,6 +118,7 @@ export default function App() {
   const [zotero, setZotero] = useState<{ open: boolean; probe: any; busy: boolean; report: any; selected: string[]; copy: boolean; dataDir: string; linkedBase: string }>({
     open: false, probe: null, busy: false, report: null, selected: [], copy: true, dataDir: "", linkedBase: "",
   });
+  const [zoteroAction, setZoteroAction] = useState<"probe" | "import" | null>(null);
 
   useEffect(() => {
     if (activeTabId !== "library" && !tabs.some((tab) => tab.paper.id === activeTabId)) setActiveTabId("library");
@@ -230,6 +233,20 @@ export default function App() {
     .find((message): message is string => !!message && /尚未配对|配对已失效/.test(message));
   const unpaired = !!pairingError;
   const localImport = desktopClient && !unpaired;
+  // Keep an active folder/tag view attached to the live taxonomy: follow
+  // renames, and fall back to the full library when the entry is deleted.
+  useEffect(() => {
+    if (!taxQuery.data) return;
+    setFilter((current) => {
+      if (current.kind === "category") {
+        const found = taxQuery.data.categories.find((category) => category.id === current.id);
+        if (!found) return { kind: "all" };
+        return found.name === current.name ? current : { ...current, name: found.name };
+      }
+      if (current.kind === "tag" && !taxQuery.data.tags.some((tag) => tag.name === current.name)) return { kind: "all" };
+      return current;
+    });
+  }, [taxQuery.data]);
   useEffect(() => {
     if (pageQuery.data && offset >= pageQuery.data.total && offset > 0) setOffset(Math.max(0, Math.floor((pageQuery.data.total - 1) / 100) * 100));
   }, [pageQuery.data, offset]);
@@ -267,7 +284,7 @@ export default function App() {
       await writeClipboard(text);
       setToast(format === "gbt7714" ? `已复制 GB/T 7714 引文：${paper.title.slice(0, 36)}` : `已复制 BibTeX：${paper.title.slice(0, 36)}`);
     } catch (e) {
-      setToast(`复制引文失败：${(e as Error).message}`);
+      setToast(`复制引文失败：${cleanIpcError(e)}`);
     }
   };
 
@@ -278,7 +295,7 @@ export default function App() {
       await reload();
       setToast(`导入文献 ${result.imported} 篇${result.duplicates ? `，跳过重复 ${result.duplicates} 篇` : ""}${result.failed ? `，失败 ${result.failed} 篇` : ""}`);
     } catch (e) {
-      setToast(`导入文献清单失败：${(e as Error).message}`);
+      setToast(`导入文献清单失败：${cleanIpcError(e)}`);
     }
   };
 
@@ -317,7 +334,7 @@ export default function App() {
   }), [client, refreshCloud]);
 
   useEffect(() => { const timer = setTimeout(() => { setSearch(query); setOffset(0); }, 200); return () => clearTimeout(timer); }, [query]);
-  useEffect(() => { api.appInfo().then((value) => { setInfo(value); setAppInfoError(""); }).catch((e) => setAppInfoError(String((e as Error)?.message || e))); }, []);
+  useEffect(() => { api.appInfo().then((value) => { setInfo(value); setAppInfoError(""); }).catch((e) => setAppInfoError(cleanIpcError(e))); }, []);
   useEffect(() => { const timer = setTimeout(() => setToast(null), 3200); return () => clearTimeout(timer); }, [toast]);
   useEffect(() => {
     if (!navOpen) return;
@@ -360,6 +377,7 @@ export default function App() {
     if (request !== openRequest.current) return;
     setActiveTabId(id);
     setTabs((current) => current.map((tab) => tab.paper.id === id ? { ...tab, lastActive: Date.now() } : tab));
+    if (id === "library") void client.invalidateQueries({ queryKey: ["papers"] });
   };
   const openTab = async (paper: Paper, jump?: ReaderJump) => {
     const request = openRequest.current;
@@ -406,29 +424,36 @@ export default function App() {
     });
   };
   const closeTab = async (id: string) => {
-    const status = await readerFlushers.current.get(id)?.();
-    const paper = tabsRef.current.find((tab) => tab.paper.id === id)?.paper;
-    if (status === "blocked") {
-      setActiveTabId(id);
-      setToast(`《${paper?.title ?? "当前论文"}》的草稿未保存。请处理冲突或复制当前文本后再关闭。`);
-      return;
+    if (closingTabsRef.current.has(id)) return;
+    closingTabsRef.current.add(id);
+    try {
+      const status = await readerFlushers.current.get(id)?.();
+      const paper = tabsRef.current.find((tab) => tab.paper.id === id)?.paper;
+      if (status === "blocked") {
+        setActiveTabId(id);
+        setToast(`《${paper?.title ?? "当前论文"}》的草稿未保存。请处理冲突或复制当前文本后再关闭。`);
+        return;
+      }
+      if (status === "draft" && !await askConfirm({
+        title: "保留草稿并关闭标签？",
+        description: `《${paper?.title ?? "当前论文"}》的草稿已保存在本机，重开后可以继续编辑。`,
+        confirmLabel: "保留草稿并关闭",
+      })) return;
+      removeTabs([id]);
+      void client.invalidateQueries({ queryKey: ["papers"] });
+    } finally {
+      closingTabsRef.current.delete(id);
     }
-    if (status === "draft" && !await askConfirm({
-      title: "保留草稿并关闭标签？",
-      description: `《${paper?.title ?? "当前论文"}》的草稿已保存在本机，重开后可以继续编辑。`,
-      confirmLabel: "保留草稿并关闭",
-    })) return;
-    removeTabs([id]);
-    void client.invalidateQueries({ queryKey: ["papers"] });
   };
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || hasOpenDialog()) return;
-      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "w" && activeTabId !== "library") {
+      if (event.defaultPrevented || event.isComposing) return;
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "w") {
         event.preventDefault();
-        closeTab(activeTabId);
+        if (!hasOpenDialog() && activeTabId !== "library") void closeTab(activeTabId);
         return;
       }
+      if (hasOpenDialog()) return;
       if (event.ctrlKey && event.key === "Tab") {
         event.preventDefault();
         const ids = ["library", ...tabs.map((tab) => tab.paper.id)];
@@ -447,7 +472,7 @@ export default function App() {
     try {
       const paper = await api.getPaper(summary.id);
       if (request === openRequest.current && inspection === inspectRequest.current) { await openTab(paper, jump); setNavOpen(false); }
-    } catch (e) { if (request === openRequest.current && inspection === inspectRequest.current) setToast(`打开失败：${String(e)}`); }
+    } catch (e) { if (request === openRequest.current && inspection === inspectRequest.current) setToast(`打开失败：${cleanIpcError(e)}`); }
   };
 
   const inspectPaper = async (summary: PaperSummary) => {
@@ -455,12 +480,16 @@ export default function App() {
     const request = ++inspectRequest.current;
     if (inspectorFlush.current && !await inspectorFlush.current()) return;
     if (request !== inspectRequest.current) return;
-    setInspect({ summary, paper: null, loading: true });
+    setInspect((current) => current?.summary.id === summary.id && current.paper
+      ? { ...current, summary, loading: false, error: undefined }
+      : { summary, paper: null, loading: true });
     try {
       const paper = await api.getPaper(summary.id);
       if (request === inspectRequest.current) setInspect({ summary, paper, loading: false });
     } catch (e) {
-      if (request === inspectRequest.current) setInspect({ summary, paper: null, loading: false, error: String((e as Error).message || e) });
+      if (request === inspectRequest.current) setInspect((current) => current?.summary.id === summary.id && current.paper
+        ? { ...current, loading: false, error: cleanIpcError(e) }
+        : { summary, paper: null, loading: false, error: cleanIpcError(e) });
     }
   };
 
@@ -510,7 +539,7 @@ export default function App() {
       setToast(results.length === 0 ? "未选择文件" : `导入 ${imported} 篇${dup ? `，跳过重复 ${dup} 篇` : ""}${failed.length ? `，失败 ${failed.length} 篇` : ""}`);
       if (importedIds.length) void backfillMetadata(importedIds);
     } catch (e) {
-      setToast(`导入失败：${String((e as Error).message || e)}`);
+      setToast(`导入失败：${cleanIpcError(e)}`);
     } finally {
       setImporting(false);
     }
@@ -535,7 +564,7 @@ export default function App() {
       setToast(`拖入导入 ${imported} 篇${duplicate ? `，跳过重复 ${duplicate} 篇` : ""}${failed ? `，失败 ${failed} 篇` : ""}`);
       if (importedIds.length) void backfillMetadata(importedIds);
     } catch (e) {
-      setToast(`导入失败：${(e as Error).message}`);
+      setToast(`导入失败：${cleanIpcError(e)}`);
     } finally {
       setImporting(false);
     }
@@ -545,25 +574,33 @@ export default function App() {
     try {
       const result = await api.bulkSetStatus(ids, read_status);
       void client.invalidateQueries({ queryKey: ["papers"] });
+      if (inspect && ids.includes(inspect.summary.id)) {
+        try {
+          const fresh = await api.getPaper(inspect.summary.id);
+          updatePaper(fresh);
+        } catch { /* keep the open panel usable if the refresh races deletion */ }
+      }
       setToast(`已将 ${result.updated} 篇标记为${read_status === "read" ? "已读" : "未读"}`);
-    } catch (e) { setToast(`批量更新失败：${(e as Error).message}`); }
+    } catch (e) { setToast(`批量更新失败：${cleanIpcError(e)}`); }
   };
-  const trashMany = async (ids: string[]) => {
-    const ok = await askConfirm({
-      title: `将所选的 ${ids.length} 篇论文移入回收站？`,
-      description: "可以在回收站中恢复。",
-      confirmLabel: "移到回收站",
-      danger: true,
-    });
-    if (!ok) return;
+  const trashMany = async (ids: string[], skipConfirm = false) => {
+    if (!skipConfirm) {
+      const ok = await askConfirm({
+        title: `将所选的 ${ids.length} 篇论文移入回收站？`,
+        description: "可以在回收站中恢复。",
+        confirmLabel: "移到回收站",
+        danger: true,
+      });
+      if (!ok) return;
+    }
     if (inspect && ids.includes(inspect.summary.id) && !await closeInspector()) return;
     try { const result = await api.bulkTrash(ids); removeTabs(ids); setToast(`已移入回收站 ${result.updated} 篇`); await reload(); }
-    catch (e) { setToast(`批量移入回收站失败：${(e as Error).message}`); }
+    catch (e) { setToast(`批量移入回收站失败：${cleanIpcError(e)}`); }
   };
   const restoreMany = async (ids: string[]) => {
     if (inspect && ids.includes(inspect.summary.id) && !await closeInspector()) return;
     try { const result = await api.bulkRestore(ids); setToast(`已恢复 ${result.updated} 篇`); await reload(); }
-    catch (e) { setToast(`批量恢复失败：${(e as Error).message}`); }
+    catch (e) { setToast(`批量恢复失败：${cleanIpcError(e)}`); }
   };
   const purgeMany = async (ids: string[]) => {
     const ok = await askConfirm({
@@ -578,11 +615,11 @@ export default function App() {
       const result = await api.bulkPurge(ids);
       removeTabs(ids.filter((id) => !result.failed.some((failure) => failure.paper_id === id)));
       await reload();
-      const failed = result.failed.length ? `，失败 ${result.failed.length} 篇。 ${result.failed[0].error}` : "";
+      const failed = result.failed.length ? `，失败 ${result.failed.length} 篇。 ${cleanIpcError(result.failed[0].error)}` : "";
       const retained = result.retained_files ? `。仍有 ${result.retained_files} 个附件未能清理` : "";
       setToast(`已永久删除 ${result.purged} 篇${failed}${retained}`);
     }
-    catch (e) { setToast(`批量删除失败：${(e as Error).message}`); }
+    catch (e) { setToast(`批量删除失败：${cleanIpcError(e)}`); }
   };
   const emptyTrash = async () => {
     const ok = await askConfirm({
@@ -601,10 +638,10 @@ export default function App() {
       }));
       removeTabs(checked.filter((id): id is string => id !== null));
       await reload();
-      const removed = result.failed.length ? `删除 ${result.purged} 篇，仍有 ${result.failed.length} 篇留在回收站。 ${result.failed[0].error}` : `回收站已清空，删除 ${result.purged} 篇`;
+      const removed = result.failed.length ? `删除 ${result.purged} 篇，仍有 ${result.failed.length} 篇留在回收站。 ${cleanIpcError(result.failed[0].error)}` : `回收站已清空，删除 ${result.purged} 篇`;
       setToast(result.retained_files ? `${removed}。仍有 ${result.retained_files} 个附件未能清理` : removed);
     }
-    catch (e) { setToast(`清空回收站失败：${(e as Error).message}`); }
+    catch (e) { setToast(`清空回收站失败：${cleanIpcError(e)}`); }
   };
   const trackJob = (paperId: string, jobId: string) => {
     jobsById.current[jobId] = paperId;
@@ -627,7 +664,7 @@ export default function App() {
         started++;
       }
       setToast(`已加入翻译队列：${started} 篇`);
-    } catch (e) { setToast(`批量翻译失败（已加入 ${started} 篇）：${(e as Error).message}`); }
+    } catch (e) { setToast(`批量翻译失败（已加入 ${started} 篇）：${humanizeAiError(e)}`); }
   };
 
   const autoTagPaper = async (paper: Pick<PaperSummary, "id" | "title">) => {
@@ -638,7 +675,7 @@ export default function App() {
       await reload();
       setToast(`已读完全文，新增标签：${result.tags.map((tag) => `#${tag}`).join("、")}`);
     } catch (e) {
-      setToast(`AI 全文标签失败：${(e as Error).message}`);
+      setToast(`AI 全文标签失败：${humanizeAiError(e)}`);
     }
   };
   const autoTagMany = async (ids: string[]) => {
@@ -655,7 +692,7 @@ export default function App() {
       setToast(`已读完 ${completed} 篇论文并更新筛选标签`);
     } catch (e) {
       await reload();
-      setToast(`AI 全文标签完成 ${completed}/${ids.length} 篇：${(e as Error).message}`);
+      setToast(`AI 全文标签完成 ${completed}/${ids.length} 篇：${humanizeAiError(e)}`);
     }
   };
 
@@ -665,7 +702,7 @@ export default function App() {
       const { job_id } = await api.startTranslate(paper.id, undefined, undefined, false);
       trackJob(paper.id, job_id);
       setToast(`已开始快速翻译：${paper.title.slice(0, 40)}`);
-    } catch (e) { setToast(`启动翻译失败：${(e as Error).message}`); }
+    } catch (e) { setToast(`启动翻译失败：${humanizeAiError(e)}`); }
   };
 
   /** Batch G5: menu 导出译文 PDF (only offered for papers with a translation). */
@@ -674,7 +711,7 @@ export default function App() {
       const result = await api.exportPdf({ paperId: paper.id, kind: "translated" });
       if (result.download) setToast("已开始下载译文 PDF");
       else if (result.saved) setToast(`已导出译文 PDF${result.path ? `：${result.path}` : ""}`);
-    } catch (e) { setToast(`导出译文失败：${(e as Error).message}`); }
+    } catch (e) { setToast(`导出译文失败：${cleanIpcError(e)}`); }
   };
 
   /** Batch G5: menu 打开文件位置 — resolve the primary version first. */
@@ -686,7 +723,7 @@ export default function App() {
       if (!version) { setToast("这篇论文还没有可定位的 PDF 文件"); return; }
       const result = await api.revealVersion({ paperId: paper.id, kind: version.kind, versionId: version.id });
       if (!result.ok) setToast(result.error || "当前环境无法打开文件管理器，请在桌面端操作");
-    } catch (e) { setToast(`打开文件位置失败：${(e as Error).message}`); }
+    } catch (e) { setToast(`打开文件位置失败：${cleanIpcError(e)}`); }
   };
 
   const updatePaper = (paper: Paper) => {
@@ -706,28 +743,31 @@ export default function App() {
 
   const toggleFavorite = async (paper: PaperSummary) => {
     try { updatePaper(await api.updatePaper(paper.id, { favorite: !paper.favorite })); }
-    catch (error) { setToast(`更新星标失败：${(error as Error).message}`); }
+    catch (error) { setToast(`更新星标失败：${cleanIpcError(error)}`); }
   };
   const cycleStatus = async (paper: PaperSummary) => {
     const next = paper.read_status === "unread" ? "reading" : paper.read_status === "reading" ? "read" : "unread";
-    try { await api.updatePaper(paper.id, { read_status: next }); void client.invalidateQueries({ queryKey: ["papers"] }); }
-    catch (e) { setToast(`更新阅读状态失败：${(e as Error).message}`); }
+    try { updatePaper(await api.updatePaper(paper.id, { read_status: next })); }
+    catch (e) { setToast(`更新阅读状态失败：${cleanIpcError(e)}`); }
   };
-  const trash = async (paper: PaperSummary) => {
-    const ok = await askConfirm({
-      title: `将《${paper.title}》移入回收站？`,
-      description: "可以在回收站中恢复。",
-      confirmLabel: "移到回收站",
-    });
-    if (!ok) return;
+  const trash = async (paper: PaperSummary, skipConfirm = false) => {
+    if (!skipConfirm) {
+      const ok = await askConfirm({
+        title: `将《${paper.title}》移入回收站？`,
+        description: "可以在回收站中恢复。",
+        confirmLabel: "移到回收站",
+        danger: true,
+      });
+      if (!ok) return;
+    }
     if (inspect?.summary.id === paper.id && !await closeInspector()) return;
     try { await api.trash(paper.id); removeTabs([paper.id]); setToast(`已移到回收站：${paper.title.slice(0, 40)}`); await reload(); }
-    catch (e) { setToast(`移入回收站失败：${(e as Error).message}`); }
+    catch (e) { setToast(`移入回收站失败：${cleanIpcError(e)}`); }
   };
   const restore = async (paper: PaperSummary) => {
     if (inspect?.summary.id === paper.id && !await closeInspector()) return;
     try { await api.restore(paper.id); setToast(`已恢复：${paper.title.slice(0, 40)}`); await reload(); }
-    catch (e) { setToast(`恢复失败：${(e as Error).message}`); }
+    catch (e) { setToast(`恢复失败：${cleanIpcError(e)}`); }
   };
   const purge = async (paper: PaperSummary) => {
     const ok = await askConfirm({
@@ -745,7 +785,7 @@ export default function App() {
       const retained = result.retained_files?.length;
       setToast(retained ? `题录已删除，仍有 ${retained} 个附件未能清理` : `已永久删除：${paper.title.slice(0, 40)}`);
     }
-    catch (e) { setToast(`永久删除失败：${(e as Error).message}`); }
+    catch (e) { setToast(`永久删除失败：${cleanIpcError(e)}`); }
   };
 
   const exportPaper = async (paper: PaperSummary, format: "bibtex" | "ris") => {
@@ -753,28 +793,32 @@ export default function App() {
       const { text } = await api.exportPapers([paper.id], format);
       const result = await api.saveText(`${paper.title.replace(/[\\/:*?"<>|]/g, "_").slice(0, 60)}.${format === "bibtex" ? "bib" : "ris"}`, text);
       if (result.saved) setToast(`已导出 ${format.toUpperCase()}`);
-    } catch (error) { setToast(`导出失败：${(error as Error).message}`); }
+    } catch (error) { setToast(`导出失败：${cleanIpcError(error)}`); }
   };
   const exportMany = async (ids: string[], format: "bibtex" | "ris") => {
     try {
       const { text } = await api.exportPapers(ids, format);
       const result = await api.saveText(`论文库导出-${new Date().toISOString().slice(0, 10)}.${format === "bibtex" ? "bib" : "ris"}`, text);
       if (result.saved) setToast(`已导出 ${ids.length} 篇（${format.toUpperCase()}）`);
-    } catch (e) { setToast(`导出失败：${(e as Error).message}`); }
+    } catch (e) { setToast(`导出失败：${cleanIpcError(e)}`); }
   };
 
   const inspectZotero = async (dataDir?: string) => {
+    setZoteroAction("probe");
     setZotero((state) => ({ ...state, open: true, busy: true, report: null, selected: [] }));
     try {
       const probe = await api.zoteroProbe(dataDir);
       setZotero((state) => ({ ...state, probe, dataDir: probe.data_dir || dataDir || "", busy: false }));
     } catch (e) {
-      setZotero((state) => ({ ...state, busy: false, probe: { found: false, error: String((e as Error).message || e) } }));
+      setZotero((state) => ({ ...state, busy: false, probe: { found: false, error: cleanIpcError(e) } }));
+    } finally {
+      setZoteroAction(null);
     }
   };
   const openZotero = () => inspectZotero();
   const chooseZoteroDirectory = async () => { const directory = await api.pickDirectory(); if (directory) await inspectZotero(directory); };
   const runZoteroImport = async () => {
+    setZoteroAction("import");
     setZotero((state) => ({ ...state, busy: true, report: null }));
     try {
       const report = await api.zoteroImport({ data_dir: zotero.probe?.data_dir || undefined, collections: zotero.selected.length ? zotero.selected : undefined, copy_attachments: zotero.copy, linked_base_dir: zotero.linkedBase || undefined });
@@ -789,17 +833,19 @@ export default function App() {
       await reload();
       setToast(`Zotero 导入完成：新增 ${report.imported || 0} 篇${report.updated ? `，更新 ${report.updated} 篇` : ""}${report.duplicates ? `，跳过重复 ${report.duplicates} 篇` : ""}`);
     } catch (e) {
-      setZotero((state) => ({ ...state, busy: false, report: { error: String((e as Error).message || e) } }));
+      setZotero((state) => ({ ...state, busy: false, report: { error: cleanIpcError(e) } }));
+    } finally {
+      setZoteroAction(null);
     }
   };
 
   const assignToCategory = async (ids: string[], categoryId: string) => {
     try { await api.bulkAssign({ paper_ids: ids, category_id: categoryId, tags: [] }); await reload(); setToast(`已归类 ${ids.length} 篇论文`); }
-    catch (e) { setToast(`归类失败：${(e as Error).message}`); }
+    catch (e) { setToast(`归类失败：${cleanIpcError(e)}`); }
   };
   const assignToTag = async (ids: string[], tagName: string) => {
     try { await api.bulkAssign({ paper_ids: ids, tags: [tagName] }); await reload(); setToast(`已为 ${ids.length} 篇论文添加标签 #${tagName}`); }
-    catch (e) { setToast(`添加标签失败：${(e as Error).message}`); }
+    catch (e) { setToast(`添加标签失败：${cleanIpcError(e)}`); }
   };
 
   const navItems: { key: string; label: string; filter: Filter; icon: ReactNode }[] = [
@@ -809,7 +855,11 @@ export default function App() {
 
   return (
     <div className={`app ${reading ? "is-reading" : ""} ${dragActive ? "dragging" : ""}`}
-      onDragOver={(event) => { if (!localImport) return; event.preventDefault(); if (event.dataTransfer?.types?.includes("Files")) setDragActive(true); }}
+      onDragOver={(event) => {
+        if (!localImport || !event.dataTransfer?.types?.includes("Files")) return;
+        event.preventDefault();
+        setDragActive(true);
+      }}
       onDragLeave={(event) => {
         const next = event.relatedTarget;
         if (next instanceof Node && event.currentTarget.contains(next)) return;
@@ -817,7 +867,12 @@ export default function App() {
         if (next || x <= 0 || y <= 0 || x >= window.innerWidth || y >= window.innerHeight) setDragActive(false);
       }}
       onDragEnd={() => setDragActive(false)}
-      onDrop={(event) => { event.preventDefault(); setDragActive(false); if (localImport) void importDropped(event.dataTransfer?.files ?? null); }}>
+      onDrop={(event) => {
+        if (!event.dataTransfer?.types?.includes("Files")) { setDragActive(false); return; }
+        event.preventDefault();
+        setDragActive(false);
+        if (localImport) void importDropped(event.dataTransfer?.files ?? null);
+      }}>
       <aside className={`sidebar ${reading ? "reader-mode" : ""} ${navOpen ? "open" : ""}`} aria-label="论文库导航">
         <div className="brand">
           <span className="brand-mark"><Moon size={22} /></span>
@@ -880,7 +935,7 @@ export default function App() {
             <div className="main-content" hidden={activeTabId !== "library"}>
               <Library
                 active={activeTabId === "library"}
-                papers={papers} total={pageQuery.data?.total ?? 0} loading={pageQuery.isFetching} error={pageQuery.error?.message}
+                papers={papers} total={pageQuery.data?.total ?? 0} loading={pageQuery.isFetching} error={pageQuery.error ? cleanIpcError(pageQuery.error, "加载论文失败") : undefined}
                 sort={sort} onSort={(next) => { setSort(next); setOffset(0); }} offset={offset} pageSize={100} onOffset={setOffset}
                 query={query} resultQuery={parsedSearch.text} onQuery={setQuery} title={title}
                 unfiltered={filter.kind === "all"} filterKind={activePill} onFilter={(kind) => changeFilter(PILL_FILTERS[kind])}
@@ -894,10 +949,11 @@ export default function App() {
                 onOpen={open} onInspect={inspectPaper} inspectedId={inspect?.summary.id}
                 onToggleNav={() => setNavOpen((value) => !value)}
                 onCloseInspect={() => { void closeInspector(); }}
+                onRetry={() => { void pageQuery.refetch(); }}
                 onImport={doImport} onImportBibliography={importBibliography} onZotero={openZotero}
-                onToggleFavorite={toggleFavorite} onTrash={trash} onRestore={restore} onPurge={localImport ? purge : undefined}
+                onToggleFavorite={toggleFavorite} onTrash={(paper) => void trash(paper, true)} onRestore={restore} onPurge={localImport ? purge : undefined}
                 onExport={exportPaper} onCopyCitation={(paper, format) => void copyCitation(paper, format)} onBulkExport={exportMany}
-                onEdit={(paper) => { void api.getPaper(paper.id).then(setEditPaper).catch((e) => setToast(e.message)); }}
+                onEdit={(paper) => { void api.getPaper(paper.id).then(setEditPaper).catch((e) => setToast(cleanIpcError(e))); }}
                 onOrganize={(ids) => { setOrganizeMode("add"); setOrganizeIds(ids); }}
                 onOrganizeRemove={(ids) => { setOrganizeMode("remove"); setOrganizeIds(ids); }}
                 onSynthesize={(ids, mode) => { setSynthesisHidden(false); setSynthesis({ ids, mode }); }}
@@ -909,17 +965,17 @@ export default function App() {
                 onCycleStatus={cycleStatus}
                 onMarkMany={markMany}
                 onTranslateMany={translateMany}
-                onTrashMany={trashMany}
+                onTrashMany={(ids) => void trashMany(ids, true)}
                 onRestoreMany={restoreMany}
                 onPurgeMany={localImport ? purgeMany : undefined}
                 onEmptyTrash={localImport ? emptyTrash : undefined}
-                trashed={filter.kind === "trash"}
+                trashed={filter.kind === "trash" || !!parsedSearch.trashed}
                 onImported={(message) => { setToast(message); void reload(); }}
                 importing={importing} importProgress={importProgress}
                 localImport={localImport}
               />
               {inspect && <Inspector paper={inspect.paper} loading={inspect.loading} error={inspect.error} categories={taxonomy.categories}
-                onClose={() => { void closeInspector(); }} registerFlush={registerInspectorFlush}
+                onClose={() => { void closeInspector(); }} onForceClose={() => setInspect(null)} registerFlush={registerInspectorFlush}
                 onKeepDraft={() => { inspectRequest.current++; setInspect(null); }} canRefreshMetadata={localImport}
                 onOpen={(paper, jump) => void open(paper, jump)} onSaved={updatePaper} onToast={setToast} />}
             </div>
@@ -945,14 +1001,18 @@ export default function App() {
       {showTags && <TagManager tags={taxonomy.tags} onChanged={reload} onClose={() => setShowTags(false)} onSelectTag={(name) => { setShowTags(false); void changeFilter({ kind: "tag", name }); }} />}
       {organizeIds && <OrganizePapers ids={organizeIds} categories={taxonomy.categories} tags={taxonomy.tags} initialMode={organizeMode} onSaved={reload} onClose={() => setOrganizeIds(null)} />}
       {synthesis && synthesisHidden && <button className="btn synthesis-reopen" onClick={() => setSynthesisHidden(false)}>查看跨论文分析</button>}
-      {synthesis && <div hidden={synthesisHidden}><SynthesisModal paperIds={synthesis.ids} mode={synthesis.mode}
+      {synthesis && <SynthesisModal key={`${synthesis.mode}:${synthesis.ids.join(",")}`} paperIds={synthesis.ids} mode={synthesis.mode}
+        visible={!synthesisHidden}
+        onMinimize={() => setSynthesisHidden(true)}
+        onOpenSettings={(tab) => openSettings(tab)}
         onClose={() => setSynthesis(null)}
         onOpenPaper={(paperId, page, versionId) => {
           // A cell citation opens the paper as a reader tab and jumps to the page.
           setSynthesisHidden(true);
           void open({ id: paperId }, { page, versionId });
-        }} /></div>}
+        }} />}
       {agentIds && <LibraryAgentModal paperIds={agentIds} papers={papers} categories={taxonomy.categories} tags={taxonomy.tags}
+        onOpenSettings={(tab) => openSettings(tab)}
         onApplied={reload} onToast={setToast} onClose={() => setAgentIds(null)} />}
       {editPaper && <PaperEditor paper={editPaper} desktopActions={desktopClient} onClose={() => setEditPaper(null)} onSaved={(paper) => { setEditPaper(null); updatePaper(paper); void reload(); }} />}
       {dragActive && <div className="drop-overlay" aria-hidden="true"><div className="drop-card"><UploadCloud size={34} /><strong>松开即可导入 PDF</strong><span className="muted small">支持一次拖入多篇；重复文件会自动跳过</span></div></div>}
@@ -963,15 +1023,15 @@ export default function App() {
           <div className="modal zotero-modal" onClick={(event) => event.stopPropagation()}>
             <header className="modal-head">
               <div><h2>从 Zotero 导入</h2><p className="muted small">迁入论文、分类、标签、笔记和附件，由本地论文库管理。原 Zotero 数据保留。</p></div>
-              <button className="icon-btn" aria-label="关闭 Zotero 导入" onClick={() => setZotero((state) => ({ ...state, open: false }))}>×</button>
+              <button className="icon-btn" aria-label="关闭 Zotero 导入" disabled={zotero.busy} onClick={() => setZotero((state) => ({ ...state, open: false }))}>×</button>
             </header>
             <label>数据目录<input aria-label="Zotero 数据目录" value={zotero.dataDir} disabled={zotero.busy} onChange={(event) => setZotero((state) => ({ ...state, dataDir: event.target.value, probe: null }))} /></label>
             <div className="row-actions">
               <button className="btn" disabled={zotero.busy} onClick={chooseZoteroDirectory}>选择 Zotero 目录</button>
               <button className="btn" disabled={zotero.busy || !zotero.dataDir} onClick={() => inspectZotero(zotero.dataDir)}>读取目录</button>
             </div>
-            {zotero.busy && <p className="muted">正在读取 Zotero 数据…</p>}
-            {!zotero.busy && zotero.probe && !zotero.probe.found && <div className="error-box">未找到 Zotero 数据目录。{zotero.probe.error || "请选择包含 zotero.sqlite 的目录。"}</div>}
+            {zotero.busy && <p className="muted">{zoteroAction === "import" ? "正在导入 Zotero 文献…" : "正在读取 Zotero 数据…"}</p>}
+            {!zotero.busy && zotero.probe && !zotero.probe.found && <div className="error-box">未找到 Zotero 数据目录。{zotero.probe.error ? cleanIpcError(zotero.probe.error) : "请选择包含 zotero.sqlite 的目录。"}</div>}
             {!zotero.busy && zotero.probe?.found && (
               <>
                 <dl>
@@ -993,7 +1053,7 @@ export default function App() {
                 <button className="btn tiny" disabled={zotero.busy} onClick={async () => { const directory = await api.pickDirectory(); if (directory) setZotero((state) => ({ ...state, linkedBase: directory })); }}>选择外链目录</button>
                 {zotero.report && (
                   <div className={zotero.report.error ? "error-box" : "report-box"}>
-                    {zotero.report.error ? zotero.report.error : <>
+                    {zotero.report.error ? cleanIpcError(zotero.report.error) : <>
                       <p>新增 {zotero.report.imported} 条，已有关联 {zotero.report.updated} 条，合并重复 {zotero.report.duplicates} 条；附件 {zotero.report.attachments} 个，批注 {zotero.report.annotations} 条。</p>
                       <p>无 PDF 条目 {zotero.report.without_pdf} 条，缺失附件 {zotero.report.missing_attachments?.length || 0} 个，失败 {zotero.report.errors?.length || 0} 条，兼容提示 {zotero.report.warnings?.length || 0} 条。</p>
                       {(zotero.report.missing_attachments || []).slice(0, 10).map((file: any) => <p key={`${file.item}:${file.attachment}`} className="small">{file.path || file.attachment}：{file.reason === "linked_base_directory_required" ? "需指定外链基础目录" : "本机缺少文件，可下载后再次迁移补齐"}</p>)}
@@ -1003,12 +1063,12 @@ export default function App() {
                   </div>
                 )}
                 <div className="modal-actions">
-                  <button className="btn" onClick={() => setZotero((state) => ({ ...state, open: false }))}>关闭</button>
+                  <button className="btn" disabled={zotero.busy} onClick={() => setZotero((state) => ({ ...state, open: false }))}>关闭</button>
                   <button className="btn primary" onClick={runZoteroImport} disabled={zotero.busy}>开始导入</button>
                 </div>
               </>
             )}
-            {(!zotero.probe?.found || zotero.busy) && <button className="btn" onClick={() => setZotero((state) => ({ ...state, open: false }))}>关闭</button>}
+            {(!zotero.probe?.found || zotero.busy) && <button className="btn" disabled={zotero.busy} onClick={() => setZotero((state) => ({ ...state, open: false }))}>关闭</button>}
           </div>
         </ModalBackdrop>
       )}

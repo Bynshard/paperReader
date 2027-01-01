@@ -418,7 +418,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .status-chevron:hover { background: rgba(24, 26, 31, 0.06); }
 .scan-banner { display: flex; align-items: center; gap: 10px; padding: 7px 16px; background: var(--warn-soft); border-bottom: 1px solid #ecd9ae; font-size: 12px; color: var(--warn); }
 
-.reader-body { flex: 1; display: flex; min-height: 0; min-width: 0; }
+.reader-body { flex: 1; display: flex; min-height: 0; min-width: 0; position: relative; }
 .panes { flex: 1; display: flex; min-width: 0; background: var(--reader-bg); }
 .panes.mode-source .pane, .panes.mode-translated .pane { flex: 1; }
 .panes.mode-dual .pane { flex: 1; min-width: 0; }
@@ -440,8 +440,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .textLayer span { position: absolute; white-space: pre; color: transparent; transform-origin: 0 0; cursor: text; }
 .textLayer span::selection { background: rgba(37, 99, 83, 0.25); }
 .highlightLayer { position: absolute; inset: 0; pointer-events: none; }
-.highlight { position: absolute; border-radius: 2px; opacity: 0.32; pointer-events: auto; cursor: pointer; transition: opacity 0.1s ease; }
-.highlight:hover { opacity: 0.5; }
+.highlight { position: absolute; border-radius: 2px; opacity: 0.32; pointer-events: none; transition: opacity 0.1s ease; }
+.highlight.draft { background: rgba(37, 99, 83, 0.28); opacity: 1; pointer-events: none; }
 .highlight.yellow { background: #f7ce4b; }
 .highlight.green { background: #6fce93; }
 .highlight.blue { background: #64b2f2; }
@@ -506,6 +506,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .bibliography-side-label { color: var(--muted); font-size: 11px; }
 .bibliography-head .icon-btn { margin-left: auto; }
 .bibliography-hint { margin: 9px 14px 4px; color: var(--muted); font-size: 11.5px; line-height: 1.55; flex: 0 0 auto; }
+.bibliography-filter { margin: 4px 14px 4px; width: calc(100% - 28px); padding: 6px 8px; font-size: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--ink); }
+.bibliography-empty { margin: 4px 14px; }
 .bibliography-list { margin: 0; padding: 4px 12px 20px 34px; overflow: auto; min-height: 0; }
 .bibliography-list li { margin: 0 0 10px; padding: 8px 8px 9px 4px; border: 1px solid transparent; border-radius: 9px; }
 .bibliography-list li:hover { background: var(--accent-soft); border-color: var(--accent-line); }
@@ -610,6 +612,23 @@ button.note-comment.empty { color: var(--muted); border: 1px dashed var(--line);
 .pinned-head span { flex: 1; font-weight: 600; }
 .pinned-head button { font-size: 11px; color: var(--accent); }
 .pinned-portal img { display: block; width: 100%; max-height: 220px; object-fit: cover; }
+.pinned-empty { padding: 24px 12px; text-align: center; }
+/* Fixed floating overlays (never flex items inside .reader-body). */
+.selection-annotation-error {
+  position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 130;
+  max-width: min(500px, calc(100vw - 28px)); margin: 0; box-shadow: var(--shadow-lg);
+  display: flex; align-items: center; gap: 8px;
+}
+.selection-annotation-error > span { flex: 1; min-width: 0; }
+.selection-annotation-error .icon-btn { flex-shrink: 0; }
+.clipboard-fallback {
+  position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 129;
+  width: min(540px, calc(100vw - 28px)); display: flex; gap: 8px; align-items: stretch;
+  padding: 8px; border: 1px solid var(--accent-line); border-radius: 10px;
+  background: var(--panel); box-shadow: var(--shadow-lg);
+}
+.clipboard-fallback textarea { flex: 1; min-height: 76px; resize: vertical; font-size: 12px; }
+.clipboard-fallback .icon-btn { flex-shrink: 0; align-self: flex-start; }
 /* One-page structured digest. */
 .digest-cta { display: flex; align-items: center; gap: 7px; margin: 8px 10px; border: 1px dashed var(--accent-line); background: var(--accent-soft); color: var(--accent-strong); padding: 9px 10px; border-radius: 9px; font-size: 12px; }
 .paper-digest { margin: 8px 10px 4px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: #fbfaf7; max-height: 46vh; overflow: auto; }

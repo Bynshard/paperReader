@@ -12,6 +12,7 @@ import { setPaperDragData } from "./drag";
 import Snippet, { matchSourceLabel } from "./Snippet";
 import type { AppInfo, PaperSort, PaperSummary } from "./types";
 import { useConfirm } from "./ConfirmDialog";
+import { cleanIpcError } from "./errorHumanizer";
 
 /** Batch G5: the one-click status/translation pills above the list. */
 export type LibraryFilterKind = "all" | "unread" | "reading" | "read" | "has_translation" | "favorite";
@@ -49,6 +50,8 @@ type Props = {
   inspectedId?: string;
   /** Closes the Inspector drawer from the table keyboard shortcuts (FEAT-UX-05). */
   onCloseInspect?: () => void;
+  /** Retries the failed papers query (contextual empty state). */
+  onRetry?: () => void;
   onImport: () => void;
   /** FEAT-UX-04: import a .bib/.ris citation list (metadata-only papers). */
   onImportBibliography?: (format: "bibtex" | "ris", text: string) => Promise<void> | void;
@@ -118,7 +121,7 @@ const PRESETS: Record<string, Record<string, boolean>> = {
 export default function Library(props: Props) {
   const askConfirm = useConfirm();
   const { papers, total, loading, error, sort, onSort, offset, pageSize, onOffset, query, onQuery, onOpen, onInspect, inspectedId, onCloseInspect, onImport, onImportBibliography, onImported, onZotero, onToggleFavorite, onTrash, onRestore, onPurge, onExport, onCopyCitation, onBulkExport, onEdit, onOrganize, onOrganizeRemove, onSynthesize, onAgent, onAutoTag, onAutoTagMany, onShortNote, onRefreshCitations, onTag, onCycleStatus, onMarkMany, onTranslateMany, onTrashMany, onRestoreMany, onPurgeMany, onEmptyTrash, trashed, importing, importProgress } = props;
-  const { filterKind, onFilter, appInfo, onConfigureApiKey, jobProgress } = props;
+  const { filterKind, onFilter, appInfo, onConfigureApiKey, jobProgress, onRetry } = props;
   const resultQuery = props.resultQuery ?? query;
   /** PAD-02: browser/LAN/unpaired clients must not offer the desktop-only picker. */
   const localImport = props.localImport !== false;
@@ -188,7 +191,7 @@ export default function Library(props: Props) {
         success++;
         if (hit) cached++;
       } catch (e) {
-        const message = String((e as Error).message || e);
+        const message = cleanIpcError(e, "刷新引用量失败");
         if (/缺少\s*DOI\/arXiv\s*ID|缺少标识符/i.test(message)) missing++;
         else { failed++; lastError = message; }
       }
@@ -209,7 +212,7 @@ export default function Library(props: Props) {
       setQuick(null);
       setNoteConflict(null);
     } catch (e) {
-      const message = String((e as Error).message || e);
+      const message = cleanIpcError(e);
       setNoteError(message);
       if (props.onLoadShortNote) {
         try {
@@ -233,7 +236,7 @@ export default function Library(props: Props) {
       await onShortNote({ ...paper, updated_at: noteConflict.updatedAt }, noteConflict.text);
       setQuick(null);
       setNoteConflict(null);
-    } catch (e) { setNoteError((e as Error).message); }
+    } catch (e) { setNoteError(cleanIpcError(e)); }
     finally { setNoteBusy(false); }
   };
 
@@ -252,7 +255,7 @@ export default function Library(props: Props) {
       const text = await readFileText(file);
       await onImportBibliography(format, text);
     } catch (e) {
-      onImported?.(`导入文献清单失败：${(e as Error).message}`);
+      onImported?.(`导入文献清单失败：${cleanIpcError(e)}`);
     } finally {
       setBibliographyBusy(false);
     }
@@ -330,12 +333,19 @@ export default function Library(props: Props) {
   /** Cross-paper AI calls cost real model tokens: enforce the 2–20 budget in the UI. */
   const crossPaperDisabled = selected.size < 2 || selected.size > 20;
   const markSelected = (status: "read" | "unread") => { onMarkMany?.([...selected], status); setStatusMenu(null); };
+  const openNote = (paper: PaperSummary) => { setQuick({ id: paper.id, text: paper.short_note || "", updatedAt: paper.updated_at }); setNoteError(""); setNoteConflict(null); };
   /** Batch G5: onboarding only when the library is genuinely empty and unfiltered. */
   const showOnboarding = !loading && total === 0 && !query.trim() && !trashed && (props.unfiltered ?? (!filterKind || filterKind === "all")) && !error;
 
   const noteEditor = (paper: PaperSummary) => quick?.id === paper.id && (
     <form className="quick-note" onClick={(event) => event.stopPropagation()} onSubmit={(event) => { event.preventDefault(); void saveNote(paper); }}>
-      <input aria-label={`一句话速记 ${paper.title}`} maxLength={300} autoFocus disabled={noteBusy} value={quick.text} onChange={(event) => setQuick({ ...quick, text: event.target.value })} placeholder="一句话记住这篇论文的贡献或用途" />
+      <input aria-label={`一句话速记 ${paper.title}`} maxLength={300} autoFocus disabled={noteBusy} value={quick.text} onChange={(event) => setQuick({ ...quick, text: event.target.value })} onKeyDown={(event) => {
+        if (event.key === "Escape" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
+          event.preventDefault();
+          event.stopPropagation();
+          setQuick(null); setNoteConflict(null); setNoteError("");
+        }
+      }} placeholder="一句话记住这篇论文的贡献或用途" />
       <button className="btn tiny" disabled={noteBusy}>保存速记</button>
       <button type="button" className="btn tiny ghost" disabled={noteBusy} onClick={() => { setQuick(null); setNoteConflict(null); setNoteError(""); }}>取消</button>
       {noteError && <span role="alert">{noteError}</span>}
@@ -358,7 +368,11 @@ export default function Library(props: Props) {
         <div className="search-box">
           <Search size={16} className="search-icon" />
           <input ref={search} className="search" aria-label="论文搜索" placeholder="搜索全文、标题、作者、DOI、笔记…（支持 tag: / is:）" value={query} onChange={(event) => onQuery(event.target.value)} onKeyDown={(event) => {
-            if (event.key === "Escape") { event.preventDefault(); onQuery(""); }
+            if (event.key === "Escape" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
+              event.preventDefault();
+              if (query) onQuery("");
+              else event.currentTarget.blur();
+            }
           }} />
           {query && <button className="icon-btn clear-search" aria-label="清除搜索" onClick={() => onQuery("")}><X size={14} /></button>}
         </div>
@@ -370,7 +384,7 @@ export default function Library(props: Props) {
         </select>
         <div className="library-actions">
           {trashed && total > 0 && onEmptyTrash && <button className="btn tiny danger" onClick={onEmptyTrash}>清空回收站</button>}
-          {localImport && <button ref={importButton} className="btn primary import-button" aria-label="导入论文" aria-haspopup="menu" aria-expanded={!!importMenu} disabled={importing} onClick={() => setImportMenu(anchorOf(importButton.current))}>
+          {localImport && <button ref={importButton} className="btn primary import-button" aria-label="导入论文" aria-haspopup="menu" aria-expanded={!!importMenu} disabled={importing} onClick={() => setImportMenu(importMenu ? null : anchorOf(importButton.current))}>
             <Upload size={15} /><span>{importing ? `导入中${importProgress ? ` ${importProgress}` : "…"}` : "导入"}</span><ChevronDown size={14} />
           </button>}
           <div className="segmented" aria-label="论文展示方式">
@@ -413,7 +427,7 @@ export default function Library(props: Props) {
       </FloatingLayer>}
 
       {citationMessage && <div className="small citation-status" role="status">{citationMessage}{refreshing && !batchMore && <button type="button" className="btn tiny" onClick={() => { stop.current = true; }}>停止更新</button>}</div>}
-      {error && <div className="error-box" role="alert">加载失败：{error}</div>}
+      {error && papers.length > 0 && <div className="error-box" role="alert">加载失败：{error}</div>}
 
       {showOnboarding ? (
         <section className="onboarding" aria-label="新手引导">
@@ -463,18 +477,40 @@ export default function Library(props: Props) {
           {localImport && <button className="btn primary onboarding-cta" onClick={onImport}><Upload size={15} />导入 PDF</button>}
         </section>
       ) : papers.length === 0 ? (
-        <div className="empty">
-          <div className="empty-icon"><Inbox size={44} /></div>
-          <h2>{loading ? "正在加载论文…" : query ? "没有匹配的论文" : "当前分类没有论文"}</h2>
-          <p>导入 PDF 后即可离线阅读；翻译、解释与问答按需调用已配置的模型。</p>
-          {localImport
-            ? <button className="btn primary" aria-label="导入 PDF" onClick={onImport}><Upload size={15} />导入 PDF</button>
-            : <p className="remote-import-hint">伴读端不能打开本机文件选择器，请在桌面端导入 PDF。</p>}
-        </div>
+        error ? (
+          <div className="empty" role="alert">
+            <div className="empty-icon"><Inbox size={44} /></div>
+            <h2>加载失败：{error}</h2>
+            <p>请检查论文库服务或网络连接后重试。</p>
+            <button className="btn primary" onClick={() => onRetry?.()}>重试</button>
+          </div>
+        ) : trashed ? (
+          <div className="empty">
+            <div className="empty-icon"><Trash2 size={44} /></div>
+            <h2>{loading ? "正在加载论文…" : "回收站是空的"}</h2>
+            <p>移到回收站的论文会出现在这里，可随时恢复。</p>
+          </div>
+        ) : query.trim() ? (
+          <div className="empty">
+            <div className="empty-icon"><Search size={44} /></div>
+            <h2>{loading ? "正在加载论文…" : "没有匹配的论文"}</h2>
+            <p>没有找到与「{query.trim()}」匹配的论文。</p>
+            <button className="btn primary" onClick={() => onQuery("")}>清空搜索</button>
+          </div>
+        ) : (
+          <div className="empty">
+            <div className="empty-icon"><Inbox size={44} /></div>
+            <h2>{loading ? "正在加载论文…" : "当前分类没有论文"}</h2>
+            <p>导入 PDF 后即可离线阅读；翻译、解释与问答按需调用已配置的模型。</p>
+            {localImport
+              ? <button className="btn primary" aria-label="导入 PDF" onClick={onImport}><Upload size={15} />导入 PDF</button>
+              : <p className="remote-import-hint">伴读端不能打开本机文件选择器，请在桌面端导入 PDF。</p>}
+          </div>
+        )
       ) : view === "table" ? (
         <PaperTable {...tableActions} papers={papers} total={total} offset={offset} query={resultQuery} sort={sort} selected={selected} inspectedId={inspectedId}
           onCloseInspect={onCloseInspect} onTrashMany={onTrashMany} onPurgeMany={onPurgeMany} trashed={trashed} jobProgress={jobProgress}
-          onSelect={toggleOne} onSelectAll={toggleAll} onSort={onSort} onNote={(paper) => { setQuick({ id: paper.id, text: paper.short_note || "", updatedAt: paper.updated_at }); setNoteError(""); }} noteId={quick?.id} renderNote={noteEditor}
+          onSelect={toggleOne} onSelectAll={toggleAll} onSort={onSort} onNote={openNote} noteId={quick?.id} renderNote={noteEditor}
           refreshing={refreshing} onRefresh={onRefreshCitations ? (id) => void refresh([id], true) : undefined} visibility={visibility} onVisibilityChange={changeVisibility} sizing={sizing} onColumnSizingChange={setSizing} />
       ) : (
         <>
@@ -527,7 +563,7 @@ export default function Library(props: Props) {
                         {!paper.deleted && <div className="row-actions">
                           <button className="btn tiny" disabled={!onOrganize} onClick={() => onOrganize?.([paper.id])}>分类 / 标签</button>
                           {onAutoTag && <button className="btn tiny" onClick={() => onAutoTag(paper)}>AI 标签</button>}
-                          <button className="btn tiny" disabled={!onShortNote} onClick={() => { setQuick({ id: paper.id, text: paper.short_note || "", updatedAt: paper.updated_at }); setNoteError(""); }}>速记</button>
+                          <button className="btn tiny" disabled={!onShortNote} onClick={() => openNote(paper)}>速记</button>
                           <button className="btn tiny ghost" disabled={refreshing || !onRefreshCitations} onClick={() => void refresh([paper.id], true)}>刷新引用量</button>
                         </div>}
                         <div className="row-actions">
@@ -557,7 +593,14 @@ export default function Library(props: Props) {
             <button className="btn tiny" disabled={!onOrganizeRemove} onClick={() => onOrganizeRemove?.([...selected])}>移除分类 / 标签</button>
             {onAutoTagMany && <button className="btn tiny" onClick={() => onAutoTagMany([...selected])}>AI 全文打标签</button>}
             <button ref={statusButton} className="btn tiny icon-text" disabled={!onMarkMany} aria-haspopup="menu" aria-expanded={!!statusMenu} onClick={() => setStatusMenu(statusMenu ? null : anchorOf(statusButton.current))}>标记状态<ChevronDown size={12} /></button>
-            <button className="btn tiny danger" disabled={!onTrashMany} onClick={() => onTrashMany?.([...selected])}><Trash2 size={13} />移到回收站</button>
+            <button className="btn tiny danger" disabled={!onTrashMany} onClick={() => {
+              void askConfirm({
+                title: `将所选的 ${selected.size} 篇论文移入回收站？`,
+                description: "可以在回收站中恢复。",
+                confirmLabel: "移到回收站",
+                danger: true,
+              }).then((ok) => { if (ok) onTrashMany?.([...selected]); });
+            }}><Trash2 size={13} />移到回收站</button>
             <button ref={moreButton} className="btn tiny icon-text" aria-label="更多批量操作" aria-haspopup="menu" aria-expanded={!!batchMore} title="更多批量操作" onClick={() => setBatchMore(batchMore ? null : anchorOf(moreButton.current))}>⋯ 更多</button>
           </>}
           <button className="btn tiny ghost" onClick={() => toggleAll(false)}>取消选择</button>
@@ -579,7 +622,7 @@ export default function Library(props: Props) {
         <button disabled={!onAgent || selected.size > 50}
           title={selected.size > 50 ? "整理 Agent 一次最多处理 50 篇论文" : "先预览 AI 整理计划，再逐条确认应用"}
           onClick={() => { if (selected.size > 50) return; setBatchMore(null); onAgent?.([...selected]); }}>{selected.size > 50 ? "🤖 整理 Agent（最多 50 篇）" : "🤖 整理 Agent"}</button>
-        <button disabled={refreshing || !onRefreshCitations} onClick={() => void refresh([...selected])}>更新引用量</button>
+        <button disabled={refreshing || !onRefreshCitations} onClick={() => { setBatchMore(null); void refresh([...selected]); }}>更新引用量</button>
         {refreshing && <button onClick={() => { stop.current = true; }}>停止更新</button>}
         <div className="menu-sep" />
         <button disabled={!onBulkExport} onClick={() => { setBatchMore(null); onBulkExport?.([...selected], "bibtex"); }}><FileDown size={13} />导出 BibTeX</button>
@@ -592,7 +635,7 @@ export default function Library(props: Props) {
         <button className="btn tiny" disabled={loading || offset + pageSize >= total} onClick={() => onOffset(offset + pageSize)}>下一页</button>
       </div>
 
-      <IdentifierImport open={identifierOpen} onClose={() => setIdentifierOpen(false)} onImported={(message) => { props.onImported?.(message); }} onImportLocal={onImport} />
+      {identifierOpen && <IdentifierImport open={identifierOpen} onClose={() => setIdentifierOpen(false)} onImported={(message) => { props.onImported?.(message); }} onImportLocal={onImport} />}
 
       {menu && <FloatingLayer x={menu.x} y={menu.y} onClose={() => setMenu(null)} ignore={menuTrigger} className="menu context-menu" label="论文操作">
         <div className="menu-head" title={menu.paper.title}>{menu.paper.title}</div>

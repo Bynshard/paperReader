@@ -7,6 +7,7 @@ import {recognizePage} from './ocr';
 import { groupBlocks, type TextBlock } from './pdfBlocks';
 export type { TextBlock };
 import { extractPdfReferences, type PdfReferenceRow } from './pdfReferences';
+import { hasOpenDialog } from "./ModalBackdrop";
 import type { Annotation } from "./types";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
@@ -579,20 +580,18 @@ export function pixelBudget(longEdgeCssPx: number, devicePixelRatio: number): nu
   return devicePixelRatio >= 2 && physicalLongEdge >= 2560 ? 12_582_912 : 8_388_608;
 }
 
-const PageView = memo(function PageView({ doc, index, scale, rotation, annotations, draftRects, draftStyle, onSize, onBlocks, loadOcr, textRevision, focus, onNativeText, onHighlightClick, onLink, findHits, activeMatchIndex, alignedBox, autoCrop, onCrop }: {
+const PageView = memo(function PageView({ doc, index, scale, rotation, annotations, draftRects, onSize, onBlocks, loadOcr, textRevision, focus, onNativeText, onLink, findHits, activeMatchIndex, alignedBox, autoCrop, onCrop }: {
   doc: pdfjsLib.PDFDocumentProxy; index: number; scale: number; annotations: Annotation[];
   /** Batch G7: extra 90° reading rotation (annotations are stored unrotated). */
   rotation: Rotation;
   /** Batch G8: live selection preview rects (natural page space). */
   draftRects?: Rect[];
-  draftStyle?: AnnotationStyle;
   onSize: (index: number, width: number, height: number) => void;
   onBlocks: (index: number, blocks: Block[]) => void;
   loadOcr?: (page:number) => Promise<Block[]>;
   textRevision?:number;
   focus?: number[];
   onNativeText?: (index: number, hasText: boolean) => void;
-  onHighlightClick?: (annotation: Annotation, x: number, y: number) => void;
   onLink?: (dest: unknown, anchor?: { x: number; y: number }, reference?: TextReference) => void;
   findHits?: { bbox: number[]; globalIndex: number }[];
   activeMatchIndex?: number;
@@ -858,12 +857,11 @@ const PageView = memo(function PageView({ doc, index, scale, rotation, annotatio
         // rect follows the reading rotation (spec G7 hit-testing contract).
         const box = rotateRectToDisplay(r, normalized);
         const style = a.style ?? "highlight";
-        return <div key={`${a.id}:${i}`} className={`highlight ${a.color} style-${style}`} data-style={style} title={a.comment || a.quote} onClick={(event) => { event.stopPropagation(); onHighlightClick?.(a, event.clientX, event.clientY); }} style={{ left: `${box.x * 100}%`, top: `${box.y * 100}%`, width: `${box.w * 100}%`, height: `${box.h * 100}%` }} />;
+        return <div key={`${a.id}:${i}`} className={`highlight ${a.color} style-${style}`} data-annotation-id={a.id} data-style={style} title={a.comment || a.quote} style={{ left: `${box.x * 100}%`, top: `${box.y * 100}%`, width: `${box.w * 100}%`, height: `${box.h * 100}%` }} />;
       }))}
       {(draftRects ?? EMPTY_RECTS).map((r, i) => {
         const box = rotateRectToDisplay(r, normalized);
-        const style = draftStyle ?? "highlight";
-        return <div key={`draft-${i}`} className={`highlight draft style-${style}`} data-style={style} aria-hidden="true" style={{ left: `${box.x * 100}%`, top: `${box.y * 100}%`, width: `${box.w * 100}%`, height: `${box.h * 100}%` }} />;
+        return <div key={`draft-${i}`} className="highlight draft" data-selection-slice="true" aria-hidden="true" style={{ left: `${box.x * 100}%`, top: `${box.y * 100}%`, width: `${box.w * 100}%`, height: `${box.h * 100}%` }} />;
       })}
       {findHits?.map((hit) => hit.bbox.length === 4 && (() => {
         const box = boxToDisplay(hit.bbox, natural ?? { width: 0, height: 0 }, normalized, scale);
@@ -1029,7 +1027,8 @@ export default function PdfPane(props: Props) {
       focal.clientY >= rect.top && focal.clientY <= rect.bottom;
     const scrollTopNow = explicitScale !== undefined ? lastScroll.current.top : el.scrollTop;
     const scrollLeftNow = explicitScale !== undefined ? lastScroll.current.left : el.scrollLeft;
-    const keepTop = !inside && scrollTopNow < 12;
+    const firstPageStart = v.getOffsetForIndex(0, "start")?.[0] ?? 18;
+    const keepTop = !inside && scrollTopNow <= firstPageStart + 12;
     const viewX = inside && focal ? focal.clientX - rect.left : el.clientWidth / 2;
     const viewY = inside && focal ? focal.clientY - rect.top : (keepTop ? 0 : el.clientHeight / 2);
     const contentY = scrollTopNow + viewY;
@@ -1089,7 +1088,7 @@ export default function PdfPane(props: Props) {
     // Fractions refer to the full page; the holder starts at the crop top.
     const crop = crops.current.get(index);
     const local = Math.max(0, Math.min(1, f)) * height * state.current.scale - (crop ? crop.y * state.current.scale : 0);
-    const targetTop = offset + Math.max(0, local);
+    const targetTop = index === 0 && local <= 0 && !displayedBox ? 0 : offset + Math.max(0, local);
     programmatic.current = true;
     v.scrollToOffset(targetTop);
     lastScroll.current = { top: targetTop, left: scroll.current.scrollLeft };
@@ -1132,7 +1131,6 @@ export default function PdfPane(props: Props) {
     });
   };
   const onNativeText = useCallback((index: number, hasText: boolean) => { latest.current.onNativeText?.(index, hasText); }, []);
-  const onHighlightClick = useCallback((annotation: Annotation, x: number, y: number) => { latest.current.onHighlightClick?.(annotation, { x, y }); }, []);
   const resolveDest = useCallback(async (dest: unknown, anchor?: { x: number; y: number }, reference?: TextReference) => {
     const document = state.current.doc;
     if (!document || dest == null) return;
@@ -1323,35 +1321,51 @@ export default function PdfPane(props: Props) {
     run.catch(() => { if (figures.current?.rows === run) figures.current = null; });
     return run;
   }, []);
+  const references = useRef<{ doc: unknown; rows: Promise<PdfReferenceRow[]> } | null>(null);
+  useEffect(() => { references.current = null; }, [bytes, url]);
   const extractReferences = useCallback(async (): Promise<PdfReferenceRow[]> => {
     const document = state.current.doc;
     if (!document) return [];
-    try {
-      return await extractPdfReferences(document, (items: unknown, context?: { viewport?: { transform?: number[] } }) => {
-        const list = Array.isArray(items) ? items : [];
-        return list.flatMap((raw: any) => {
-          const text = String(raw?.str ?? "").trim();
-          if (!text || !Array.isArray(raw?.transform)) return [];
-          let bbox: number[];
-          if (context?.viewport && Array.isArray(context.viewport.transform)) {
-            // PDF.js text items use bottom-left PDF coordinates; the reference
-            // extractor and link annotations share the top-down page viewport.
-            const tx = pdfjsLib.Util.transform(context.viewport.transform, raw.transform);
-            const height = Math.hypot(Number(tx[2]) || 0, Number(tx[3]) || 0) || 10;
-            const x = Number(tx[4]) || 0;
-            const baseline = Number(tx[5]) || 0;
-            const width = Math.max(1, Number(raw.width) || text.length * height * 0.5);
-            bbox = [x, baseline - height, x + width, baseline];
-          } else {
-            const [, , c, d, x, y] = raw.transform.map(Number);
-            const height = Math.hypot(c || 0, d || 0) || 10;
-            const width = Math.max(1, Number(raw.width) || text.length * height * 0.5);
-            bbox = [x || 0, (y || 0) - height, (x || 0) + width, y || 0];
-          }
-          return [{ text, bbox }];
-        });
-      }, () => state.current.doc === document);
-    } catch { return []; }
+    const cached = references.current;
+    if (cached?.doc === document) return cached.rows;
+    let run!: Promise<PdfReferenceRow[]>;
+    run = (async () => {
+      try {
+        const rows = await extractPdfReferences(document, (items: unknown, context?: { viewport?: { transform?: number[] } }) => {
+          const list = Array.isArray(items) ? items : [];
+          return list.flatMap((raw: any) => {
+            const text = String(raw?.str ?? "").trim();
+            if (!text || !Array.isArray(raw?.transform)) return [];
+            let bbox: number[];
+            if (context?.viewport && Array.isArray(context.viewport.transform)) {
+              // PDF.js text items use bottom-left PDF coordinates; the reference
+              // extractor and link annotations share the top-down page viewport.
+              const tx = pdfjsLib.Util.transform(context.viewport.transform, raw.transform);
+              const height = Math.hypot(Number(tx[2]) || 0, Number(tx[3]) || 0) || 10;
+              const x = Number(tx[4]) || 0;
+              const baseline = Number(tx[5]) || 0;
+              const width = Math.max(1, Number(raw.width) || text.length * height * 0.5);
+              bbox = [x, baseline - height, x + width, baseline];
+            } else {
+              const [, , c, d, x, y] = raw.transform.map(Number);
+              const height = Math.hypot(c || 0, d || 0) || 10;
+              const width = Math.max(1, Number(raw.width) || text.length * height * 0.5);
+              bbox = [x || 0, (y || 0) - height, (x || 0) + width, y || 0];
+            }
+            return [{ text, bbox }];
+          });
+        }, () => state.current.doc === document);
+        if (state.current.doc !== document && references.current?.rows === run) {
+          references.current = null;
+        }
+        return rows;
+      } catch {
+        if (references.current?.rows === run) references.current = null;
+        return [];
+      }
+    })();
+    references.current = { doc: document, rows: run };
+    return run;
   }, []);
   const getOutline = useCallback(async (): Promise<OutlineItem[]> => {
     const document = state.current.doc;
@@ -1378,8 +1392,10 @@ export default function PdfPane(props: Props) {
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
       if (event.code !== "Space" || event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.isComposing || event.keyCode === 229) return;
+      if (hasOpenDialog()) return;
       const target = event.target as HTMLElement | null;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) return;
+      if (target?.closest?.("button, a, summary, [role='button'], [role='menuitem'], [role='tab']")) return;
       if (!hover.current) return;
       event.preventDefault();
       setSpacePan(true);
@@ -1445,6 +1461,11 @@ export default function PdfPane(props: Props) {
   /** Press bookkeeping so panning/dragging never resolves a text reference. */
   const refPress = useRef<{ x: number; y: number } | null>(null);
   const refDragged = useRef(false);
+  /** Press bookkeeping so dragging/double-clicking over highlights selects text instead of opening popovers. */
+  const highlightPress = useRef<{ x: number; y: number; dragged: boolean } | null>(null);
+  const highlightClickTimer = useRef<number>(0);
+  const refHandledOnUp = useRef(false);
+  useEffect(() => () => window.clearTimeout(highlightClickTimer.current), []);
   /**
    * FEAT-AI-01: rebuild the PDF text-layer line under a click. pdf.js emits one
    * span per text item, so `Fig.` and `2` are usually separate spans; the line
@@ -1945,6 +1966,7 @@ export default function PdfPane(props: Props) {
     const signature = `${page}:${extraSlices?.[0]?.page ?? ""}:${quote}:${rects.length}:${rects[0].x.toFixed(4)}`;
     if (signature === lastSelectionKey.current) return;
     lastSelectionKey.current = signature;
+    window.clearTimeout(selectionTimer.current);
     const box = range.getBoundingClientRect();
     latest.current.onSelect?.({ page, rects, quote, side, anchor: { x: box.left + box.width / 2, y: box.top },
       // Viewport rect of the whole range: the reader anchors the floating toolbar
@@ -1958,23 +1980,87 @@ export default function PdfPane(props: Props) {
     for (const a of annotations) { const values=map.get(a.page) ?? []; values.push(a); map.set(a.page,values); }
     return map;
   }, [annotations]);
+  const combinedRectsByPage = useMemo(() => {
+    const map = new Map<number, Rect[]>();
+    const combined = props.combinedSelection;
+    if (!combined || combined.side !== side) return map;
+    if (combined.rects?.length) map.set(combined.page, [...combined.rects]);
+    for (const slice of combined.extraSlices ?? []) {
+      if (!slice.rects?.length) continue;
+      const existing = map.get(slice.page) ?? [];
+      map.set(slice.page, [...existing, ...slice.rects]);
+    }
+    return map;
+  }, [props.combinedSelection, side]);
+  const annotationAt = (event: React.MouseEvent): Annotation | null => {
+    if (hand || latest.current.areaMode || event.altKey || event.detail > 1 || !latest.current.onHighlightClick) return null;
+    const target = event.target;
+    if (!(target instanceof Element) || target.closest("a,button,.pdf-link")) return null;
+    const holder = target.closest<HTMLElement>(".page-holder");
+    if (!holder) return null;
+    const pageIndex = Number(holder.dataset.page) - 1;
+    const list = byPage.get(pageIndex);
+    if (!list?.length) return null;
+    const bounds = pageRect(holder);
+    if (bounds.width <= 0 || bounds.height <= 0) return null;
+    const px = (event.clientX - bounds.left) / bounds.width;
+    const py = (event.clientY - bounds.top) / bounds.height;
+    const padX = 2 / bounds.width;
+    const padY = 2 / bounds.height;
+    const readingRotation = normalizeRotation(state.current.rotation);
+    let best: Annotation | null = null;
+    let bestArea = Infinity;
+    for (const annotation of list) {
+      for (const rect of annotation.rects) {
+        const box = rotateRectToDisplay(rect, readingRotation);
+        if (px >= box.x - padX && px <= box.x + box.w + padX && py >= box.y - padY && py <= box.y + box.h + padY) {
+          const rectArea = box.w * box.h;
+          if (rectArea < bestArea) {
+            bestArea = rectArea;
+            best = annotation;
+          }
+        }
+      }
+    }
+    return best;
+  };
   const items = virtual.getVirtualItems();
   const widest = items.reduce((max, item) => Math.max(max, crops.current.get(item.index)?.w ?? sizes.current.get(item.index)?.w ?? natural.w), 0);
   const width = (widest || natural.w) * scale + 32;
   const userInput = () => { programmatic.current = false; };
   return <div className={`pane pane-${side}`}>
     <div className={`pane-scroll ${hand ? "grab" : ""} ${panning ? "grabbing" : ""}${props.areaMode ? " area-mode" : ""}`} ref={scroll} onScroll={handleScroll}
-      onMouseUp={(event) => { if (hand) return; const altHeld = event.altKey || altSelect.current; handleSelection(altHeld); if (event.altKey) return; if (handleTextReference(event)) return; handleParagraphUp(event); }}
+      onMouseUp={(event) => { if (hand) return; const altHeld = event.altKey || altSelect.current; handleSelection(altHeld); if (event.altKey) return; if (handleTextReference(event)) { refHandledOnUp.current = true; return; } handleParagraphUp(event); }}
+      onDoubleClick={() => { window.clearTimeout(highlightClickTimer.current); }}
       // WebViews can deliver the final click without a usable caret range on
       // split PDF text spans. Keep mouse-up as the primary path and retry the
       // same conservative resolver on click as a browser-compatible fallback.
-      onClick={(event) => { if (hand || event.altKey) return; handleTextReference(event); }}
+      onClick={(event) => {
+        window.clearTimeout(highlightClickTimer.current);
+        if (hand || event.altKey) return;
+        if (handleTextReference(event)) return;
+        if (refHandledOnUp.current) { refHandledOnUp.current = false; return; }
+        const pressed = highlightPress.current;
+        highlightPress.current = null;
+        if (pressed && (pressed.dragged || Math.hypot(event.clientX - pressed.x, event.clientY - pressed.y) > 6)) return;
+        if (event.detail > 1) return;
+        const sel = window.getSelection();
+        if (sel && !sel.isCollapsed && sel.toString().trim()) return;
+        const hit = annotationAt(event);
+        if (!hit) return;
+        const x = event.clientX, y = event.clientY;
+        highlightClickTimer.current = window.setTimeout(() => {
+          const currentSel = window.getSelection();
+          if (currentSel && !currentSel.isCollapsed && currentSel.toString().trim()) return;
+          latest.current.onHighlightClick?.(hit, { x, y });
+        }, 200);
+      }}
       onMouseMove={handleParagraphHover}
       onMouseLeave={() => { window.clearTimeout(hoverTimer.current); latest.current.onParagraphPoint?.(null, "hover"); }}
       onPointerEnter={() => { hover.current = true; }} onPointerLeave={() => { hover.current = false; }}
       onWheelCapture={userInput} onPointerDownCapture={userInput} onKeyDownCapture={userInput}
-      onPointerDown={(event) => { refPress.current = { x: event.clientX, y: event.clientY }; refDragged.current = false; if (hand) { onPanPointerDown(event); return; } trackPointerDown(event); onAreaPointerDown(event); onPanPointerDown(event); }}
-      onPointerMove={(event) => { const pressed = refPress.current; if (pressed && Math.hypot(event.clientX - pressed.x, event.clientY - pressed.y) > 6) refDragged.current = true; trackPointerMove(event); onAreaPointerMove(event); onPanPointerMove(event); }}
+      onPointerDown={(event) => { window.clearTimeout(highlightClickTimer.current); refHandledOnUp.current = false; highlightPress.current = event.button === 0 ? { x: event.clientX, y: event.clientY, dragged: false } : null; refPress.current = { x: event.clientX, y: event.clientY }; refDragged.current = false; if (hand) { onPanPointerDown(event); return; } trackPointerDown(event); onAreaPointerDown(event); onPanPointerDown(event); }}
+      onPointerMove={(event) => { const hp = highlightPress.current; if (hp && Math.hypot(event.clientX - hp.x, event.clientY - hp.y) > 6) hp.dragged = true; const pressed = refPress.current; if (pressed && Math.hypot(event.clientX - pressed.x, event.clientY - pressed.y) > 6) refDragged.current = true; trackPointerMove(event); onAreaPointerMove(event); onPanPointerMove(event); }}
       onPointerUp={(event) => { trackPointerUp(event); onAreaPointerUp(event); onPanPointerUp(); }}
       onPointerCancel={(event) => { trackPointerUp(event); onPanPointerUp(); }}
       tabIndex={0} aria-label={side === "source" ? "原文 PDF" : "译文 PDF"}>
@@ -1991,9 +2077,9 @@ export default function PdfPane(props: Props) {
           const fullWidth = (sizes.current.get(item.index)?.w ?? natural.w) * scale;
           return <div key={item.key} className="page-holder" data-page={item.index+1}
             style={{ width: crop ? crop.w * scale : fullWidth, height: item.size, position: "absolute", top: 0, left: "50%", transform: `translate(-50%, ${item.start}px)`, "--scale-factor": scale } as React.CSSProperties}>
-            <PageView doc={doc} index={item.index} scale={scale} rotation={rotation} draftStyle={props.annotationStyle} annotations={byPage.get(item.index) ?? EMPTY_ANNOTATIONS}
+            <PageView doc={doc} index={item.index} scale={scale} rotation={rotation} draftRects={combinedRectsByPage.get(item.index + 1)} annotations={byPage.get(item.index) ?? EMPTY_ANNOTATIONS}
               onSize={onSize} onBlocks={onBlocks} loadOcr={props.loadOcr} textRevision={props.textRevision} focus={focus?.page === item.index ? focus.bbox : undefined}
-              onNativeText={onNativeText} onHighlightClick={onHighlightClick} onLink={resolveDest}
+              onNativeText={onNativeText} onLink={resolveDest}
               autoCrop={props.autoCrop} onCrop={onCrop}
               findHits={matchesByPage.get(item.index + 1)}
               activeMatchIndex={props.activeMatchIndex}

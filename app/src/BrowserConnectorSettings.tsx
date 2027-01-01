@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { Check, Copy, Loader2, RefreshCw, ShieldCheck } from "lucide-react";
 import { api } from "./api";
 import { writeClipboard } from "./clipboard";
+import { useConfirm } from "./ConfirmDialog";
+import { cleanIpcError } from "./errorHumanizer";
 
 export type ConnectorStatus = {
   enabled: boolean;
@@ -38,10 +40,12 @@ function asStatus(value: unknown, fallback: ConnectorStatus): ConnectorStatus {
 }
 
 export default function BrowserConnectorSettings({ onChanged }: { onChanged?: () => void } = {}) {
+  const askConfirm = useConfirm();
   const [status, setStatus] = useState<ConnectorStatus>({ enabled: false });
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
@@ -50,7 +54,7 @@ export default function BrowserConnectorSettings({ onChanged }: { onChanged?: ()
       if (!alive) return;
       setStatus((current) => asStatus(result, current));
     }).catch((reason: unknown) => {
-      if (alive) setError((reason as Error)?.message || "读取浏览器采集状态失败");
+      if (alive) setError(cleanIpcError(reason, "读取浏览器采集状态失败"));
     }).finally(() => {
       if (alive) setLoading(false);
     });
@@ -61,13 +65,14 @@ export default function BrowserConnectorSettings({ onChanged }: { onChanged?: ()
     if (busy || loading) return;
     setBusy(true);
     setError("");
+    setNotice("");
     setCopied(false);
     try {
       const result = await connectorAction("configure", enabled);
       setStatus((current) => asStatus(result, { ...current, enabled }));
       onChanged?.();
     } catch (reason) {
-      setError((reason as Error)?.message || (enabled ? "启用浏览器采集失败" : "停用浏览器采集失败"));
+      setError(cleanIpcError(reason, enabled ? "启用浏览器采集失败" : "停用浏览器采集失败"));
     } finally {
       setBusy(false);
     }
@@ -75,15 +80,25 @@ export default function BrowserConnectorSettings({ onChanged }: { onChanged?: ()
 
   const rotate = async () => {
     if (busy) return;
+    const ok = await askConfirm({
+      title: "轮换插件连接码？",
+      description: "轮换后旧连接码会立即失效，需要在浏览器扩展中重新粘贴新的连接码。",
+      confirmLabel: "轮换连接码",
+      cancelLabel: "取消",
+      danger: true,
+    });
+    if (!ok) return;
     setBusy(true);
     setError("");
+    setNotice("");
     setCopied(false);
     try {
       const result = await connectorAction("rotate");
       setStatus((current) => asStatus(result, current));
+      setNotice("连接码已轮换，请在扩展中重新粘贴新的连接码");
       onChanged?.();
     } catch (reason) {
-      setError((reason as Error)?.message || "轮换连接码失败");
+      setError(cleanIpcError(reason, "轮换连接码失败"));
     } finally {
       setBusy(false);
     }
@@ -120,6 +135,7 @@ export default function BrowserConnectorSettings({ onChanged }: { onChanged?: ()
 
       {loading && <p className="muted small" role="status"><Loader2 className="spin" size={13} /> 正在读取浏览器采集状态…</p>}
       {error && <p className="error-box" role="alert">{error}</p>}
+      {notice && <p className="report-box" role="status">{notice}</p>}
 
       {status.enabled && (
         <div className="connector-details">
@@ -144,7 +160,7 @@ export default function BrowserConnectorSettings({ onChanged }: { onChanged?: ()
           </p>
         </div>
       )}
-      {status.error && <p className="error-box" role="alert">{status.error}</p>}
+      {status.error && <p className="error-box" role="alert">{cleanIpcError(status.error, "浏览器采集出错")}</p>}
     </section>
   );
 }

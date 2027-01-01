@@ -4,6 +4,7 @@ import { CopyCheck, Loader2, Trash2, X } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "./api";
 import { useConfirm } from "./ConfirmDialog";
+import { cleanIpcError } from "./errorHumanizer";
 import type { Paper } from "./types";
 
 type Group = { kind: string; key: string; paper_ids: string[]; count: number };
@@ -27,6 +28,7 @@ export default function DuplicateFinder({ onClose, onOpen, onChanged }: Props) {
   const [busy, setBusy] = useState("");
   const [detailErrors, setDetailErrors] = useState<Record<string, string>>({});
   const [retrying, setRetrying] = useState("");
+  const [scanning, setScanning] = useState(false);
 
   /**
    * The merge updates several tables at once, so keep the local duplicate view
@@ -49,7 +51,7 @@ export default function DuplicateFinder({ onClose, onOpen, onChanged }: Props) {
         try {
           return { id, paper: await api.getPaper(id), error: "" };
         } catch (e) {
-          return { id, paper: null, error: String((e as Error).message || e) };
+          return { id, paper: null, error: cleanIpcError(e) };
         }
       }));
       for (const entry of batch) {
@@ -68,10 +70,26 @@ export default function DuplicateFinder({ onClose, onOpen, onChanged }: Props) {
       setPapers(Object.fromEntries(rows.map((paper) => [paper.id, paper])));
       setDetailErrors(errors);
       setPrimary(Object.fromEntries(next.map((group) => [groupKey(group), group.paper_ids[0] ?? ""])));
-    }).catch((e) => { if (alive) { setGroups([]); setError((e as Error).message); } });
+    }).catch((e) => { if (alive) { setGroups([]); setError(cleanIpcError(e)); } });
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  /** Re-run the initial scan after a load failure (button in the empty state). */
+  const rescan = async () => {
+    setScanning(true); setError("");
+    try {
+      const { next, rows, errors } = await load();
+      setGroups(next);
+      setPapers(Object.fromEntries(rows.map((paper) => [paper.id, paper])));
+      setDetailErrors(errors);
+      setPrimary(Object.fromEntries(next.map((group) => [groupKey(group), group.paper_ids[0] ?? ""])));
+    } catch (e) {
+      setGroups([]); setError(cleanIpcError(e));
+    } finally {
+      setScanning(false);
+    }
+  };
 
   const reload = async () => {
     const { next, rows, errors } = await load();
@@ -92,7 +110,7 @@ export default function DuplicateFinder({ onClose, onOpen, onChanged }: Props) {
     try {
       const results = await Promise.all(missing.map(async (id) => {
         try { return { id, paper: await api.getPaper(id), error: "" }; }
-        catch (e) { return { id, paper: null, error: String((e as Error).message || e) }; }
+        catch (e) { return { id, paper: null, error: cleanIpcError(e) }; }
       }));
       setPapers((old) => ({ ...old, ...Object.fromEntries(results.filter((entry) => entry.paper).map((entry) => [entry.id, entry.paper as Paper])) }));
       setDetailErrors((old) => {
@@ -122,9 +140,10 @@ export default function DuplicateFinder({ onClose, onOpen, onChanged }: Props) {
   };
 
   const merge = async (group: Group) => {
+    if (busy) return;
     const key = groupKey(group);
     const { primaryId, others, versions, notes } = impactOf(group);
-    if (busy || !primaryId || others.length === 0 || group.paper_ids.some((id) => !papers[id])) return;
+    if (!primaryId || others.length === 0 || group.paper_ids.some((id) => !papers[id])) return;
     const title = papers[primaryId]?.title || primaryId;
     const ok = await askConfirm({
       title: `将 ${others.length} 条重复记录合并到「${title}」？`,
@@ -134,27 +153,50 @@ export default function DuplicateFinder({ onClose, onOpen, onChanged }: Props) {
     });
     if (!ok) return;
     setBusy(key); setError(""); setStatus("");
+    let mutated = false;
     try {
-      const result = await api.mergePapers(primaryId, others);
-      setStatus(`已合并 ${result?.merged ?? others.length} 条重复记录 →「${title}」`);
-      refreshLibrary();
-      await reload();
-    } catch (e) {
-      setError(`合并失败：${(e as Error).message}`);
+      try {
+        const result = await api.mergePapers(primaryId, others);
+        setStatus(`已合并 ${result?.merged ?? others.length} 条重复记录 →「${title}」`);
+        refreshLibrary();
+        mutated = true;
+      } catch (e) {
+        setError(`合并失败：${cleanIpcError(e)}`);
+      }
+      if (mutated) {
+        // Reload is best-effort: a failed refresh must never misreport a merge failure.
+        try {
+          await reload();
+        } catch (e) {
+          setError(`已合并，但刷新列表失败：${cleanIpcError(e)}`);
+        }
+      }
     } finally {
       setBusy("");
     }
   };
 
   const trashRow = async (paperId: string) => {
+    if (busy) return;
     setBusy(paperId); setError(""); setStatus("");
+    let mutated = false;
     try {
-      await api.trash(paperId);
-      setStatus(`已移入回收站：${papers[paperId]?.title || paperId}`);
-      refreshLibrary();
-      await reload();
-    } catch (e) {
-      setError(`移入回收站失败：${(e as Error).message}`);
+      try {
+        await api.trash(paperId);
+        setStatus(`已移入回收站：${papers[paperId]?.title || paperId}`);
+        refreshLibrary();
+        mutated = true;
+      } catch (e) {
+        setError(`移入回收站失败：${cleanIpcError(e)}`);
+      }
+      if (mutated) {
+        // Reload is best-effort: a failed refresh must never misreport a trash failure.
+        try {
+          await reload();
+        } catch (e) {
+          setError(`已移入回收站，但刷新列表失败：${cleanIpcError(e)}`);
+        }
+      }
     } finally {
       setBusy("");
     }
@@ -167,7 +209,7 @@ export default function DuplicateFinder({ onClose, onOpen, onChanged }: Props) {
         <button className="icon-btn" aria-label="关闭重复论文" disabled={!!busy} onClick={onClose}><X size={18} /></button>
       </header>
       {groups === null && <p className="muted small"><Loader2 className="spin" size={13} /> 正在扫描论文库…</p>}
-      {groups && groups.length === 0 && <div className="tag-empty"><CopyCheck size={24} /><p>{error ? `扫描失败：${error}` : "没有发现重复论文。"}</p></div>}
+      {groups && groups.length === 0 && <div className="tag-empty"><CopyCheck size={24} /><p>{error ? `扫描失败：${error}` : "没有发现重复论文。"}</p>{error && <button className="btn tiny" disabled={scanning} onClick={() => void rescan()}>{scanning ? "正在扫描…" : "重新扫描"}</button>}</div>}
       {groups && groups.length > 0 && <>
         <p className="small muted">共发现 {groups.length} 组疑似重复（涉及 {total} 条记录）。默认保留每组的第一条，可切换主条目后再合并。</p>
         <div className="duplicate-list">
@@ -184,27 +226,27 @@ export default function DuplicateFinder({ onClose, onOpen, onChanged }: Props) {
                 const isPrimary = id === primaryId;
                 return <div className={`duplicate-row ${isPrimary ? "is-primary" : ""}`} key={id}>
                   <label className="dup-primary" title="保留为主条目">
-                    <input type="radio" name={`dup-primary-${key}`} aria-label={`保留 ${paper?.title || id} 为主条目`} checked={isPrimary}
+                    <input type="radio" name={`dup-primary-${key}`} disabled={!!busy} aria-label={`保留 ${paper?.title || id} 为主条目`} checked={isPrimary}
                       onChange={() => setPrimary((old) => ({ ...old, [key]: id }))} />
                     <span>{isPrimary ? "主条目" : "合入"}</span>
                   </label>
                   <span className="dup-title" title={paper?.title}>{paper?.title || id}</span>
                   <span className="muted small">{paper?.year || ""}{paper?.venue ? ` · ${paper.venue}` : ""}</span>
-                  {paper && <button className="link" onClick={() => onOpen(paper)}>打开</button>}
-                  <button className="btn tiny ghost dup-trash" disabled={busy === id} onClick={() => void trashRow(id)} title="移入回收站">
+                  {paper && <button className="link" disabled={!!busy} onClick={() => onOpen(paper)}>打开</button>}
+                  <button className="btn tiny ghost dup-trash" disabled={!!busy} onClick={() => void trashRow(id)} title="移入回收站">
                     <Trash2 size={12} />移入回收站
                   </button>
                 </div>;
               })}
               {detailError && <div className="error-box small duplicate-detail-error" role="alert">
                 详情读取失败：{detailError}
-                <button type="button" className="link" disabled={!!retrying} onClick={() => void retryDetails(group)}>重试读取</button>
+                <button type="button" className="link" disabled={!!retrying || !!busy} onClick={() => void retryDetails(group)}>重试读取</button>
               </div>}
               <div className="duplicate-actions">
                 <span className="dup-impact" role="status">
                   {others.length === 0 ? "已全部选定为主条目" : `将合入 ${others.length} 条（${versions} 个 PDF 版本${notes ? `、${notes} 条笔记` : ""}）+ 批注、标签与目录`}
                 </span>
-                <button className="btn primary tiny" disabled={others.length === 0 || merging || missingIds.length > 0} onClick={() => void merge(group)}>
+                <button className="btn primary tiny" disabled={others.length === 0 || !!busy || missingIds.length > 0} onClick={() => void merge(group)}>
                   {merging ? <><Loader2 className="spin" size={13} />合并中…</> : "合并为一条"}
                 </button>
               </div>

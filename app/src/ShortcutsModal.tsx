@@ -18,7 +18,11 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
       { keys: ["Ctrl", "K"], label: "聚焦论文搜索" },
       { keys: ["/"], label: "聚焦论文搜索" },
       { keys: ["Space"], label: "预览选中文献" },
-      { keys: ["Delete"], label: "移入废纸篓" },
+      { keys: ["↑", "↓"], label: "上下移动预览文献" },
+      { keys: ["Enter"], label: "打开当前预览文献" },
+      { keys: ["Ctrl", "A"], label: "全选当前页论文" },
+      { keys: ["Ctrl", "Shift", "C"], label: "复制 GB/T 7714 引用" },
+      { keys: ["Delete"], label: "移入回收站" },
       { keys: ["?"], label: "打开本快捷键面板" },
     ],
   },
@@ -32,6 +36,11 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
       { keys: ["F"], label: "禅模式（专注阅读）" },
       { keys: ["Esc"], label: "退出禅模式 / 框选 / 关闭浮层" },
       { keys: ["Ctrl", "F"], label: "文内查找" },
+      { keys: ["J", "K"], label: "下一页 / 上一页" },
+      { keys: ["Home", "End"], label: "跳到首页 / 末页" },
+      { keys: ["+", "-"], label: "放大 / 缩小" },
+      { keys: ["Ctrl", "0"], label: "恢复适应页宽" },
+      { keys: ["Alt", "拖拽"], label: "追加多个框选片段" },
       { keys: ["Alt", "←"], label: "阅读回溯（上一位置）" },
       { keys: ["Alt", "→"], label: "阅读回溯（下一位置）" },
       { keys: ["Ctrl", "W"], label: "关闭当前标签页" },
@@ -64,7 +73,7 @@ export default function ShortcutsModal({ open, onClose, groups = SHORTCUT_GROUPS
               <h4>{group.title}</h4>
               <ul>
                 {group.items.map((item) => (
-                  <li key={`${group.title}:${item.label}`}>
+                  <li key={`${group.title}:${item.label}:${item.keys.join("+")}`}>
                     <span className="shortcut-keys">{item.keys.map((key) => <kbd key={key}>{key}</kbd>)}</span>
                     <span className="shortcut-label">{item.label}</span>
                   </li>

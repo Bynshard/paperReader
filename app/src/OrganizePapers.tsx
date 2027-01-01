@@ -5,8 +5,11 @@ import { Check, X } from "lucide-react";
 import { api } from "./api";
 import type { Category, Tag } from "./types";
 import { folderRows } from "./folders";
+import { useConfirm } from "./ConfirmDialog";
+import { cleanIpcError } from "./errorHumanizer";
 
 export default function OrganizePapers({ ids, categories, tags, onSaved, onClose, initialMode = "add" }: { ids: string[]; categories: Category[]; tags: Tag[]; onSaved: () => Promise<void>; onClose: () => void; initialMode?: "add" | "remove" }) {
+  const askConfirm = useConfirm();
   const [mode, setMode] = useState<"add" | "remove">(initialMode);
   const [folder, setFolder] = useState("");
   const [text, setText] = useState("");
@@ -25,6 +28,15 @@ export default function OrganizePapers({ ids, categories, tags, onSaved, onClose
     return (current.includes(name) ? current.filter((tag) => tag !== name) : [...current, name]).join(", ");
   });
   const save = async () => {
+    if (mode === "remove" && clearAllTags) {
+      const ok = await askConfirm({
+        title: `清空所选 ${ids.length} 篇论文的全部标签？`,
+        description: "只会解除这些论文与所有标签的关联，不会删除论文。",
+        confirmLabel: "清空全部标签",
+        danger: true,
+      });
+      if (!ok) return;
+    }
     setBusy(true); setError("");
     try {
       if (mode === "add") await api.bulkAssign({ paper_ids: ids, category_id: folder || undefined, tags: selectedTags });
@@ -32,7 +44,7 @@ export default function OrganizePapers({ ids, categories, tags, onSaved, onClose
       await onSaved();
       onClose();
     } catch (e) {
-      setError((e as Error).message);
+      setError(cleanIpcError(e));
     } finally {
       setBusy(false);
     }
@@ -61,7 +73,11 @@ export default function OrganizePapers({ ids, categories, tags, onSaved, onClose
         {tags.length > 0 && (
           <fieldset className="pill-field" aria-label="已有标签" disabled={busy || clearAllTags}>
             <legend>点选已有标签</legend>
-            <input aria-label="搜索已有标签" value={tagSearch} onChange={(event) => setTagSearch(event.target.value)} placeholder="按名称搜索已有标签（可输入 #）" />
+            <input aria-label="搜索已有标签" value={tagSearch} onChange={(event) => setTagSearch(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) event.preventDefault();
+              }}
+              placeholder="按名称搜索已有标签（可输入 #）" />
             {selectedTags.length > 0 && (
               <div className="pill-list selected-tags" aria-label="已选标签">
                 {selectedTags.map((tag) => (

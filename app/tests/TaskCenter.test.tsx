@@ -117,4 +117,21 @@ describe('TaskCenter humanised failures',()=>{
     fireEvent.click(screen.getAllByRole('button',{name:'关闭任务中心'}).at(-1)!);
     expect(onClose).toHaveBeenCalled();
   });
+
+  it('uses job progress and phase from listJobs before any live event arrives',async()=>{
+    const running={...job({status:'translating',error:undefined,thinking:false}),progress:37,phase:'typesetting'} as unknown as LibraryJob;
+    listJobs.mockResolvedValue([running]);
+    render(<TaskCenter onClose={vi.fn()} onOpen={vi.fn()}/>);
+    expect(await screen.findByText('37%')).toBeTruthy();
+    expect(screen.getByRole('progressbar',{name:'翻译进度'}).getAttribute('aria-valuenow')).toBe('37');
+    expect(screen.getByText('排版中')).toBeTruthy();
+  });
+
+  it('shows a reload button when the initial job list fails',async()=>{
+    listJobs.mockRejectedValueOnce(new Error('网络连接失败')).mockResolvedValue([job()]);
+    render(<TaskCenter onClose={vi.fn()} onOpen={vi.fn()}/>);
+    fireEvent.click(await screen.findByRole('button',{name:'重新加载'}));
+    expect(await screen.findByText('注意力机制')).toBeTruthy();
+    expect(listJobs).toHaveBeenCalledTimes(2);
+  });
 });

@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, RefreshCw, Tablet, Wifi, WifiOff } from "lucide-react";
 import QrSvg from "./qr/QrSvg";
+import { useConfirm } from "./ConfirmDialog";
+import { cleanIpcError } from "./errorHumanizer";
 import "./lan-pairing.css";
 
 /** Shape returned by the desktop main process `lan:info` IPC handler. */
@@ -37,8 +39,9 @@ function parsePort(value: string): number | null {
   return Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : null;
 }
 
-export default function LanPairing() {
+export default function LanPairing({ onDirtyChange, onBusyChange }: { onDirtyChange?: (dirty: boolean) => void; onBusyChange?: (busy: boolean) => void } = {}) {
   const bridge = useMemo(lanBridge, []);
+  const askConfirm = useConfirm();
   const [info, setInfo] = useState<LanInfo | null>(null);
   const [enabled, setEnabled] = useState(false);
   const [port, setPort] = useState("8765");
@@ -46,6 +49,18 @@ export default function LanPairing() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [copied, setCopied] = useState("");
+  const dirtyRef = useRef(false);
+  useEffect(() => { onBusyChange?.(busy); }, [busy, onBusyChange]);
+
+  const markDirty = () => {
+    dirtyRef.current = true;
+    onDirtyChange?.(true);
+    setNotice("");
+  };
+  const markClean = () => {
+    dirtyRef.current = false;
+    onDirtyChange?.(false);
+  };
 
   const refresh = useCallback(async () => {
     if (!bridge) return;
@@ -54,10 +69,13 @@ export default function LanPairing() {
     try {
       const next = await bridge.lanInfo();
       setInfo(next);
-      setEnabled(next.enabled);
-      setPort(String(next.port));
+      // Never clobber an in-progress edit with persisted values on a refresh.
+      if (!dirtyRef.current) {
+        setEnabled(next.enabled);
+        setPort(String(next.port));
+      }
     } catch (cause) {
-      setError((cause as Error).message);
+      setError(cleanIpcError(cause, "读取局域网状态失败"));
     } finally {
       setBusy(false);
     }
@@ -100,14 +118,17 @@ export default function LanPairing() {
     setBusy(true);
     setError("");
     setNotice("");
+    onBusyChange?.(true);
     try {
       const result = await bridge.configureLan({ enabled, port: nextPort });
       setNotice(result?.restart_required === false ? "设置已保存" : "设置已保存，重启 Moonlight 后生效");
+      markClean();
       await refresh();
     } catch (cause) {
-      setError((cause as Error).message);
+      setError(cleanIpcError(cause, "保存设置失败"));
     } finally {
       setBusy(false);
+      onBusyChange?.(false);
     }
   };
 
@@ -116,6 +137,14 @@ export default function LanPairing() {
   // unsaved port edit in the form is not accidentally committed.
   const rotateToken = async () => {
     if (!bridge) return;
+    const ok = await askConfirm({
+      title: "重置配对令牌？",
+      description: "重置后当前配对链接立即失效，平板需要重新扫码配对。",
+      confirmLabel: "重置令牌",
+      cancelLabel: "取消",
+      danger: true,
+    });
+    if (!ok) return;
     const currentPort = info ? info.port : parsePort(port);
     if (currentPort === null) {
       setError("端口需为 1024–65535 之间的整数");
@@ -124,6 +153,7 @@ export default function LanPairing() {
     setBusy(true);
     setError("");
     setNotice("");
+    onBusyChange?.(true);
     try {
       const result = await bridge.configureLan({
         enabled: info ? info.enabled : enabled,
@@ -136,9 +166,10 @@ export default function LanPairing() {
           : "配对令牌已重置，重启 Moonlight 后生效；平板需要重新扫码配对。",
       );
     } catch (cause) {
-      setError((cause as Error).message);
+      setError(cleanIpcError(cause, "重置配对令牌失败"));
     } finally {
       setBusy(false);
+      onBusyChange?.(false);
     }
   };
 
@@ -173,9 +204,9 @@ export default function LanPairing() {
               aria-label="局域网访问开关"
               checked={enabled}
               disabled={busy}
-              onChange={(event) => setEnabled(event.target.checked)}
+              onChange={(event) => { setEnabled(event.target.checked); markDirty(); }}
             />
-            <span>开启局域网访问（moonlight-core --serve）</span>
+            <span>开启局域网访问</span>
           </label>
           <label>
             端口
@@ -187,7 +218,7 @@ export default function LanPairing() {
               inputMode="numeric"
               value={port}
               disabled={busy}
-              onChange={(event) => setPort(event.target.value)}
+              onChange={(event) => { setPort(event.target.value); markDirty(); }}
             />
           </label>
           <div className="actions">
@@ -238,7 +269,7 @@ export default function LanPairing() {
 
       <div className="lan-hint">
         <p>
-          <strong>平板端提示：</strong>用 vivo Pad 5 Pro 的相机或 Chrome 扫码打开链接；在 Chrome 菜单中选择「添加到主屏幕 / 安装应用」，即可获得全屏、无地址栏的伴读界面。
+          <strong>平板端提示：</strong>用平板相机或浏览器扫码打开链接；在浏览器菜单中选择「添加到主屏幕 / 安装应用」，即可获得全屏、无地址栏的伴读界面。
         </p>
         <p className="muted small">配对链接包含访问令牌，请勿转发给他人。令牌保存在本机，正常重启后平板 PWA 仍可继续使用；仅当点击「🔄 重置配对令牌」后，才需要重新扫码配对。</p>
       </div>

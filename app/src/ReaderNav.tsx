@@ -3,7 +3,10 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { ChevronDown, ChevronRight, FileText, Images, LayoutGrid, ListTree, Loader2, NotebookPen, X } from "lucide-react";
 import type { FigureItem, OutlineItem, PaneApi } from "./PdfPane";
 import type { Annotation } from "./types";
+import { cleanIpcError } from "./errorHumanizer";
 import "./reader-gallery.css";
+
+export type ReaderNavTab = "outline" | "pages" | "figures" | "annotations";
 
 /** Batch G8: human labels for the three Zotero-style annotation styles. */
 export const ANNOTATION_STYLE_LABELS: Record<NonNullable<Annotation["style"]>, string> = {
@@ -26,35 +29,51 @@ type Props = {
   /** Batch G8: annotations rendered with their style chip + 「插入精读笔记」. */
   annotations?: Annotation[];
   onInsertNote?: (annotation: Annotation) => void;
+  /** Controlled active tab; when omitted the nav manages its own selection. */
+  activeTab?: ReaderNavTab;
+  onTabChange?: (tab: ReaderNavTab) => void;
 };
 
 /** Left-hand reader navigation: PDF outline, page thumbnails, figures and annotations. */
-export default function ReaderNav({ pane, pages, current, versionKey, onJump, pageLabel, onJumpAnnotation, onPin, onClose, annotations, onInsertNote }: Props) {
-  const [tab, setTab] = useState<"outline" | "pages" | "figures" | "annotations">("outline");
+export default function ReaderNav({ pane, pages, current, versionKey, onJump, pageLabel, onJumpAnnotation, onPin, onClose, annotations, onInsertNote, activeTab, onTabChange }: Props) {
+  const [internalTab, setInternalTab] = useState<ReaderNavTab>("outline");
+  const tab = activeTab ?? internalTab;
+  const selectTab = (next: ReaderNavTab) => {
+    if (activeTab === undefined) setInternalTab(next);
+    onTabChange?.(next);
+  };
   const [outline, setOutline] = useState<OutlineItem[] | null>(null);
   const [error, setError] = useState("");
+  const [outlineAttempt, setOutlineAttempt] = useState(0);
 
   useEffect(() => {
     let alive = true;
     let tries = 0;
+    let timer: number | undefined;
     const load = () => {
       const api = pane.current;
-      if (!api) { if (++tries < 40) setTimeout(load, 150); return; }
-      api.getOutline().then((rows) => { if (alive) setOutline(rows); }).catch((e) => { if (alive) { setOutline([]); setError((e as Error).message); } });
+      if (!api) {
+        if (++tries < 40) { timer = window.setTimeout(load, 150); return; }
+        if (alive) { setOutline([]); setError("目录读取超时，请重试"); }
+        return;
+      }
+      api.getOutline().then((rows) => { if (alive) { setOutline(rows); setError(""); } }).catch((e) => {
+        if (alive) { setOutline([]); setError(cleanIpcError(e, "目录读取失败")); }
+      });
     };
     setOutline(null);
     setError("");
     load();
-    return () => { alive = false; };
-  }, [pane, pages, versionKey]);
+    return () => { alive = false; if (timer !== undefined) window.clearTimeout(timer); };
+  }, [pane, pages, versionKey, outlineAttempt]);
 
   return (
     <aside className="reader-nav" aria-label="阅读导航">
       <div className="reader-nav-tabs">
-        <button className={tab === "outline" ? "on" : ""} onClick={() => setTab("outline")}><ListTree size={14} />目录</button>
-        <button className={tab === "pages" ? "on" : ""} onClick={() => setTab("pages")}><Images size={14} />页面</button>
-        <button className={tab === "figures" ? "on" : ""} onClick={() => setTab("figures")} title="全文图表画廊"><LayoutGrid size={14} />图表</button>
-        <button className={tab === "annotations" ? "on" : ""} onClick={() => setTab("annotations")} title="全文划线、批注与精读笔记">
+        <button className={tab === "outline" ? "on" : ""} onClick={() => selectTab("outline")}><ListTree size={14} />目录</button>
+        <button className={tab === "pages" ? "on" : ""} onClick={() => selectTab("pages")}><Images size={14} />页面</button>
+        <button className={tab === "figures" ? "on" : ""} onClick={() => selectTab("figures")} title="全文图表画廊"><LayoutGrid size={14} />图表</button>
+        <button className={tab === "annotations" ? "on" : ""} onClick={() => selectTab("annotations")} title="全文划线、批注与精读笔记">
           <NotebookPen size={14} />批注{annotations && annotations.length > 0 ? <span className="badge">{annotations.length}</span> : null}
         </button>
         <button className="icon-btn reader-nav-close" aria-label="收起阅读导航" onClick={onClose}><X size={14} /></button>
@@ -62,8 +81,11 @@ export default function ReaderNav({ pane, pages, current, versionKey, onJump, pa
       {tab === "outline" && (
         <div className="outline" role="tree" aria-label="PDF 目录">
           {outline === null && <p className="reader-nav-empty"><Loader2 className="spin" size={14} /> 正在读取目录…</p>}
-          {outline !== null && outline.length === 0 && <p className="reader-nav-empty">{error ? `目录不可用：${error}` : "这份 PDF 没有内嵌书签目录。"}</p>}
-          {outline && <OutlineRows items={outline} depth={0} current={current} onJump={onJump} />}
+          {outline !== null && outline.length === 0 && <div className="reader-nav-empty">
+            <span>{error ? `目录不可用：${error}` : "这份 PDF 没有内嵌书签目录。"}</span>
+            {error && <button type="button" className="btn tiny" onClick={() => setOutlineAttempt((value) => value + 1)}>重试</button>}
+          </div>}
+          {outline && outline.length > 0 && <OutlineRows items={outline} depth={0} activePath={activeOutlinePath(outline, current)} onJump={onJump} />}
         </div>
       )}
       {tab === "pages" && <PageStrip key={`${versionKey ?? ""}:${pages}`} pane={pane} pages={pages} current={current} versionKey={versionKey} onJump={onJump} pageLabel={pageLabel} />}
@@ -90,7 +112,13 @@ function AnnotationList({ annotations, onJump, onInsertNote }: {
           <span className={`style-chip ${style}`}>{ANNOTATION_STYLE_LABELS[style]}</span>
           <span className="muted small">第 {page} 页</span>
         </div>
-        <p className="nav-annotation-quote" title={annotation.quote}>“{annotation.quote.slice(0, 140)}{annotation.quote.length > 140 ? "…" : ""}”</p>
+        <p className="nav-annotation-quote" role="button" tabIndex={0} title={`${annotation.quote}（点击跳转）`}
+          onClick={() => onJump(annotation)}
+          onKeyDown={(event) => {
+            if (event.key !== "Enter" && event.key !== " ") return;
+            event.preventDefault();
+            onJump(annotation);
+          }}>“{annotation.quote.slice(0, 140)}{annotation.quote.length > 140 ? "…" : ""}”</p>
         {annotation.comment.trim() && <p className="nav-annotation-comment">{annotation.comment}</p>}
         <div className="nav-annotation-actions">
           <button className="link" onClick={() => onJump(annotation)}>跳转</button>
@@ -101,20 +129,34 @@ function AnnotationList({ annotations, onJump, onInsertNote }: {
   </div>;
 }
 
-function OutlineRows({ items, depth, current, onJump }: { items: OutlineItem[]; depth: number; current: number; onJump: (page: number, fraction: number) => void }) {
+/** Path of the last outline node whose page is at or before the current page. */
+function activeOutlinePath(items: OutlineItem[], current: number, prefix = ""): string {
+  let active = "";
+  items.forEach((item, index) => {
+    const path = prefix ? `${prefix}.${index}` : String(index);
+    if (item.page <= current) active = path;
+    if (item.children.length) {
+      const child = activeOutlinePath(item.children, current, path);
+      if (child) active = child;
+    }
+  });
+  return active;
+}
+
+function OutlineRows({ items, depth, activePath, onJump, parentPath = "" }: { items: OutlineItem[]; depth: number; activePath: string; onJump: (page: number, fraction: number) => void; parentPath?: string }) {
   const [closed, setClosed] = useState<Set<string>>(new Set());
   return <>{items.map((item, index) => {
-    const key = `${depth}:${index}:${item.title}`;
+    const key = parentPath ? `${parentPath}.${index}` : String(index);
     const hasChildren = item.children.length > 0;
     return <div key={key} className="outline-branch">
-      <div className={`outline-row ${item.page === current ? "on" : ""}`} style={{ paddingLeft: 8 + Math.min(depth, 6) * 12 }}>
+      <div className={`outline-row ${key === activePath ? "on" : ""}`} style={{ paddingLeft: 8 + Math.min(depth, 6) * 12 }}>
         {hasChildren
           ? <button className="outline-toggle" aria-label={`${closed.has(key) ? "展开" : "折叠"} ${item.title}`} onClick={() => setClosed((old) => { const next = new Set(old); if (next.has(key)) next.delete(key); else next.add(key); return next; })}>{closed.has(key) ? <ChevronRight size={13} /> : <ChevronDown size={13} />}</button>
           : <span className="outline-toggle" />}
         <button className="outline-title" title={`${item.title} · 第 ${item.page} 页`} onClick={() => onJump(item.page, item.fraction)}>{item.title}</button>
         <span className="outline-page">{item.page}</span>
       </div>
-      {hasChildren && !closed.has(key) && <OutlineRows items={item.children} depth={depth + 1} current={current} onJump={onJump} />}
+      {hasChildren && !closed.has(key) && <OutlineRows items={item.children} depth={depth + 1} activePath={activePath} onJump={onJump} parentPath={key} />}
     </div>;
   })}</>;
 }
@@ -138,18 +180,29 @@ export function PageStrip({ pane, pages, current, versionKey, onJump, pageLabel 
 export function Thumbnail({ pane, page, label = page, active, versionKey, onClick }: { pane: RefObject<PaneApi | null>; page: number; label?: number; active: boolean; versionKey?: string; onClick: () => void }) {
   const [src, setSrc] = useState("");
   const [failed, setFailed] = useState(false);
+  const [timedOut, setTimedOut] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let alive = true;
     let tries = 0;
-    setSrc(""); setFailed(false);
+    let timer: number | undefined;
+    setSrc(""); setFailed(false); setTimedOut(false);
     const load = () => {
       const api = pane.current;
-      if (!api) { if (++tries < 30) setTimeout(load, 150); return; }
+      if (!api) {
+        if (++tries < 30) { timer = window.setTimeout(load, 150); return; }
+        if (alive) { setFailed(true); setTimedOut(true); }
+        return;
+      }
       api.thumbnail(page, 136).then((url) => { if (alive) { if (url) setSrc(url); else setFailed(true); } }).catch(() => { if (alive) setFailed(true); });
     };
     load();
-    return () => { alive = false; };
-  }, [pane, page, versionKey]);
+    return () => { alive = false; if (timer !== undefined) window.clearTimeout(timer); };
+  }, [pane, page, versionKey, attempt]);
+  if (timedOut && !src) return <button className="thumb failed" onClick={() => setAttempt((value) => value + 1)} aria-label={`重试加载第 ${label} 页缩略图`}>
+    <span className="thumb-placeholder"><FileText size={18} /></span>
+    <span className="thumb-page">重试</span>
+  </button>;
   return <button className={`thumb ${active ? "on" : ""}`} onClick={onClick} aria-label={`跳转到第 ${label} 页`}>
     {src ? <img src={src} alt={`第 ${label} 页缩略图`} loading="lazy" /> : <span className="thumb-placeholder">{failed ? <FileText size={18} /> : <Loader2 className="spin" size={16} />}</span>}
     <span className="thumb-page">{label}</span>
@@ -167,25 +220,36 @@ function FigureGallery({ pane, versionKey, onJump, onPin }: {
   const [error, setError] = useState("");
   // Render a few cards at a time so a 200-caption scan never blocks the UI.
   const [visible, setVisible] = useState(24);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     let alive = true;
     let tries = 0;
+    let timer: number | undefined;
     const load = () => {
       const api = pane.current;
-      if (!api) { if (++tries < 40) setTimeout(load, 150); return; }
+      if (!api) {
+        if (++tries < 40) { timer = window.setTimeout(load, 150); return; }
+        if (alive) { setFigures([]); setError("图表扫描超时，请重试"); }
+        return;
+      }
       if (typeof api.extractFigures !== "function") { if (alive) setFigures([]); return; }
-      api.extractFigures().then((rows) => { if (alive) setFigures(rows); }).catch((e) => { if (alive) { setFigures([]); setError((e as Error).message); } });
+      api.extractFigures().then((rows) => { if (alive) { setFigures(rows); setError(""); } }).catch((e) => {
+        if (alive) { setFigures([]); setError(cleanIpcError(e, "图表提取失败")); }
+      });
     };
     setFigures(null);
     setError("");
     setVisible(24);
     load();
-    return () => { alive = false; };
-  }, [pane, versionKey]);
+    return () => { alive = false; if (timer !== undefined) window.clearTimeout(timer); };
+  }, [pane, versionKey, attempt]);
 
   if (figures === null) return <p className="reader-nav-empty"><Loader2 className="spin" size={14} /> 正在扫描全文图表…</p>;
-  if (figures.length === 0) return <p className="reader-nav-empty">{error ? `图表提取失败：${error}` : "这份 PDF 没有识别到 Figure / Table / Algorithm 图注。"}</p>;
+  if (figures.length === 0) return <div className="reader-nav-empty">
+    <span>{error ? `图表提取失败：${error}` : "这份 PDF 没有识别到 Figure / Table / Algorithm 图注。"}</span>
+    {error && <button type="button" className="btn tiny" onClick={() => setAttempt((value) => value + 1)}>重试</button>}
+  </div>;
   return <div className="figure-gallery" aria-label="图表画廊">
     <p className="figure-gallery-count">全文共 {figures.length} 个图表 / 算法</p>
     {figures.slice(0, visible).map((figure) => <FigureCard key={`${figure.page}:${figure.label}`} pane={pane} figure={figure} onJump={onJump} onPin={onPin} />)}
@@ -201,17 +265,24 @@ function FigureCard({ pane, figure, onJump, onPin }: {
 }) {
   const [src, setSrc] = useState("");
   const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let alive = true;
     let tries = 0;
+    let timer: number | undefined;
+    setSrc(""); setFailed(false);
     const load = () => {
       const api = pane.current;
-      if (!api) { if (++tries < 30) setTimeout(load, 150); return; }
+      if (!api) {
+        if (++tries < 30) { timer = window.setTimeout(load, 150); return; }
+        if (alive) setFailed(true);
+        return;
+      }
       api.renderRegion(figure.page, figure.fraction, 240).then((url) => { if (alive) { if (url) setSrc(url); else setFailed(true); } }).catch(() => { if (alive) setFailed(true); });
     };
     load();
-    return () => { alive = false; };
-  }, [pane, figure.page, figure.fraction]);
+    return () => { alive = false; if (timer !== undefined) window.clearTimeout(timer); };
+  }, [pane, figure.page, figure.fraction, attempt]);
   const caption = figure.caption.replace(/^(?:Figure|Fig\.|Table|Algorithm)\s+\d+[.:：]\s*/i, "").trim();
   const pin = async () => {
     if (!onPin) return;
@@ -230,6 +301,7 @@ function FigureCard({ pane, figure, onJump, onPin }: {
         <span className="figure-page">第 {figure.page} 页</span>
       </span>
     </button>
+    {failed && !src && <button type="button" className="btn tiny figure-retry" onClick={() => setAttempt((value) => value + 1)}>重试</button>}
     {onPin && <button className="figure-pin" aria-label={`钉选 ${figure.label}`} title="钉选到角落对照" onClick={() => void pin()}>📌</button>}
   </div>;
 }

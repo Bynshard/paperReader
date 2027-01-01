@@ -199,7 +199,7 @@
 .highlight.style-strikeout.green::after { background: #6fce93; }
 .highlight.style-strikeout.blue::after { background: #64b2f2; }
 .highlight.style-strikeout.red::after { background: #ea7f77; }
-.highlight.draft { opacity: 0.45; }
+.highlight.draft { background: rgba(37, 99, 83, 0.28); opacity: 1; pointer-events: none; }
 
 /* ---------- annotation style switcher ---------- */
 .annotation-styles { display: flex; align-items: center; gap: 4px; }
@@ -215,3 +215,32 @@
 
 [data-theme="dark"] :is(.lan-hint, .figure-card, .zotero-collections) { background: var(--panel); color: var(--ink); }
 [data-theme="dark"] :is(.lan-hint p, .figure-card *, .task-human-error pre) { color: var(--ink); }
+
+/* ---------- dark-theme fixes for hardcoded light surfaces (Batch P2) ---------- */
+[data-theme="dark"] .icon-btn { color: var(--muted); }
+[data-theme="dark"] .icon-btn:hover { background: rgba(255, 255, 255, 0.07); color: var(--ink); }
+[data-theme="dark"] .tool,
+[data-theme="dark"] .tool.tool-labeled { color: var(--ink); }
+[data-theme="dark"] .tool:hover,
+[data-theme="dark"] .tool.tool-labeled:hover { background: #242827; }
+[data-theme="dark"] .tool.on { background: var(--accent-soft); color: var(--accent); }
+[data-theme="dark"] .note-quote { color: var(--ink); }
+[data-theme="dark"] .note-comment { background: #242827; }
+[data-theme="dark"] button.note-comment { color: var(--ink); }
+[data-theme="dark"] button.note-comment:hover { background: #2a2e2d; }
+[data-theme="dark"] .annotation-quote { color: var(--ink); }
+[data-theme="dark"] .outline-title { color: var(--ink); }
+[data-theme="dark"] .chat-empty p { color: var(--muted); }
+[data-theme="dark"] .pill { color: var(--ink); }
+[data-theme="dark"] .pill:hover { border-color: var(--accent-line); }
+[data-theme="dark"] .mode-switch { background: #1a1d1c; }
+[data-theme="dark"] .mode-switch button { color: var(--muted); }
+[data-theme="dark"] .mode-switch button.on { background: var(--panel-strong); color: var(--accent); }
+[data-theme="dark"] .selection-translation-source { background: var(--panel-strong); color: var(--muted); }
+[data-theme="dark"] .combined-selection-actions { background: rgba(26, 26, 26, 0.98); }
+[data-theme="dark"] .figure-thumb { background: #1a1d1c; }
+[data-theme="dark"] .figure-pin { background: rgba(20, 22, 21, 0.9); border-color: var(--line); }
+[data-theme="dark"] .reader-settings-banner { background: var(--warn-soft); border-bottom-color: var(--line); }
+[data-theme="dark"] .reader-settings-banner .settings-cta { background: var(--panel-strong); color: var(--warn); }
+[data-theme="dark"] .task-human-hint { color: var(--muted); }
+[data-theme="dark"] .task-human-error .task-error pre { background: rgba(0, 0, 0, 0.35); color: var(--ink); }

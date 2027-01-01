@@ -27,6 +27,8 @@
   .reader-head.head-3 .head-right .more-tools { display: inline-flex; }
   .reader-head.head-3 .head-center .zoom-group { flex-shrink: 0; }
   .reader-head.head-3 .head-center .mode-switch { flex-shrink: 0; }
+  .more-tools { max-height: calc(100dvh - 76px); overflow-y: auto; }
+  .more-tools button.reader-compact-tool { display: flex; }
 }
 
 @media (max-width: 720px) {

@@ -906,26 +906,88 @@ describe('reader regression',()=>{
     expect(within(bar).getByTitle(/在侧栏翻译选段/)).toBeTruthy();
     expect(within(bar).getByTitle('AI 就地解释选段')).toBeTruthy();
   });
-  it('translates by default without opening the tools, and supports a quiet selection',async()=>{
+  it('shows the selection toolbar by default without auto-translating, and persists both toggles',async()=>{
     localStorage.removeItem('moonlight-auto-translate-selection');
     localStorage.removeItem('moonlight-selection-toolbar');
     const view=mount();await screen.findByText('select source');
-    expect(screen.getByRole('button',{name:'划词即译'}).getAttribute('aria-pressed')).toBe('true');
-    fireEvent.click(screen.getByText('select source'));
-    await screen.findByRole('region', {name:'选段翻译'});
-    expect(document.querySelector('.selection-toolbar')).toBeNull();
-    fireEvent.click(screen.getByLabelText('清空译文'));
-    fireEvent.click(screen.getByRole('button',{name:'划词即译'}));
-    fireEvent.click(screen.getByText('select source'));
-    expect(document.querySelector('.quick-answer,.selection-toolbar')).toBeNull();
-    expect(mocks.translateText).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByRole('button',{name:'选区工具栏'}));
+    expect(screen.getByRole('button',{name:'选区工具栏'}).getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByRole('button',{name:'划词即译'}).getAttribute('aria-pressed')).toBe('false');
     fireEvent.click(screen.getByText('select source'));
     expect(document.querySelector('.selection-toolbar')).not.toBeNull();
+    expect(screen.queryByRole('region', {name:'选段翻译'})).toBeNull();
+    expect(mocks.translateText).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button',{name:'选区工具栏'}));
+    fireEvent.click(screen.getByText('select source'));
+    expect(document.querySelector('.quick-answer,.selection-toolbar')).toBeNull();
+    expect(mocks.translateText).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button',{name:'划词即译'}));
+    fireEvent.click(screen.getByText('select source'));
+    await screen.findByRole('region', {name:'选段翻译'});
+    expect(mocks.translateText).toHaveBeenCalledTimes(1);
     view.unmount();
     mount();await screen.findByText('select source');
-    expect(screen.getByRole('button',{name:'划词即译'}).getAttribute('aria-pressed')).toBe('false');
-    expect(screen.getByRole('button',{name:'选区工具栏'}).getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByRole('button',{name:'划词即译'}).getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByRole('button',{name:'选区工具栏'}).getAttribute('aria-pressed')).toBe('false');
+  });
+  it('exposes 选区工具栏 inside the 更多工具 menu and toggles it',async()=>{
+    mount();await screen.findByText('select source');
+    fireEvent.click(screen.getByRole('button',{name:'更多工具'}));
+    const menu=within(await screen.findByRole('dialog',{name:'更多工具菜单'}));
+    const item=menu.getByRole('button',{name:'选区工具栏'});
+    expect(item.className).toContain('reader-compact-tool');
+    expect(item.getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(item);
+    expect(screen.getByRole('button',{name:'选区工具栏'}).getAttribute('aria-pressed')).toBe('false');
+  });
+  it('copies the whole combined selection on document Ctrl+C and leaves text editors alone',async()=>{
+    mount();
+    await screen.findByText('select source');
+    const select=(quote:string,page:number)=>act(()=>panes.current.source.onSelect(
+      {page,rects:[{x:.1,y:.2,w:.3,h:.04}],quote,side:'source'},{append:true,altHeld:true},
+    ));
+    select('first part',2);
+    select('second part',3);
+    fireEvent.keyUp(window,{key:'Alt'});
+    const setData=vi.fn();
+    const copyEvent=()=>{
+      const event=new Event('copy',{bubbles:true,cancelable:true});
+      Object.defineProperty(event,'clipboardData',{value:{setData}});
+      return event;
+    };
+    expect(document.dispatchEvent(copyEvent())).toBe(false);
+    expect(setData).toHaveBeenCalledExactlyOnceWith('text/plain','first part\nsecond part');
+
+    fireEvent.click(screen.getByRole('button',{name:'写批注'}));
+    const annotation=screen.getByRole('textbox',{name:'批注内容'});
+    annotation.focus();
+    expect(annotation.dispatchEvent(copyEvent())).toBe(true);
+    expect(setData).toHaveBeenCalledTimes(1);
+  });
+  it('shows friendly Chinese credential guidance and settings CTA for unconfigured translate and quick explain',async()=>{
+    const raw=new Error("Error invoking remote method 'ai:action': Error: model credential is not configured");
+    mocks.translateText.mockRejectedValueOnce(raw);
+    mocks.quickExplain.mockRejectedValueOnce(raw);
+    const openSettings=vi.fn();
+    render(<Reader paper={paper} onBack={vi.fn()} onChanged={vi.fn()} onToast={vi.fn()} onOpenSettings={openSettings}/>);
+    fireEvent.click(await screen.findByText('select source'));
+    fireEvent.click(screen.getByRole('button',{name:'在侧栏翻译选段'}));
+    const panel=within(await screen.findByRole('region',{name:'选段翻译'}));
+    const transAlert=await panel.findByRole('alert');
+    expect(transAlert.textContent).not.toContain('Error invoking remote method');
+    expect(transAlert.textContent).not.toContain('model credential is not configured');
+    expect(transAlert.textContent).toContain('API Key');
+    fireEvent.click(panel.getByRole('button',{name:'前往配置 API / 登录 Codex →'}));
+    expect(openSettings).toHaveBeenCalledWith('ai');
+
+    fireEvent.click(screen.getByTitle('AI 就地解释选段'));
+    const bubble=within(await screen.findByRole('dialog',{name:/就地释义|解释/}));
+    const explainAlert=await bubble.findByRole('alert');
+    expect(explainAlert.textContent).not.toContain('Error invoking remote method');
+    expect(explainAlert.textContent).not.toContain('model credential is not configured');
+    expect(explainAlert.textContent).toContain('API Key');
+    fireEvent.click(bubble.getByRole('button',{name:'前往配置 API / 登录 Codex →'}));
+    expect(openSettings).toHaveBeenCalledTimes(2);
+    expect(openSettings).toHaveBeenLastCalledWith('ai');
   });
   it('auto-translates a selection once when 划词即译 is on and remembers the switch',async()=>{
     mount();await screen.findByText('select source');
@@ -1487,5 +1549,126 @@ describe('repository review fixes: reader / notes / tablet',()=>{
     fireEvent.click(screen.getByText('总结本页'));
     await waitFor(()=>expect(mocks.aiRun).toHaveBeenCalled());
     expect(mocks.aiRun.mock.calls[0][0].page).toBe(3);
+  });
+
+  it('fast-paths structural internal links without scanning bibliography references',async()=>{
+    mount();
+    await screen.findByText('select source');
+    const pane=panes.current.sourceApi;
+    pane.extractReferences=vi.fn().mockResolvedValue([]);
+    pane.goTo.mockClear();
+    await act(async()=>{
+      await panes.current.source.onInternalLink(2,0.1,{x:100,y:100},{page:2,fraction:0.1,name:'figure.1'});
+      await panes.current.source.onInternalLink(3,0.2,{x:100,y:120},{page:3,fraction:0.2,name:'section.2'});
+    });
+    expect(pane.extractReferences).not.toHaveBeenCalled();
+    expect(pane.goTo).toHaveBeenCalledWith(2,0.1,undefined);
+    expect(pane.goTo).toHaveBeenCalledWith(3,0.2,undefined);
+  });
+
+  it('does not toast success or close quick explain bubble when saving annotation fails',async()=>{
+    mocks.addAnnotation.mockRejectedValueOnce(new Error('disk full'));
+    const toast=vi.fn();
+    render(<Reader paper={paper} onBack={vi.fn()} onChanged={vi.fn()} onToast={toast}/>);
+    fireEvent.click(await screen.findByText('select source'));
+    fireEvent.click(screen.getByTitle('AI 就地解释选段'));
+    const bubble=within(await screen.findByRole('dialog',{name:/就地释义|解释/}));
+    await bubble.findByText('释义内容');
+    fireEvent.click(bubble.getByRole('button',{name:'存入高亮批注'}));
+    await screen.findByText('disk full');
+    expect(toast).not.toHaveBeenCalledWith('已存入高亮批注');
+    expect(bubble.getByText('释义内容')).toBeTruthy();
+  });
+
+  it('attaches active quote-bar selection to composer questions and context preview',async()=>{
+    mocks.aiAction.mockImplementation(async(action:string)=>action==='preview'?{prompt:'p',context_info:{pages:[3],characters:10,indexed_pages:1,total_pages:10}}:({}));
+    mount();
+    fireEvent.click(await screen.findByText('select source'));
+    expect(document.querySelector('.quote-bar')?.textContent).toContain('selected words');
+    const field=screen.getByLabelText('论文提问') as HTMLTextAreaElement;
+    fireEvent.change(field,{target:{value:'这是什么意思？'}});
+
+    // Context preview also includes the quoted passage.
+    fireEvent.click(screen.getByRole('button',{name:'上下文设置'}));
+    fireEvent.click(screen.getByRole('button',{name:'查看将发送的上下文'}));
+    await waitFor(()=>expect(mocks.aiAction).toHaveBeenCalledWith('preview',expect.objectContaining({
+      question:expect.stringContaining('selected words'),
+    })));
+
+    // Submitting a typed question sends both the quote and the question, then clears the quote-bar.
+    fireEvent.click(screen.getByRole('button',{name:'发送问题'}));
+    await waitFor(()=>expect(mocks.aiRun).toHaveBeenCalled());
+    const sent=mocks.aiRun.mock.calls[0][0].question as string;
+    expect(sent).toContain('第 3 页');
+    expect(sent).toContain('selected words');
+    expect(sent).toContain('这是什么意思？');
+    await waitFor(()=>expect(document.querySelector('.quote-bar')).toBeNull());
+
+    // Explicit quick prompts are never wrapped with an active selection.
+    fireEvent.click(screen.getByText('select source'));
+    mocks.aiRun.mockClear();
+    fireEvent.click(screen.getByRole('button',{name:'提炼核心贡献'}));
+    await waitFor(()=>expect(mocks.aiRun).toHaveBeenCalled());
+    expect(mocks.aiRun.mock.calls[0][0].question).toBe('提炼这篇论文的核心贡献与创新点。');
+
+    // Dismissing the quote-bar stops attaching the quote on the next question.
+    fireEvent.click(screen.getByRole('button',{name:'取消引用'}));
+    expect(document.querySelector('.quote-bar')).toBeNull();
+    mocks.aiRun.mockClear();
+    fireEvent.change(field,{target:{value:'只问这个问题'}});
+    fireEvent.click(screen.getByRole('button',{name:'发送问题'}));
+    await waitFor(()=>expect(mocks.aiRun).toHaveBeenCalled());
+    expect(mocks.aiRun.mock.calls[0][0].question).toBe('只问这个问题');
+  });
+
+  it('switches away from 选段翻译 when clicking the 笔记 or 阅读助手 tabs', async () => {
+    mount();
+    await screen.findByText('select source');
+    fireEvent.click(screen.getByText('select source'));
+    fireEvent.click(screen.getByTitle(/在侧栏翻译选段/));
+    expect(await screen.findByRole('region', { name: '选段翻译' })).toBeTruthy();
+    await screen.findByText('译文内容');
+    const tabs = document.querySelector('.side-tabs') as HTMLElement;
+    fireEvent.click(within(tabs).getByText('笔记'));
+    await waitFor(() => expect(screen.queryByRole('region', { name: '选段翻译' })).toBeNull());
+    expect(screen.getByLabelText('整篇阅读笔记')).toBeTruthy();
+
+    fireEvent.click(screen.getByText('select source'));
+    fireEvent.click(screen.getByTitle(/在侧栏翻译选段/));
+    expect(await screen.findByRole('region', { name: '选段翻译' })).toBeTruthy();
+    fireEvent.click(within(tabs).getByText('阅读助手'));
+    await waitFor(() => expect(screen.queryByRole('region', { name: '选段翻译' })).toBeNull());
+    expect(screen.getByText('总结本页')).toBeTruthy();
+  });
+
+  it('clamps jumpTo targets to the valid source page range', async () => {
+    mount();
+    await screen.findByText('select source');
+    act(() => { void panes.current.source.onInternalLink(999, 0); });
+    await waitFor(() => expect(panes.current.sourceApi.goTo).toHaveBeenLastCalledWith(10, 0, undefined));
+    expect((screen.getByLabelText('跳转页码') as HTMLInputElement).value).toBe('10');
+  });
+
+  it('cancels a superseded in-flight selection translation request',async()=>{
+    let resolveFirst!:(value:{text:string})=>void;
+    let resolveSecond!:(value:{text:string})=>void;
+    mocks.translateText
+      .mockImplementationOnce(()=>new Promise((resolve)=>{resolveFirst=resolve;}))
+      .mockImplementationOnce(()=>new Promise((resolve)=>{resolveSecond=resolve;}));
+    mount();
+    await screen.findByText('select source');
+    act(()=>panes.current.source.onSelect({page:3,rects:[{x:.1,y:.1,w:.1,h:.1}],quote:'first text',side:'source'}));
+    fireEvent.click(screen.getByRole('button',{name:'在侧栏翻译选段'}));
+    await waitFor(()=>expect(mocks.translateText).toHaveBeenCalledTimes(1));
+    const firstRequestId=mocks.translateText.mock.calls[0][1];
+
+    act(()=>panes.current.source.onSelect({page:4,rects:[{x:.2,y:.2,w:.1,h:.1}],quote:'second text',side:'source'}));
+    fireEvent.click(screen.getByRole('button',{name:'翻译选段'}));
+    await waitFor(()=>expect(mocks.translateText).toHaveBeenCalledTimes(2));
+    expect(mocks.aiAction).toHaveBeenCalledWith('cancel',{request_id:firstRequestId});
+
+    await act(async()=>{resolveFirst({text:'旧译文'});resolveSecond({text:'新译文'});await Promise.resolve();});
+    expect(await screen.findByText('新译文')).toBeTruthy();
+    expect(screen.queryByText('旧译文')).toBeNull();
   });
 });

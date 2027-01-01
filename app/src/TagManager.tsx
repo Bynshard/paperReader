@@ -4,6 +4,7 @@ import { Palette, Tag, Trash2 } from "lucide-react";
 import { api } from "./api";
 import { useConfirm } from "./ConfirmDialog";
 import type { Tag as TagType } from "./types";
+import { cleanIpcError } from "./errorHumanizer";
 
 const SWATCHES = ["#256353", "#8158a0", "#366ca0", "#97601f", "#9a4d63", "#4d6b34", "#a63b32", "#6b7076"];
 
@@ -29,15 +30,23 @@ export default function TagManager({ tags, onChanged, onClose, onSelectTag }: { 
 
   const run = async (action: () => Promise<string | void>, done: string) => {
     setBusy(true); setError(""); setMessage("");
-    try { const detail = await action(); await onChanged(); setMessage(detail || done); }
-    catch (e) { setError((e as Error).message); }
-    finally { setBusy(false); }
+    try { const detail = await action(); setMessage(detail || done); }
+    catch (e) { setError(cleanIpcError(e)); }
+    finally {
+      try { await onChanged(); } catch { /* refresh failure must not hide the action result */ }
+      setBusy(false);
+    }
   };
   const save = () => {
     if (!current) return;
+    const value = name.trim();
+    if (!value) { setError("标签名称不能为空"); setMessage(""); return; }
+    const renamed = value !== current.name;
+    const recolored = (color || "") !== (current.color || "");
+    if (!renamed && !recolored) { setError(""); setMessage(""); return; }
     void run(async () => {
-      if (name.trim() && name.trim() !== current.name) await api.tagRename(current.id, name.trim());
-      if ((color || "") !== (current.color || "")) await api.tagSetColor(current.id, color);
+      if (renamed) await api.tagRename(current.id, value);
+      if (recolored) await api.tagSetColor(current.id, color);
     }, "标签已更新");
   };
   const remove = () => {
@@ -87,7 +96,7 @@ export default function TagManager({ tags, onChanged, onClose, onSelectTag }: { 
       </header>
       <div className="tag-manager-body">
         <div className="tag-list">
-          <div className="tag-create"><input aria-label="新标签名称" placeholder="新建标签…" value={newTag} disabled={busy} onChange={(event) => setNewTag(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); create(); } }} /><button className="btn tiny" disabled={busy || !newTag.trim()} onClick={create}>新建</button></div>
+          <div className="tag-create"><input aria-label="新标签名称" placeholder="新建标签…" autoFocus value={newTag} disabled={busy} onChange={(event) => setNewTag(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) { event.preventDefault(); create(); } }} /><button className="btn tiny" disabled={busy || !newTag.trim()} onClick={create}>新建</button></div>
           <input aria-label="筛选标签" placeholder="筛选标签…" value={filter} onChange={(event) => setFilter(event.target.value)} />
           <div className="tag-list-scroll">
             {visible.length === 0 && <p className="muted small">没有匹配的标签。</p>}

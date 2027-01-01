@@ -1,4 +1,5 @@
 import { writeClipboard } from "./clipboard";
+import { cleanIpcError, humanizeAiError } from "./errorHumanizer";
 import { hasOpenDialog } from "./ModalBackdrop";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ComponentType, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import {
@@ -173,6 +174,9 @@ const NOTE_TEMPLATE = "## 一句话总结 (TL;DR)\n\n## 核心问题与动机\n\
 
 /** `1-5, 8` style page ranges accepted by the custom translation option. */
 const PAGE_RANGE_PATTERN = /^\d+(-\d+)?(\s*,\s*\d+(-\d+)?)*$/;
+/** Obvious structural PDF destinations skip bibliography scanning for instant jumps. */
+const STRUCTURAL_DESTINATION_PATTERN = /^(?:fig(?:ure)?|tab(?:le)?|sec(?:tion)?|sub(?:sub)?sec(?:tion)?|ch(?:apter)?|eq(?:uation)?|alg(?:orithm)?|app(?:endix)?|thm|theorem|lem(?:ma)?|prop(?:osition)?|cor(?:ollary)?|def(?:inition)?|page|part|paragraph|item|h?footnote|lst|listing|line)(?:[._:-]|\d|$)/i;
+const CITATION_DESTINATION_HINT = /(?:cite|citation|ref|reference|bibr|bib)/i;
 
 /**
  * Batch G2 landed the export/reveal RPCs on `api` (`VersionTarget` in, typed
@@ -436,12 +440,11 @@ function selectionIdentity(selection: Selection): string {
 }
 
 function selectionTranslationError(error: unknown): string {
-  let text = String((error as Error)?.message ?? error ?? "").trim();
-  text = text.replace(/^Error invoking remote method '[^']+':\s*/i, "").replace(/^Error:\s*/i, "");
-  if (/\b400\b|bad request|模型返回错误|invalid request/i.test(text)) {
-    return `翻译服务拒绝了这次请求：${text}`;
+  const cleaned = cleanIpcError(error, "翻译失败");
+  if (/\b400\b|bad request|模型返回错误|invalid request/i.test(cleaned)) {
+    return `翻译服务拒绝了这次请求：${cleaned}`;
   }
-  return text || "翻译失败";
+  return humanizeAiError(cleaned, "翻译失败");
 }
 
 export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav, initialPage, initialSearch, initialVersionId, jumpId, active = true, onOpenSettings, onAutoTag, registerNoteFlush, desktopActions = true, showIndex = false }: Props) {
@@ -535,6 +538,8 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   // Restored "translated" mode must open on the translated pane, otherwise the
   // narrow single-pane layout would show the source pane and look stuck.
   const [activeSide, setActiveSide] = useState<"source" | "translated">(searchOnTranslatedSide || mode === "translated" ? "translated" : "source");
+  /** Dedicated find target side: survives transient scroll-driven activeSide changes. */
+  const [findSide, setFindSide] = useState<"source" | "translated">(searchOnTranslatedSide || mode === "translated" ? "translated" : "source");
   const [findMatches, setFindMatches] = useState<FindMatch[]>([]);
   const [findIndex, setFindIndex] = useState(0);
   // Batch G3 · C04: the reader opens in fit-width so any paper immediately
@@ -553,11 +558,11 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const [translateThinking, setTranslateThinking] = useState(false);
   /** Batch G3 · C05: auto-translate a 2–1800 character text selection. */
   const [autoTranslateSelection, setAutoTranslateSelection] = useState(() => {
-    try { return localStorage.getItem("moonlight-auto-translate-selection") !== "0"; } catch { return true; }
+    try { return localStorage.getItem("moonlight-auto-translate-selection") === "1"; } catch { return false; }
   });
   useEffect(() => { try { localStorage.setItem("moonlight-auto-translate-selection", autoTranslateSelection ? "1" : "0"); } catch { /* ignore */ } }, [autoTranslateSelection]);
   const [selectionToolbarEnabled, setSelectionToolbarEnabled] = useState(() => {
-    try { return localStorage.getItem("moonlight-selection-toolbar") === "1"; } catch { return false; }
+    try { return localStorage.getItem("moonlight-selection-toolbar") !== "0"; } catch { return true; }
   });
   useEffect(() => { try { localStorage.setItem("moonlight-selection-toolbar", selectionToolbarEnabled ? "1" : "0"); } catch { /* ignore */ } }, [selectionToolbarEnabled]);
   /** Dedupe key of the last auto-translated selection (same text never re-fires). */
@@ -598,8 +603,10 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   /** Batch G8: model presets bound to the Q&A role, loaded from the settings store. */
   const [modelPresets, setModelPresets] = useState<PresetSummary[]>([]);
   const [qaPresetId, setQaPresetId] = useState("")
-  /** Batch G6: label of the model answering questions (settings/preset pill). */
+  /** Batch G6: API chat model override (kept separate from the Codex model). */
   const [chatModel, setChatModel] = useState("");
+  /** Codex account model — never populated with an API model name. */
+  const [codexModel, setCodexModel] = useState("");
   /** Batch G6: null = follow the default (collapsed once a chat history exists). */
   const [digestExpanded, setDigestExpanded] = useState<boolean | null>(null);
   /** Batch G8: style applied to the next annotation and the style switcher. */
@@ -613,6 +620,9 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   /** Mirrors for window-level handlers (attached once, must not go stale). */
   const zenRef = useRef(zenMode); zenRef.current = zenMode;
   const shortcutsRef = useRef(shortcutsOpen); shortcutsRef.current = shortcutsOpen;
+  const findOpenRef = useRef(false);
+  const toolRef = useRef<"select" | "area" | "hand">("select");
+  const navTabRef = useRef<"outline" | "pages" | "figures" | "annotations" | null>(null);
   /** Tablet portrait/narrow layout (vivo Pad 5 Pro: 917dp wide when portrait). */
   const [narrow, setNarrow] = useState(false);
   const [sheetFull, setSheetFull] = useState(false);
@@ -642,8 +652,10 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const [clipboardFallback, setClipboardFallback] = useState<string | null>(null);
   const clipboardFallbackRef = useRef<HTMLTextAreaElement | null>(null);
   const [bibliography, setBibliography] = useState<{ rows: ReferenceEntry[]; active: string[]; side: "source" | "translated" } | null>(null);
+  const [bibliographyQuery, setBibliographyQuery] = useState("");
   const [bibliographyTranslations, setBibliographyTranslations] = useState<Record<string, BibliographyTranslation>>({});
   const [bibliographyMetadata, setBibliographyMetadata] = useState<Record<string, BibliographyMetadataState>>({});
+  const bibliographyMetadataRef = useRef(bibliographyMetadata); bibliographyMetadataRef.current = bibliographyMetadata;
   const annotationSavingRef = useRef(false);
   const annotationTokenRef = useRef(0);
   const previewRequestRef = useRef(0);
@@ -737,7 +749,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const sideWidthRef = useRef(sideWidth); sideWidthRef.current = sideWidth;
   const [sideOpen, setSideOpen] = useState(true);
   const [sideView, setSideView] = useState<"workspace" | "bibliography">("workspace");
-  const [navTab, setNavTab] = useState<"outline" | "pages" | "figures" | null>(null);
+  const [navTab, setNavTab] = useState<"outline" | "pages" | "figures" | "annotations" | null>(null);
   /** First-run guidance banner when a credential / BabelDOC error is actionable. */
   const [settingsHint, setSettingsHint] = useState<{ message: string; tab: "translation" | "ai" } | null>(null);
   const noteSettingsHint = (message: string, task?: "translation") => {
@@ -750,6 +762,9 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const [findQuery, setFindQuery] = useState("");
   const [findPreferredPage, setFindPreferredPage] = useState<number>();
   const [findJump, setFindJump] = useState(0);
+  findOpenRef.current = findOpen;
+  toolRef.current = tool;
+  navTabRef.current = navTab;
   const navigation = useMemo(() => ({ page: initialPage, query: initialSearch, versionId: initialVersionId }),
     [initialPage, initialSearch, initialVersionId, jumpId]);
   const handledNavigation = useRef<typeof navigation>();
@@ -763,13 +778,34 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
 
   useEffect(() => { previewToken.current++; setContextPreview(null); }, [source?.versionId, page, scope, includeHistory, aiQuestion, textRevision]);
 
+  const composerQuestionWithQuote = (raw: string): { question: string; usedSelection: Selection | null } => {
+    const trimmed = raw.trim();
+    const activeSelection = selectionRef.current ?? selection;
+    if (!trimmed || !activeSelection) return { question: raw, usedSelection: null };
+    const quote = (combinedSelectionRef.current?.parts?.join("\n") ?? activeSelection.quote ?? "").trim();
+    if (!quote || trimmed.includes(quote)) return { question: raw, usedSelection: null };
+    const sourcePageOne = activeSelection.side === "translated"
+      ? sourcePageForTranslated(pageMapRef.current, activeSelection.page - 1) + 1
+      : activeSelection.page;
+    return {
+      question: `关于以下选段（第 ${sourcePageOne} 页）：\n“${quote}”\n\n问题：${trimmed}`,
+      usedSelection: activeSelection,
+    };
+  };
+
   const previewContext = async () => {
     const token = ++previewToken.current;
+    const { question: previewQuestion, usedSelection } = composerQuestionWithQuote(aiQuestion);
+    const previewPage = scope === "page"
+      ? usedSelection
+        ? (usedSelection.side === "translated" ? sourcePageForTranslated(pageMapRef.current, usedSelection.page - 1) : usedSelection.page - 1)
+        : page - 1
+      : undefined;
     try {
-      const result = await api.aiAction("preview", { paper_id: paper.id, version_id: source?.versionId, question: aiQuestion, kind: "ask", scope, page: scope === "page" ? page - 1 : undefined, include_history: includeHistory });
+      const result = await api.aiAction("preview", { paper_id: paper.id, version_id: source?.versionId, question: previewQuestion, kind: "ask", scope, page: previewPage, include_history: includeHistory });
       if (token === previewToken.current) setContextPreview(result as typeof contextPreview);
     } catch (e) {
-      if (token === previewToken.current) setAiError((e as Error).message);
+      if (token === previewToken.current) setAiError(humanizeAiError(e));
     }
   };
 
@@ -832,8 +868,8 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       const thinking = typeof prefs.chat_thinking === "boolean" ? prefs.chat_thinking
         : typeof prefs.chatThinking === "boolean" ? prefs.chatThinking : undefined;
       if (thinking !== undefined) setChatThinking(thinking);
-      const model = prefs.model || prefs.chat_model;
-      if (model) setChatModel(model);
+      if (typeof prefs.model === "string" && prefs.model) setCodexModel(prefs.model);
+      setChatModel(typeof prefs.chat_model === "string" ? prefs.chat_model : "");
     }).catch(() => undefined);
     const off = api.onEvent((msg) => {
       if ((msg.event as string) === "ai_delta" && "request_id" in msg && "answer" in msg) {
@@ -851,22 +887,27 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
 
   // Batch G8: the composer's model pill reads the saved presets (never a key).
   useEffect(() => {
-    if (!sideOpen) return;
     let alive = true;
-    void Promise.resolve(api.translationAction?.("status"))
-      .then((state) => {
-        if (!alive || !state || typeof state !== "object") return;
-        const view = state as { presets?: PresetSummary[]; qa_preset_id?: string };
-        if (Array.isArray(view.presets)) setModelPresets(view.presets.filter((preset) => preset && typeof preset.id === "string"));
-        if (typeof view.qa_preset_id === "string" && view.qa_preset_id) setQaPresetId(view.qa_preset_id);
-      })
-      .catch(() => undefined);
-    return () => { alive = false; };
-  }, [sideOpen]);
+    const loadPresets = () => {
+      void Promise.resolve(api.translationAction?.("status"))
+        .then((state) => {
+          if (!alive || !state || typeof state !== "object") return;
+          const view = state as { presets?: PresetSummary[]; qa_preset_id?: string };
+          if (Array.isArray(view.presets)) setModelPresets(view.presets.filter((preset) => preset && typeof preset.id === "string"));
+          if (typeof view.qa_preset_id === "string" && view.qa_preset_id) setQaPresetId(view.qa_preset_id);
+        })
+        .catch(() => undefined);
+    };
+    if (sideOpen) loadPresets();
+    const onFocus = () => { if (sideOpen) loadPresets(); };
+    window.addEventListener("focus", onFocus);
+    return () => { alive = false; window.removeEventListener("focus", onFocus); };
+  }, [sideOpen, active]);
   const chooseQaPreset = (presetId: string) => {
     const previous = qaPresetId;
     setAiProvider("api");
     setQaPresetId(presetId);
+    void Promise.resolve(api.aiAction?.("configure", { provider: "api", model: "" })).catch(() => undefined);
     void Promise.resolve(api.translationAction?.("setRolePreset", { role: "qa", preset_id: presetId }))
       .then((result) => {
         const state = result as { qa_preset_id?: string; error?: string; ok?: boolean } | null;
@@ -874,14 +915,14 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         if (state && typeof state.qa_preset_id === "string") setQaPresetId(state.qa_preset_id);
         onToast("已切换 AI 问答模型");
       })
-      .catch((error) => { setQaPresetId(previous); onToast(`切换模型失败：${(error as Error).message}`); });
+      .catch((error) => { setQaPresetId(previous); onToast(`切换模型失败：${cleanIpcError(error, "切换模型失败")}`); });
   };
   const chooseCodex = () => {
     const previous = aiProvider;
     setAiProvider("codex");
-    void api.aiAction("configure", { provider: "codex", model: chatModel || "" })
+    void api.aiAction("configure", { provider: "codex", model: codexModel || "" })
       .then(() => { onToast("已切换 AI 问答到 Codex 账号额度"); })
-      .catch((error) => { setAiProvider(previous); onToast(`切换问答模型失败：${(error as Error).message}`); });
+      .catch((error) => { setAiProvider(previous); onToast(`切换问答模型失败：${cleanIpcError(error, "切换失败")}`); });
   };
 
   const refreshAiHistory = () => api.aiHistory(paper.id).then(setAiHistory).catch(() => undefined);
@@ -894,16 +935,16 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     });
     if (!ok) return;
     try { await api.aiClear(paper.id); setAiHistory([]); setLive(null); onToast("本篇对话已清空"); }
-    catch (e) { setAiError((e as Error).message); }
+    catch (e) { setAiError(cleanIpcError(e, "清空对话失败")); }
   };
   const deleteExchange = async (chatId: string) => {
     try { await api.aiDelete(chatId); await refreshAiHistory(); }
-    catch (e) { setAiError((e as Error).message); }
+    catch (e) { setAiError(cleanIpcError(e, "删除对话失败")); }
   };
   const reloadAnnotations = async () => { const rows = await api.annotations(paper.id); setAnnotations(rows); return rows; };
   const saveComment = async (id: string, text: string) => {
     try { await api.updateAnnotation(id, { comment: text }); await reloadAnnotations(); setEditingComment(null); onToast("批注已保存"); }
-    catch (e) { onToast(`保存批注失败：${(e as Error).message}`); }
+    catch (e) { onToast(`保存批注失败：${cleanIpcError(e, "保存批注失败")}`); }
   };
   const removeAnnotation = async (annotation: Annotation) => {
     const page = (annotation.source_page ?? annotation.page) + 1;
@@ -924,7 +965,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       onToast("批注已删除");
       return true;
     } catch (e) {
-      onToast(`删除批注失败：${(e as Error).message}`);
+      onToast(`删除批注失败：${cleanIpcError(e, "删除批注失败")}`);
       return false;
     }
   };
@@ -938,11 +979,11 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       "", "## 整篇阅读笔记", "", noteDraft.trim() || "_（暂无笔记）_", "", "## 高亮与批注", "",
     ];
     for (const color of HIGHLIGHT_COLORS) {
-      const rows = annotations.filter((annotation) => annotation.color === color.key).sort((a, b) => a.page - b.page);
+      const rows = annotations.filter((annotation) => annotation.color === color.key).sort((a, b) => (a.source_page ?? a.page) - (b.source_page ?? b.page));
       if (!rows.length) continue;
       lines.push(`### ${color.label}`, "");
       for (const annotation of rows) {
-        lines.push(`- **p.${annotation.page + 1}** “${annotation.quote.replace(/\s*\n\s*/g, " ").slice(0, 500)}”`);
+        lines.push(`- **p.${(annotation.source_page ?? annotation.page) + 1}** “${annotation.quote.replace(/\s*\n\s*/g, " ").slice(0, 500)}”`);
         if (annotation.comment.trim()) lines.push(`  - ${annotation.comment.replace(/\n/g, "\n  - ")}`);
       }
       lines.push("");
@@ -950,7 +991,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     try {
       const result = await api.saveText(`${paper.title.replace(/[\\/:*?"<>|]/g, "_").slice(0, 60)}-精读笔记.md`, lines.join("\n"));
       if (result.saved) onToast("精读笔记已导出");
-    } catch (e) { onToast(`导出失败：${(e as Error).message}`); }
+    } catch (e) { onToast(`导出失败：${cleanIpcError(e, "导出失败")}`); }
   };
 
   const sourceApi = useRef<PaneApi | null>(null);
@@ -1008,10 +1049,17 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     attachmentPositions.current.set(versionId, { page, fraction, mode: targetMode });
     return api.setReadingPosition?.(paper.id, Math.max(0, page - 1), Math.max(0, Math.min(1, fraction)), targetMode, versionId)?.catch(() => undefined);
   };
+  const clampPage = (value: number) => {
+    const total = source?.pages && source.pages > 0 ? source.pages : 0;
+    const numeric = Number.isFinite(value) ? Math.trunc(value) : 1;
+    if (total > 0) return Math.max(1, Math.min(total, numeric));
+    return Math.max(1, numeric);
+  };
   const remember = (p: number, fraction: number, versionId = positionSource.current) => {
+    const nextPage = clampPage(p);
     positionSource.current = versionId;
-    positionRef.current = { page: p, fraction };
-    setPage(p);
+    positionRef.current = { page: nextPage, fraction };
+    setPage(nextPage);
     clearTimeout(persistTimer.current);
     dirtyPosition.current = true;
     persistTimer.current = setTimeout(persistPosition, 250);
@@ -1028,10 +1076,11 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     setHistoryTick((tick) => tick + 1);
   };
   const jumpTo = (p: number, fraction = 0, bbox?: number[], record = true) => {
+    const targetPage = clampPage(p);
     if (record) pushHistory();
-    remember(p, fraction);
-    sourceApi.current?.goTo(p, fraction, bbox);
-    goToTranslated(p, fraction);
+    remember(targetPage, fraction);
+    sourceApi.current?.goTo(targetPage, fraction, bbox);
+    goToTranslated(targetPage, fraction);
   };
   const goBack = () => {
     const previous = historyBack.current.pop();
@@ -1077,6 +1126,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     }
     jumpTo(targetPage, 0, undefined, false);
     if (navigation.query) {
+      setFindSide(useTranslation ? "translated" : "source");
       setFindQuery(navigation.query);
       setFindPreferredPage(targetPage);
       setFindJump((value) => value + 1);
@@ -1231,7 +1281,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         setSource(bytes);
         setNativeText({});
       } catch (e) {
-        if (!cancelled && request === sourceRequest.current) setError(String((e as Error).message || e));
+        if (!cancelled && request === sourceRequest.current) setError(cleanIpcError(e, "打开 PDF 失败"));
       } finally {
         if (!cancelled && request === sourceRequest.current) setLoading(false);
       }
@@ -1254,7 +1304,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         setTranslated(bytes);
         setMode((current) => (restoredMode.current || current !== "source") ? current : "dual");
       }
-    }).catch((error) => { if (active) setTranslationError(String((error as Error).message || error)); });
+    }).catch((error) => { if (active) setTranslationError(cleanIpcError(error, "打开译文失败")); });
     return () => { active = false; };
   }, [paper.id, source?.versionId, translatedVersion?.id, translationRetry]);
 
@@ -1277,7 +1327,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       return true;
     } catch (e) {
       if (request === sourceRequest.current) {
-        const message = String(e);
+        const message = cleanIpcError(e, "打开附件失败");
         setLoading(false);
         onToast(`打开附件失败：${message}`);
         noteSettingsHint(message);
@@ -1380,6 +1430,10 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const beginSelectionTranslation = (selected: Selection, textOverride?: string) => {
     const text = normalizeSelectedText(textOverride ?? selected.quote);
     if (!text) return;
+    const previous = selectionTranslationRef.current;
+    if (previous?.requestId && previous.loading) {
+      void api.aiAction("cancel", { request_id: previous.requestId }).catch(() => undefined);
+    }
     setSideView("workspace");
     setSideOpen(true);
     const requestId = newRequestId();
@@ -1436,6 +1490,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   ) => {
     if (!selected) return;
     chooseActive(side);
+    setActiveAnnotation(null);
     if (options?.append && options?.altHeld) {
       altSelectionActive.current = true;
       const part = normalizeSelectedText(selected.quote);
@@ -1492,11 +1547,17 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     setAnnotationError("");
     setClipboardFallback(null);
     if (selectionTranslationRef.current) {
+      const previous = selectionTranslationRef.current;
+      if (previous.requestId && previous.loading) {
+        void api.aiAction("cancel", { request_id: previous.requestId }).catch(() => undefined);
+      }
       const text = normalizeSelectedText(selected.quote);
       const snapshot: Selection = { ...selected, quote: text };
-      setSelectionTranslation({
+      const resetState: SelectionTranslationState = {
         selection: snapshot, quote: text, loading: false, answer: "", error: "", attempted: false, requestId: null,
-      });
+      };
+      selectionTranslationRef.current = resetState;
+      setSelectionTranslation(resetState);
     }
   };
   const handleSelectionCopy = (event: React.ClipboardEvent<HTMLButtonElement>) => {
@@ -1555,15 +1616,40 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         autoTranslatedSelectionKeyRef.current = `${snapshot.side}:${snapshot.page}:${JSON.stringify(snapshot.rects)}:${spaced}`;
         beginSelectionTranslation(snapshot, spaced);
       } else if (selectionTranslationRef.current) {
-        setSelectionTranslation({
+        const previous = selectionTranslationRef.current;
+        if (previous.requestId && previous.loading) {
+          void api.aiAction("cancel", { request_id: previous.requestId }).catch(() => undefined);
+        }
+        const resetState: SelectionTranslationState = {
           selection: snapshot, quote: spaced, loading: false, answer: "", error: "", attempted: false, requestId: null,
-        });
+        };
+        selectionTranslationRef.current = resetState;
+        setSelectionTranslation(resetState);
       }
     };
     window.addEventListener("keyup", finishAltSelection);
     return () => window.removeEventListener("keyup", finishAltSelection);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoTranslateSelection]);
+  useEffect(() => {
+    if (!active) return;
+    const handleDocumentCopy = (event: ClipboardEvent) => {
+      if (event.defaultPrevented) return;
+      if (isEditableTarget(event.target as HTMLElement | null)) return;
+      const combined = combinedSelectionRef.current;
+      if (!combined) return;
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && panesRef.current && sel.anchorNode && !panesRef.current.contains(sel.anchorNode)) {
+        return;
+      }
+      const text = combined.copyText ?? combined.parts?.join("\n") ?? normalizeSelectedText(combined.quote);
+      if (!text) return;
+      event.preventDefault();
+      event.clipboardData?.setData("text/plain", text);
+    };
+    document.addEventListener("copy", handleDocumentCopy);
+    return () => document.removeEventListener("copy", handleDocumentCopy);
+  }, [active]);
 
   const clampScale = (value: number) => Math.max(0.4, Math.min(4, Number(value.toFixed(3))));
   const zoomTo = (value: number, focal?: { clientX: number; clientY: number }, keepMode = false) => {
@@ -1672,15 +1758,22 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       const target = event.target as HTMLElement | null;
       const typing = isEditableTarget(target);
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
-        event.preventDefault(); setFindOpen(true); setFindFocusRequest((value) => value + 1); return;
+        event.preventDefault(); setFindSide(activePane.current); setFindOpen(true); setFindFocusRequest((value) => value + 1); return;
       }
       if (event.altKey && event.key === "ArrowLeft") { event.preventDefault(); goBack(); return; }
       if (event.altKey && event.key === "ArrowRight") { event.preventDefault(); goForward(); return; }
       if (event.key === "Escape") {
-        // Batch G7: Esc leaves 禅模式 (or the cheat-sheet) before clearing tools.
+        // Dismiss exactly one overlay/tool layer per press.
         if (shortcutsRef.current) { setShortcutsOpen(false); return; }
         if (zenRef.current) { setZenMode(false); setZenPeek(false); return; }
-        setFindOpen(false); setFindMatches([]); setFindIndex(0); setNavTab(null); setTool("select"); setAreaLocked(false); return;
+        if (findOpenRef.current) { setFindOpen(false); setFindMatches([]); setFindIndex(0); return; }
+        if (toolRef.current === "area" || toolRef.current === "hand") {
+          clearTimeout(areaTap.current); areaTap.current = 0;
+          setTool("select"); setAreaLocked(false); setSpaceHand(false); return;
+        }
+        if (combinedSelectionRef.current) { combinedSelectionRef.current = null; setCombinedSelection(null); return; }
+        if (navTabRef.current) { setNavTab(null); return; }
+        return;
       }
       if (typing || !source) return;
       // Batch G7: `?` cheat-sheet (Shift+/), single keys never steal Ctrl combos.
@@ -1710,8 +1803,9 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         if (event.key === "-") { event.preventDefault(); zoomTo(scale / 1.2); return; }
         if (event.key === "0") { event.preventDefault(); setZoomMode("fit-width"); return; }
       }
-      if (event.key === "PageDown" || event.key === "j" || event.key === "J" || event.key === "ArrowDown" && event.shiftKey) { event.preventDefault(); navigate(Math.min(source.pages, page + 1)); }
-      else if (event.key === "PageUp" || event.key === "k" || event.key === "K" || event.key === "ArrowUp" && event.shiftKey) { event.preventDefault(); navigate(Math.max(1, page - 1)); }
+      const plainKey = !event.ctrlKey && !event.metaKey && !event.altKey;
+      if (event.key === "PageDown" || (plainKey && (event.key === "j" || event.key === "J")) || (event.shiftKey && event.key === "ArrowDown")) { event.preventDefault(); navigate(Math.min(source.pages, page + 1)); }
+      else if (event.key === "PageUp" || (plainKey && (event.key === "k" || event.key === "K")) || (event.shiftKey && event.key === "ArrowUp")) { event.preventDefault(); navigate(Math.max(1, page - 1)); }
       else if (event.key === "Home") { event.preventDefault(); navigate(1); }
       else if (event.key === "End") { event.preventDefault(); navigate(source.pages); }
       else if (event.key === "+" || event.key === "=") { event.preventDefault(); zoomTo(scale * 1.2); }
@@ -1748,6 +1842,8 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     if (next === "translated" || next === "dual") goToTranslated(position.page, position.fraction);
     if (next === "source" || next === "dual") sourceApi.current?.goTo(position.page, position.fraction);
     setSelection(null);
+    setAnnotationError("");
+    setClipboardFallback(null);
   };
 
   useEffect(() => { let alive = true; api.listJobs().then((rows) => { const active = rows.find((row) => row.paper_id === paper.id && !["completed", "failed", "cancelled"].includes(row.status)); if (alive && active) setJob({ id: active.id, status: active.status, startedAt: active.created_at || Date.now() }); }).catch(() => undefined); return () => { alive = false; }; }, [paper.id]);
@@ -1785,6 +1881,15 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     window.addEventListener("pointerup", up);
     return () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); };
   }, []);
+  useEffect(() => {
+    const keepPinnedVisible = () => setPinned((current) => current ? {
+      ...current,
+      x: Math.max(8, Math.min(Math.max(8, window.innerWidth - 340), current.x)),
+      y: Math.max(56, Math.min(Math.max(56, window.innerHeight - 220), current.y)),
+    } : current);
+    window.addEventListener("resize", keepPinnedVisible);
+    return () => window.removeEventListener("resize", keepPinnedVisible);
+  }, []);
 
   const startTranslate = async (pages?: string) => {
     setShowTranslateMenu(false);
@@ -1796,7 +1901,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       setJob({ id: job_id, status: "queued", startedAt: Date.now() });
       onToast(pages ? `开始翻译第 ${pages} 页${translateThinking ? "（深度思考）" : ""}` : `开始翻译全文（后台运行，可继续阅读）${translateThinking ? " · 深度思考模式" : ""}`);
     } catch (e) {
-      const message = String((e as Error).message || e);
+      const message = cleanIpcError(e, "无法启动翻译");
       onToast(`无法启动翻译：${message}`);
       noteSettingsHint(message, "translation");
     }
@@ -1840,7 +1945,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       if (result?.canceled || result?.cancelled) return;
       if (result?.saved) onToast(result.download ? "译文 PDF 已开始下载" : result.path ? `译文已另存为：${result.path}` : "译文已另存");
       else onToast("导出失败：请重试，或在桌面端「翻译 ▾ → 导出译文 PDF」中另存");
-    } catch (e) { onToast(`导出失败：${(e as Error).message}`); }
+    } catch (e) { onToast(`导出失败：${cleanIpcError(e, "导出失败")}`); }
   };
   /** Reveal the translated PDF in the OS file manager (desktop only). */
   const revealTranslatedPdf = async () => {
@@ -1851,7 +1956,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     try {
       const result = await run({ paperId: paper.id, kind: "translated", versionId: translated?.versionId });
       if (!result?.ok) onToast(result?.error ?? "无法定位译文文件");
-    } catch (e) { onToast(`无法定位译文文件：${(e as Error).message}`); }
+    } catch (e) { onToast(`无法定位译文文件：${cleanIpcError(e, "无法定位译文文件")}`); }
   };
   /**
    * Batch G8 · C10: 「导出带批注 PDF…」 — the Rust `lopdf` writer bakes every
@@ -1880,7 +1985,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         const count = typeof result.count === "number" ? `（${result.count} 条批注）` : "";
         onToast(result.download ? `带批注 PDF 已开始下载${count}` : result.path ? `带批注 PDF 已另存为：${result.path}${count}` : `带批注 PDF 已导出${count}`);
       } else onToast("导出失败：请重试，或在桌面端查看日志");
-    } catch (e) { onToast(`导出带批注 PDF 失败：${(e as Error).message}`); }
+    } catch (e) { onToast(`导出带批注 PDF 失败：${cleanIpcError(e, "导出失败")}`); }
   };
   /** `⋯ 更多` → 强制 OCR 当前页: re-parse the visible page with OCR and index it. */
   const ocrCurrentPage = async () => {
@@ -1903,7 +2008,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       if (blocks.length) await api.setBlocks(paper.id, versionId, panePage - 1, blocks);
       setTextRevision((value) => value + 1);
       onToast(blocks.length ? (side === "translated" ? `原文第 ${page} 页 OCR 已完成` : `第 ${panePage} 页 OCR 已完成`) : `第 ${panePage} 页没有识别到文字`);
-    } catch (e) { onToast(`OCR 失败：${(e as Error).message}`); }
+    } catch (e) { onToast(`OCR 失败：${cleanIpcError(e, "OCR 失败")}`); }
   };
 
   // Note writes compare the text the editor started from. Metadata changes
@@ -1933,7 +2038,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         if (noteDraftRef.current === text) setNoteState("saved");
         return true;
       } catch (error) {
-        const message = String((error as Error)?.message ?? error);
+        const message = cleanIpcError(error, "保存笔记失败");
         setNoteState("error");
         if (/其他窗口|conflict/i.test(message)) {
           const fresh = await api.getPaper(paper.id).catch(() => null);
@@ -2101,7 +2206,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
           ? { ...current, answer: result.text, loading: false, error: undefined } : current);
       } catch (e) {
         setQuickResult((current) => current && current.requestId === requestId
-          ? { ...current, loading: false, error: String((e as Error).message || e) } : current);
+          ? { ...current, loading: false, error: humanizeAiError(e) } : current);
       } finally {
         if (quickRequest.current === requestId) quickRequest.current = null;
       }
@@ -2116,7 +2221,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         ? { ...current, answer: result.answer || current.answer, sources: result.sources, reasoning: result.reasoning ?? current.reasoning, loading: false, error: undefined } : current);
     } catch (e) {
       setQuickResult((current) => current && current.requestId === requestId
-        ? { ...current, loading: false, error: String((e as Error).message || e) } : current);
+        ? { ...current, loading: false, error: humanizeAiError(e) } : current);
     } finally {
       if (quickRequest.current === requestId) quickRequest.current = null;
     }
@@ -2153,7 +2258,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       } : current);
     } catch (e) {
       setQuickResult((current) => current && current.requestId === requestId
-        ? { ...current, loading: false, error: String((e as Error).message || e) } : current);
+        ? { ...current, loading: false, error: humanizeAiError(e) } : current);
     } finally {
       if (quickRequest.current === requestId) quickRequest.current = null;
     }
@@ -2190,7 +2295,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       setDigest({ ...result, version_id: result.version_id ?? versionId });
       onToast(force ? "结构化导读已重新生成" : "结构化导读已生成并缓存");
     } catch (e) {
-      setAiError(String((e as Error).message || e));
+      setAiError(humanizeAiError(e));
     } finally {
       setDigestBusy(false);
     }
@@ -2242,11 +2347,13 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       }));
     } catch { return []; }
   };
-  const resolveBibliographyMetadata = async (row: ReferenceEntry) => {
+  const resolveBibliographyMetadata = async (row: ReferenceEntry, force = false) => {
     const resolver = (api as unknown as {
       resolveReference?: (input: { text: string; url?: string }) => Promise<ReferenceMetadata>;
     }).resolveReference;
     if (!resolver || !row.text.trim() || row.id.startsWith("pending:")) return;
+    const existing = bibliographyMetadataRef.current[row.id];
+    if (!force && (existing?.metadata || existing?.loading)) return;
     setBibliographyMetadata((current) => ({
       ...current,
       [row.id]: { ...(current[row.id] ?? { metadata: null, error: "" }), loading: true },
@@ -2260,7 +2367,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     } catch (error) {
       setBibliographyMetadata((current) => ({
         ...current,
-        [row.id]: { loading: false, metadata: null, error: String((error as Error)?.message || error || "无法获取摘要") },
+        [row.id]: { loading: false, metadata: null, error: cleanIpcError(error, "无法获取摘要") },
       }));
     }
   };
@@ -2355,7 +2462,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       setSideView("bibliography");
       setSideOpen(true);
       setBibliography({ rows: fallback, active: [fallback[0]!.id], side: "source" });
-      resolveBibliographyMetadata(fallback[0]!);
+      resolveBibliographyMetadata(fallback[0]!, true);
       return true;
     }
     setBibliographyTranslations({});
@@ -2363,7 +2470,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     setSideView("bibliography");
     setSideOpen(true);
     setBibliography({ rows, active: [matches[matches.length - 1].id], side });
-    resolveBibliographyMetadata(matches[matches.length - 1]!);
+    resolveBibliographyMetadata(matches[matches.length - 1]!, true);
     return true;
   };
   const openBibliographyPanel = async (side: "source" | "translated" = activeSide) => {
@@ -2382,32 +2489,37 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   };
   const handleInternalLink = async (side: "source" | "translated", page: number, fraction: number, anchor?: { x: number; y: number }, info?: { page?: number; fraction?: number; name?: string }) => {
     if (info) {
-      const rows = await loadReferenceEntries(side);
-      const match = rows.find((row) => typeof info.name === "string" && info.name
-        ? Array.isArray(row.destinations) && row.destinations.includes(info.name)
-        : row.page === page && Math.abs(referenceFraction(row) - fraction) <= 0.05);
-      if (match) {
-        setBibliographyTranslations({});
-        setBibliographyMetadata({});
-        setSideView("bibliography");
-        setSideOpen(true);
-        setBibliography({ rows, active: [match.id], side });
-        resolveBibliographyMetadata(match);
-        return;
-      }
-      // PDF link annotations often cover the visible `[13]` text. Their
-      // destination name is then the only click target, and publishers use
-      // names such as `cite13`, `ref:13`, or `bib_13` instead of exposing a
-      // separate text-layer event.
-      const citationNumber = typeof info.name === "string"
-        ? info.name.match(/(?:cite|citation|ref|reference|bibr|bib)[^0-9]{0,4}(\d{1,3})/i)?.[1]
-        : undefined;
-      if (citationNumber) {
-        const reference: TextReference = {
-          kind: "citation", label: `[${citationNumber}]`, number: citationNumber,
-          queries: [`[${citationNumber}]`], text: `[${citationNumber}]`, index: 0, length: citationNumber.length + 2,
-        };
-        if (await openBibliographyForReference(reference, side)) return;
+      const isStructuralDestination = typeof info.name === "string"
+        && STRUCTURAL_DESTINATION_PATTERN.test(info.name)
+        && !CITATION_DESTINATION_HINT.test(info.name);
+      if (!isStructuralDestination) {
+        const rows = await loadReferenceEntries(side);
+        const match = rows.find((row) => typeof info.name === "string" && info.name
+          ? Array.isArray(row.destinations) && row.destinations.includes(info.name)
+          : row.page === page && Math.abs(referenceFraction(row) - fraction) <= 0.05);
+        if (match) {
+          setBibliographyTranslations({});
+          setBibliographyMetadata({});
+          setSideView("bibliography");
+          setSideOpen(true);
+          setBibliography({ rows, active: [match.id], side });
+          resolveBibliographyMetadata(match, true);
+          return;
+        }
+        // PDF link annotations often cover the visible `[13]` text. Their
+        // destination name is then the only click target, and publishers use
+        // names such as `cite13`, `ref:13`, or `bib_13` instead of exposing a
+        // separate text-layer event.
+        const citationNumber = typeof info.name === "string"
+          ? info.name.match(/(?:cite|citation|ref|reference|bibr|bib)[^0-9]{0,4}(\d{1,3})/i)?.[1]
+          : undefined;
+        if (citationNumber) {
+          const reference: TextReference = {
+            kind: "citation", label: `[${citationNumber}]`, number: citationNumber,
+            queries: [`[${citationNumber}]`], text: `[${citationNumber}]`, index: 0, length: citationNumber.length + 2,
+          };
+          if (await openBibliographyForReference(reference, side)) return;
+        }
       }
     }
     navigateInternalLink(page, fraction, side);
@@ -2546,8 +2658,8 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const bibliographyView = bibliography && (
     <section className="bibliography-sidebar" role="region" aria-label="参考文献">
       <div className="side-tabs bibliography-switcher">
-        <button onClick={() => { setSideView("workspace"); setTab("ai"); }}><Sparkles size={14} />阅读助手</button>
-        <button onClick={() => { setSideView("workspace"); setTab("notes"); }}><NotebookPen size={14} />笔记</button>
+        <button onClick={() => { clearSelectionTranslation(); setSideView("workspace"); setTab("ai"); }}><Sparkles size={14} />阅读助手</button>
+        <button onClick={() => { clearSelectionTranslation(); setSideView("workspace"); setTab("notes"); }}><NotebookPen size={14} />笔记</button>
         <button className="on" onClick={() => setSideView("bibliography")}><BookOpen size={14} />参考文献</button>
       </div>
       <header className="bibliography-head">
@@ -2558,8 +2670,16 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         <button type="button" className="icon-btn" aria-label="关闭参考文献" onClick={() => { setBibliography(null); setSideView("workspace"); }}><X size={13} /></button>
       </header>
       <p className="bibliography-hint">点击文内引用会在这里获取摘要。条目可定位到参考文献原文，也可以复制或翻译引用。</p>
+      <input type="search" className="bibliography-filter" aria-label="筛选参考文献" placeholder="筛选参考文献…" value={bibliographyQuery} onChange={(event) => setBibliographyQuery(event.target.value)} />
+      {bibliography.rows.some((row) => {
+        const query = bibliographyQuery.trim().toLowerCase();
+        return !query || row.text.toLowerCase().includes(query) || row.number.toLowerCase().includes(query);
+      }) ? null : <p className="muted small bibliography-empty">没有匹配的参考文献。</p>}
       <ol className="bibliography-list">
-        {bibliography.rows.map((row) => {
+        {bibliography.rows.filter((row) => {
+          const query = bibliographyQuery.trim().toLowerCase();
+          return !query || row.text.toLowerCase().includes(query) || row.number.toLowerCase().includes(query);
+        }).map((row) => {
           const translation = bibliographyTranslations[row.id];
           const metadataState = bibliographyMetadata[row.id];
           const metadata = metadataState?.metadata;
@@ -2568,18 +2688,21 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
           const searchLinks = bibliographySearchLinks(row, metadata);
           return (
             <li key={row.id} className={bibliography.active.includes(row.id) ? "on" : ""} aria-current={bibliography.active.includes(row.id) ? "true" : undefined}>
-              <button type="button" className="bibliography-row" onClick={() => { void resolveBibliographyMetadata(row); jumpToBibliographyRow(row); }}>
+              <button type="button" className="bibliography-row" onClick={() => {
+                if (!row.id.startsWith("pending:") && !metadataState?.metadata && !metadataState?.loading) void resolveBibliographyMetadata(row);
+                jumpToBibliographyRow(row);
+              }}>
                 {row.number && <span className="bibliography-number">[{row.number}]</span>}
                 <span className="bibliography-text">{row.text}</span>
               </button>
-              <div className="bibliography-actions">
+              {!row.id.startsWith("pending:") && <div className="bibliography-actions">
                 <button type="button" className="btn tiny" onClick={(event) => { event.stopPropagation(); void copyBibliographyRow(row); }}>复制引用</button>
                 <button type="button" className="btn tiny" disabled={translation?.loading} onClick={(event) => { event.stopPropagation(); void translateBibliographyRow(row); }}>
                   {translation?.loading ? "翻译中…" : translation?.text ? "重新翻译" : "翻译引用"}
                 </button>
-                {!metadataState?.loading && !metadata && !row.id.startsWith("pending:") && <button type="button" className="btn tiny" onClick={(event) => { event.stopPropagation(); void resolveBibliographyMetadata(row); }}>获取摘要</button>}
+                {!metadataState?.loading && !metadata && <button type="button" className="btn tiny" onClick={(event) => { event.stopPropagation(); void resolveBibliographyMetadata(row); }}>获取摘要</button>}
                 {row.url && /^https?:\/\//i.test(row.url) && <a className="bibliography-link" href={row.url} target="_blank" rel="noreferrer" onClick={(event) => event.stopPropagation()}>打开来源</a>}
-              </div>
+              </div>}
               {translation?.error && <p className="bibliography-translation-error" role="alert">{translation.error}</p>}
               {translation?.text && <p className="bibliography-translation"><span>译文</span>{translation.text}</p>}
               {metadataState?.loading && <p className="bibliography-metadata-status">正在获取论文摘要…</p>}
@@ -2623,9 +2746,11 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const saveQuickAsAnnotation = async () => {
     if (!quickResult || !selection || !quickResult.answer.trim()) return;
     const answer = quickResult.answer.trim();
-    await addHighlight("yellow", answer, "highlight");
-    setQuickResult(null);
-    onToast("已存入高亮批注");
+    const saved = await addHighlight("yellow", answer, "highlight");
+    if (saved) {
+      setQuickResult(null);
+      onToast("已存入高亮批注");
+    }
   };
   const saveSelectionTranslationAsAnnotation = async () => {
     const current = selectionTranslationRef.current;
@@ -2704,12 +2829,14 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         setClipboardFallback(null);
         setSelection(null);
         selectionRef.current = null;
+        combinedSelectionRef.current = null;
+        setCombinedSelection(null);
       }
       await reloadAnnotations();
       onToast(extraSlices.length ? "已保存跨页划线" : "已保存划线");
       return true;
     } catch (error) {
-      if (saveToken === annotationTokenRef.current) setAnnotationError(String((error as Error)?.message || error));
+      if (saveToken === annotationTokenRef.current) setAnnotationError(cleanIpcError(error, "保存批注失败"));
       return false;
     } finally {
       annotationSavingRef.current = false;
@@ -2733,7 +2860,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       acceptAppendedNote(fresh);
       onToast("已插入精读笔记");
     } catch (e) {
-      onToast(`插入笔记失败：${(e as Error).message}`);
+      onToast(`插入笔记失败：${cleanIpcError(e, "插入笔记失败")}`);
     }
   };
 
@@ -2741,7 +2868,13 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     if (aiRequest.current) return;
     const submittedQuestion = aiQuestion;
     const questionRevision = aiQuestionRevision.current;
+    let attachedSelection: Selection | null = null;
     let question = explicit ?? aiQuestion;
+    if (kind === "ask" && explicit === undefined) {
+      const built = composerQuestionWithQuote(aiQuestion);
+      question = built.question;
+      attachedSelection = built.usedSelection;
+    }
     if (!question.trim() && kind !== "summary") return;
     if (kind === "summary") question = `总结第 ${page} 页的主要内容，并列出关键结论。`;
     if (kind === "explain" && explicit === undefined && selection) question = `解释这段原文：${selection.quote}`;
@@ -2763,17 +2896,32 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         const blocks = await sourceApi.current.parsePage(page);
         if (blocks.length) { await api.setBlocks(paper.id, source.versionId, page - 1, blocks); setTextRevision((value) => value + 1); }
       }
+      const targetPage = kind === "summary"
+        ? page - 1
+        : kind === "explain" && selection
+          ? (selection.side === "translated" ? sourcePageForTranslated(pageMapRef.current, selection.page - 1) : selection.page - 1)
+          : scope === "page"
+            ? attachedSelection
+              ? (attachedSelection.side === "translated" ? sourcePageForTranslated(pageMapRef.current, attachedSelection.page - 1) : attachedSelection.page - 1)
+              : page - 1
+            : undefined;
       const result = (kind === "translate"
         ? await api.aiRun({ request_id: aiRequest.current!, paper_id: paper.id, question, kind: "translate", version_id: source?.versionId, thinking: chatThinking })
-        : await api.aiRun({ request_id: aiRequest.current!, paper_id: paper.id, question, page: kind === "summary" ? page - 1 : kind === "explain" && selection ? (selection.side === "translated" ? sourcePageForTranslated(pageMapRef.current, selection.page - 1) : selection.page - 1) : scope === "page" ? page - 1 : undefined, scope, include_history: includeHistory, kind, version_id: source?.versionId, thinking: chatThinking })) as { answer: string; sources: Source[]; warnings?: string[]; reasoning?: string };
+        : await api.aiRun({ request_id: aiRequest.current!, paper_id: paper.id, question, page: targetPage, scope, include_history: includeHistory, kind, version_id: source?.versionId, thinking: chatThinking })) as { answer: string; sources: Source[]; warnings?: string[]; reasoning?: string };
       // Keep the streamed reasoning if an older backend omits it in the final
       // payload; `refreshAiHistory` then swaps in the persisted `chats.reasoning`.
       setLive((current) => ({ question, answer: result.answer, sources: result.sources, warnings: result.warnings, reasoning: result.reasoning ?? current?.reasoning }));
       await refreshAiHistory();
       setLive(null);
       if (kind === "ask" && aiQuestionRevision.current === questionRevision && aiQuestion === submittedQuestion) setAiQuestion("");
+      if (attachedSelection && selectionRef.current && selectionIdentity(selectionRef.current) === selectionIdentity(attachedSelection)) {
+        setSelection(null);
+        selectionRef.current = null;
+        combinedSelectionRef.current = null;
+        setCombinedSelection(null);
+      }
     } catch (e) {
-      setAiError(String((e as Error).message || e));
+      setAiError(humanizeAiError(e));
       setLive(null);
     } finally {
       aiRequest.current = null;
@@ -2788,6 +2936,10 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   };
 
   const quoteSelection = () => {
+    if (combinedSelectionRef.current) {
+      quoteCombinedSelection();
+      return;
+    }
     if (!selection) return;
     setAiQuestion(`关于选段“${selection.quote.slice(0, 140)}”：`);
     setTab("ai");
@@ -2800,7 +2952,12 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   const copySelection = async () => {
     const current = selectionRef.current ?? selection;
     if (!current) return;
-    const text = current.area ? (current.areaText || "").trim() : (normalizeSelectedText(current.quote) || current.quote);
+    const combined = !current.area ? combinedSelectionRef.current : null;
+    const text = current.area
+      ? (current.areaText || "").trim()
+      : combined
+        ? (combined.copyText ?? combined.parts?.join("\n") ?? normalizeSelectedText(combined.quote))
+        : (normalizeSelectedText(current.quote) || current.quote);
     if (!text.trim()) return;
     try {
       await writeClipboard(text);
@@ -2813,6 +2970,14 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     } catch {
       setClipboardFallback(text);
       onToast("复制失败，请手动选择复制");
+    }
+  };
+  const copyWithToast = async (text: string, label: string) => {
+    try {
+      await writeClipboard(text);
+      onToast(`已复制${label}`);
+    } catch (e) {
+      onToast(`复制${label}失败：${cleanIpcError(e, "剪贴板不可用")}`);
     }
   };
   /** Region → vision: crop the rendered canvas and ask the multimodal model. */
@@ -2865,8 +3030,36 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
     if (version.id === translatedVersion?.id) goToTranslated(target, fraction);
   };
 
+  const updateActiveAnnotation = async (patch: Partial<Annotation>, successMessage?: string): Promise<boolean> => {
+    const current = activeAnnotation;
+    if (!current) return false;
+    try {
+      await api.updateAnnotation(current.annotation.id, patch);
+      await reloadAnnotations();
+      setActiveAnnotation((value) => value && value.annotation.id === current.annotation.id
+        ? { ...value, annotation: { ...value.annotation, ...patch } }
+        : value);
+      if (successMessage) onToast(successMessage);
+      return true;
+    } catch (error) {
+      onToast(`更新批注失败：${cleanIpcError(error, "更新批注失败")}`);
+      return false;
+    }
+  };
+  const saveActiveAnnotationComment = async () => {
+    const current = activeAnnotation;
+    if (!current) return;
+    try {
+      await api.updateAnnotation(current.annotation.id, { comment: annotationDraft });
+      await reloadAnnotations();
+      setActiveAnnotation(null);
+      onToast("批注已保存");
+    } catch (error) {
+      onToast(`保存批注失败：${cleanIpcError(error, "保存批注失败")}`);
+    }
+  };
   const copyAnswer = async (text: string) => {
-    try { await writeClipboard(text); onToast("回答已复制"); } catch { onToast("复制失败"); }
+    try { await writeClipboard(text); onToast("回答已复制"); } catch (e) { onToast(`复制失败：${cleanIpcError(e, "剪贴板不可用")}`); }
   };
   const saveAnswer = async (text: string, sources: Source[]) => {
     try {
@@ -2876,12 +3069,12 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       const fresh = await api.appendNote(paper.id, `AI 阅读记录\n${text}\n\n原文依据：${sources.map((item) => `[${item.n}] 第 ${item.page + 1} 页 ${item.text}`).join("\n")}`);
       acceptAppendedNote(fresh);
       onToast("回答已保存到笔记");
-    } catch (e) { onToast((e as Error).message); }
+    } catch (e) { onToast(cleanIpcError(e, "保存到笔记失败")); }
   };
   const exportAnswer = async (text: string, sources: Source[]) => {
     try {
       await api.saveText("论文阅读记录.md", `# ${paper.title}\n\n${text}\n\n${sources.map((item) => `[${item.n}] 第 ${item.page + 1} 页：${item.text}`).join("\n")}`);
-    } catch (e) { onToast((e as Error).message); }
+    } catch (e) { onToast(cleanIpcError(e, "导出回答失败")); }
   };
 
   const messages = useMemo(() => [...aiHistory].reverse(), [aiHistory]);
@@ -2938,7 +3131,9 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       if (event.key !== " " || event.repeat || event.isComposing || event.keyCode === 229 ||
         hasOpenDialog()) return;
       if (event.ctrlKey || event.metaKey || event.altKey) return;
-      if (isEditableTarget(event.target as HTMLElement | null)) return;
+      const target = event.target as HTMLElement | null;
+      if (isEditableTarget(target)) return;
+      if (target?.closest?.("button, a, summary, [role='button'], [role='menuitem'], [role='tab']")) return;
       if (!source) return;
       event.preventDefault();
       setSpaceHand(true);
@@ -3014,7 +3209,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
           {noteConflictActions}
           <div className="note-tools">
             <button className="btn tiny" onClick={applyNoteTemplate}>+ 套用精读模板</button>
-            <button className="btn tiny" onClick={() => insertNoteText(`[p.${page}]`)}>+ 引用当前页 p.{page}</button>
+            <button className="btn tiny" onClick={() => { setNotePreview(false); insertNoteText(`[p.${page}]`); }}>+ 引用当前页 p.{page}</button>
           </div>
           <textarea ref={noteArea} className="note-editor" aria-label="整篇阅读笔记" rows={8} value={noteDraft}
             placeholder="边读边写…支持 Markdown，停止输入 600ms 后自动保存"
@@ -3028,9 +3223,11 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
   return (
     <div className={`reader${zenMode ? " zen" : ""}`} data-zen={zenMode ? "true" : "false"} data-rotation={rotation} data-hand={handMode ? "true" : "false"} data-tool={tool}
       onPointerMove={zenMode && zenPeek ? (event) => {
+        if (moreOpen || showTranslateMenu) return;
+        if (event.target instanceof Element && event.target.closest(".floating-layer")) return;
         if (event.target instanceof Element && !event.target.closest(".reader-head, .zen-reveal")) setZenPeek(false);
       } : undefined}
-      onPointerLeave={zenMode && zenPeek ? () => setZenPeek(false) : undefined}>
+      onPointerLeave={zenMode && zenPeek ? () => { if (!moreOpen && !showTranslateMenu) setZenPeek(false); } : undefined}>
       {editing && <PaperEditor paper={paper} onClose={() => setEditing(false)} onSaved={(fresh) => { onChanged(fresh); setEditing(false); }} />}
       {/* Batch G7: 12px top hot-zone reveals the header while in 禅模式. */}
       {zenMode && <button className="zen-reveal" aria-label="显示阅读工具栏" onPointerEnter={() => setZenPeek(true)} onClick={() => setZenPeek(true)} />}
@@ -3082,6 +3279,16 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
                 }
                 setPageInput(String(target));
                 navigate(target);
+              }}
+              onBlur={() => {
+                const raw = pageInput.trim();
+                const target = Number(raw);
+                if (/^\d+$/.test(raw) && Number.isSafeInteger(target) && target >= 1 && target <= source.pages) {
+                  setPageInput(String(target));
+                  if (target !== page) navigate(target);
+                } else {
+                  setPageInput(String(page));
+                }
               }} />
             <span className="muted">/ {source.pages}</span>
             <button className="icon-btn" aria-label="下一页" onClick={() => navigate(Math.min(source.pages, page + 1))}><ChevronRight size={16} /></button>
@@ -3170,15 +3377,18 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
         <span>打开译文失败：{translationError}</span>
         <button className="btn tiny" onClick={() => retryTranslation((value) => value + 1)}>重新打开译文</button>
       </div>}
-      {findOpen && <FindBar key={`${findJump}:${activeSide}:${activeSide === "translated" ? translated?.versionId : source.versionId}`} pane={activeSide === "translated" ? transApi : sourceApi}
+      {findOpen && <FindBar key={`${findJump}:${findSide === "translated" ? translated?.versionId ?? "" : source.versionId}`}
+        side={findSide}
+        onSideChange={mode === "dual" && translated ? setFindSide : undefined}
+        pane={findSide === "translated" ? transApi : sourceApi}
         query={findQuery}
         focusRequest={findFocusRequest}
-        pages={activeSide === "translated" ? translatedPages : undefined}
+        pages={findSide === "translated" ? translatedPages : undefined}
         onQueryChange={(value) => { setFindQuery(value); setFindPreferredPage(undefined); }}
-        preferredPage={activeSide === "translated" && findPreferredPage ? translatedPageNumber(pageMapRef.current, findPreferredPage) ?? undefined : findPreferredPage}
+        preferredPage={findSide === "translated" && findPreferredPage ? translatedPageNumber(pageMapRef.current, findPreferredPage) ?? undefined : findPreferredPage}
         onResults={handleFindResults}
         onJump={(target, bbox) => {
-          if (activeSide === "translated") {
+          if (findSide === "translated") {
             const sourcePage = sourcePageForTranslated(pageMapRef.current, target - 1) + 1;
             remember(sourcePage, 0);
             transApi.current?.goTo(target, 0, bbox);
@@ -3196,13 +3406,15 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
           // DS-18: the translated pane has its own subset pages; the nav must
           // show those (never untranslated source pages) and map a click back
           // to the source page used by the reader cursor.
-          const translatedNav = activeSide === "translated" && !!translatedVersion;
+          const translatedNav = mode === "translated" && !!translatedVersion;
           const navPages = translatedNav ? translatedVersion.pages : source.pages;
           const navCurrent = translatedNav ? (toTranslatedPage(page) ?? 1) : page;
           const navPageLabel = translatedNav ? (target: number) => sourcePageForTranslated(pageMapRef.current, target - 1) + 1 : undefined;
-          return <ReaderNav pane={activeSide === "translated" ? transApi : sourceApi} pages={navPages} current={navCurrent} versionKey={`${activeSide}:${activeSide === "translated" ? translated?.versionId ?? "" : source.versionId}`} pageLabel={navPageLabel} onJump={(target, fraction) => jumpTo(navPageLabel?.(target) ?? target, fraction)}
+          const navSide = translatedNav ? "translated" : "source";
+          return <ReaderNav pane={translatedNav ? transApi : sourceApi} pages={navPages} current={navCurrent} versionKey={`${navSide}:${translatedNav ? translated?.versionId ?? "" : source.versionId}`} pageLabel={navPageLabel} onJump={(target, fraction) => jumpTo(navPageLabel?.(target) ?? target, fraction)}
+          activeTab={navTab} onTabChange={(next) => setNavTab(next)}
           onJumpAnnotation={(annotation) => void goToAnnotation(annotation)}
-          onPin={(target, fraction, src) => setPinned({ page: target, fraction, src, x: Math.max(20, window.innerWidth - 360), y: Math.max(80, window.innerHeight - 280), side: activeSide })}
+          onPin={(target, fraction, src) => setPinned({ page: target, fraction, src, x: Math.max(20, window.innerWidth - 360), y: Math.max(80, window.innerHeight - 280), side: navSide })}
           annotations={annotations}
           onInsertNote={(annotation) => void insertAnnotationNote(annotation)}
           onClose={() => setNavTab(null)} />;
@@ -3261,7 +3473,12 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
           )}
         </div>
 
-        {active && annotationError && <div className="error-box selection-annotation-error" role="alert">{annotationError}</div>}
+        {active && annotationError && (
+          <div className="error-box selection-annotation-error" role="alert">
+            <span>{annotationError}</span>
+            <button type="button" className="icon-btn" aria-label="关闭批注错误" onClick={() => setAnnotationError("")}><X size={13} /></button>
+          </div>
+        )}
         {active && clipboardFallback && (
           <div className="clipboard-fallback">
             <textarea
@@ -3271,20 +3488,21 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
               value={clipboardFallback}
               onFocus={(event) => event.currentTarget.setSelectionRange(event.currentTarget.value.length, event.currentTarget.value.length)}
             />
+            <button type="button" className="icon-btn" aria-label="关闭手动复制" onClick={() => setClipboardFallback(null)}><X size={13} /></button>
           </div>
         )}
-        {active && combinedSelection && !selectionTranslation && (
+        {active && combinedSelection && !selectionTranslation && !(selection && selectionToolbarEnabled) && (
           <div className="combined-selection-actions" role="group" aria-label="合并选段操作">
             <button type="button" className="btn tiny primary" onClick={() => {
               const current = selectionRef.current ?? combinedSelection;
               beginSelectionTranslation(current, combinedSelection.parts?.join(" ") ?? combinedSelection.quote);
             }}>翻译合并选段</button>
-            <button type="button" className="btn tiny" onClick={() => void writeClipboard(combinedSelection.copyText ?? combinedSelection.parts?.join("\n") ?? normalizeSelectedText(combinedSelection.quote))}>复制合并选段</button>
+            <button type="button" className="btn tiny" onClick={() => void copyWithToast(combinedSelection.copyText ?? combinedSelection.parts?.join("\n") ?? normalizeSelectedText(combinedSelection.quote), "合并选段")}>复制合并选段</button>
             <button type="button" className="btn tiny" onClick={quoteCombinedSelection}>引用合并选段提问</button>
           </div>
         )}
         {active && selection && selectionToolbarEnabled && (
-          <FloatingLayer panelRef={selectionToolbarRef} x={selectionToolbarAnchor.x} y={selectionToolbarAnchor.y} placement={selectionToolbarAnchor.placement} anchorRect={selection.anchorRect} boundsTop={56} onClose={quickResult ? undefined : (event) => { if (event?.altKey) return; setSelection(null); setAnnotating(false); }} className="selection-toolbar" label="选区操作">
+          <FloatingLayer panelRef={selectionToolbarRef} x={selectionToolbarAnchor.x} y={selectionToolbarAnchor.y} placement={selectionToolbarAnchor.placement} anchorRect={selection.anchorRect} boundsTop={56} onClose={quickResult ? undefined : (event) => { if (event?.altKey || event?.shiftKey) return; setSelection(null); selectionRef.current = null; combinedSelectionRef.current = null; setCombinedSelection(null); setAnnotating(false); setAnnotationError(""); setClipboardFallback(null); }} className="selection-toolbar" label="选区操作">
             <div className="selection-row">
               {HIGHLIGHT_COLORS.map((color) => {
                 const selected = annotating && draftColor === color.key;
@@ -3320,7 +3538,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
                 <button className="tool tool-labeled" title="引用选段提问" aria-label="引用选段提问" onClick={quoteSelection}><MessageSquareQuote size={14} /><span className="tool-label">引用</span></button>
                 <button className="tool tool-labeled" title="复制选段" aria-label="复制选段" onCopy={handleSelectionCopy} onClick={() => void copySelection()}><Copy size={14} /><span className="tool-label">复制</span></button>
               </>}
-              <button className="tool subtle" aria-label="关闭选区工具" title="关闭选区工具" onClick={() => setSelection(null)}><X size={14} /></button>
+              <button className="tool subtle" aria-label="关闭选区工具" title="关闭选区工具" onClick={() => { setSelection(null); selectionRef.current = null; combinedSelectionRef.current = null; setCombinedSelection(null); setAnnotating(false); setAnnotationError(""); setClipboardFallback(null); }}><X size={14} /></button>
             </div>
             {!selection.area && !annotating && contextualChips(selection.quote).length > 0 && <div className="selection-chips">
               {contextualChips(selection.quote).map((chip) => <button key={chip.label} className="chip-action" onClick={() => void quickAsk("explain", chip.question)}>{chip.label}</button>)}
@@ -3354,7 +3572,12 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
               )}
               {quickResult.imageDataUrl && <img className="quick-image" src={quickResult.imageDataUrl} alt="框选区域截图" />}
               {quickResult.error
-                ? <p role="alert">{quickResult.error}</p>
+                ? <>
+                    <p role="alert">{quickResult.error}</p>
+                    {onOpenSettings && settingsTabForError(quickResult.error) && (
+                      <button type="button" className="btn tiny settings-cta" onClick={() => onOpenSettings(settingsTabForError(quickResult.error)!)}>前往配置 API / 登录 Codex →</button>
+                    )}
+                  </>
                 : quickResult.answer
                   // Batch G3 · C05: render the answer as Markdown so 「公式→LaTeX」
                   // really shows KaTeX and 「表格→MD」 really shows a table.
@@ -3396,28 +3619,28 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
               <button onClick={() => jumpTo(pinned.side === "translated" ? sourcePageForTranslated(pageMapRef.current, pinned.page - 1) + 1 : pinned.page, pinned.fraction)}>跳转</button>
               <button aria-label="关闭钉选" onClick={() => setPinned(null)}><X size={12} /></button>
             </div>
-            <img src={pinned.src} alt={`第 ${pinned.page} 页钉选区域`} />
+            {pinned.src ? <img src={pinned.src} alt={`第 ${pinned.page} 页钉选区域`} /> : <div className="pinned-empty muted small">暂无钉选预览</div>}
           </div>
         )}
 
         {active && activeAnnotation && (
           <FloatingLayer x={activeAnnotation.x} y={activeAnnotation.y} placement="auto" onClose={() => setActiveAnnotation(null)} className="annotation-popover" label="高亮批注">
             <div className="annotation-head"><span className={`color-dot ${activeAnnotation.annotation.color}`} /><span className="small">第 {(activeAnnotation.annotation.source_page ?? activeAnnotation.annotation.page) + 1} 页</span><button className="icon-btn" aria-label="关闭批注" onClick={() => setActiveAnnotation(null)}><X size={13} /></button></div>
-            <p className="annotation-quote">“{activeAnnotation.annotation.quote.slice(0, 160)}…”</p>
+            <p className="annotation-quote">“{activeAnnotation.annotation.quote.slice(0, 160)}{activeAnnotation.annotation.quote.length > 160 ? "…" : ""}”</p>
             <div className="selection-row">
-              {HIGHLIGHT_COLORS.map((color) => <button key={color.key} className={`color-dot ${color.key}`} title={`改为${color.label}（${color.name}）`} aria-label={`改为${color.name}`} onClick={async () => { await api.updateAnnotation(activeAnnotation.annotation.id, { color: color.key }); await reloadAnnotations(); setActiveAnnotation(null); }}><span className="sr-only">{color.name}</span></button>)}
-              <button className="tool" title="跳转到原文" onClick={() => { const annotation = activeAnnotation.annotation; const sourcePage = annotation.source_page ?? annotation.page; setActiveAnnotation(null); remember(sourcePage + 1, annotation.rects[0]?.y ?? 0); if (annotation.version_kind === "translated") { setMode("translated"); chooseActive("translated"); goToTranslated(sourcePage + 1, annotation.rects[0]?.y ?? 0); } else { setMode("source"); chooseActive("source"); sourceApi.current?.goTo(sourcePage + 1, annotation.rects[0]?.y ?? 0); } }}><BookOpen size={14} /><span className="sr-only">跳转</span></button>
+              {HIGHLIGHT_COLORS.map((color) => <button key={color.key} className={`color-dot ${color.key}`} title={`改为${color.label}（${color.name}）`} aria-label={`改为${color.name}`} onClick={() => void updateActiveAnnotation({ color: color.key })}><span className="sr-only">{color.name}</span></button>)}
+              <button className="tool" title="跳转到原文" onClick={() => { const annotation = activeAnnotation.annotation; setActiveAnnotation(null); void goToAnnotation(annotation); }}><BookOpen size={14} /><span className="sr-only">跳转</span></button>
               <button className="tool danger" title="删除高亮" onClick={() => void removeAnnotation(activeAnnotation.annotation)}><Trash2 size={14} /><span className="sr-only">删除</span></button>
             </div>
             <div className="annotation-styles" role="group" aria-label="修改批注样式">
               {ANNOTATION_STYLES.map((style) => <button key={style.key} className={`style-btn ${style.key}${(activeAnnotation.annotation.style ?? "highlight") === style.key ? " on" : ""}`}
                 aria-pressed={(activeAnnotation.annotation.style ?? "highlight") === style.key} aria-label={`改为${style.label}`} title={style.hint}
-                onClick={async () => { await api.updateAnnotation(activeAnnotation.annotation.id, { style: style.key }); await reloadAnnotations(); setActiveAnnotation((current) => current ? { ...current, annotation: { ...current.annotation, style: style.key } } : current); }}><span className="swatch-line" />{style.label}</button>)}
+                onClick={() => void updateActiveAnnotation({ style: style.key })}><span className="swatch-line" />{style.label}</button>)}
             </div>
             <textarea aria-label="高亮批注内容" rows={2} value={annotationDraft} placeholder="补充批注…" onChange={(event) => setAnnotationDraft(event.target.value)} />
             <div className="row-actions">
-              <button className="btn tiny" onClick={async () => { await api.updateAnnotation(activeAnnotation.annotation.id, { comment: annotationDraft }); await reloadAnnotations(); setActiveAnnotation(null); onToast("批注已保存"); }}>保存批注</button>
-              <button className="btn tiny primary" aria-label="插入精读笔记" onClick={() => { const annotation = activeAnnotation.annotation; setActiveAnnotation(null); void insertAnnotationNote({ ...annotation, comment: annotationDraft || annotation.comment }); }}><NotebookPen size={12} />插入精读笔记</button>
+              <button className="btn tiny" onClick={() => void saveActiveAnnotationComment()}>保存批注</button>
+              <button className="btn tiny primary" aria-label="插入精读笔记" onClick={() => { const annotation = activeAnnotation.annotation; setActiveAnnotation(null); void insertAnnotationNote({ ...annotation, comment: annotationDraft }); }}><NotebookPen size={12} />插入精读笔记</button>
             </div>
           </FloatingLayer>
         )}
@@ -3428,6 +3651,12 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
               ? <div className="sheet-grip" aria-hidden="true" onPointerDown={(event) => { sheetDrag.current = { y0: event.clientY }; }} />
               : <div className="side-resizer" role="separator" aria-label="拖动调整侧栏宽度" onPointerDown={() => { dragging.current = true; }} />}
             {sideView === "bibliography" && bibliography ? bibliographyView : <>
+            <div className="side-tabs">
+              <button className={sideView === "workspace" && tab === "ai" && !selectionTranslation ? "on" : ""} onClick={() => { clearSelectionTranslation(); setSideView("workspace"); setTab("ai"); }}><Sparkles size={14} />阅读助手</button>
+              <button className={sideView === "workspace" && tab === "notes" && !selectionTranslation ? "on" : ""} onClick={() => { clearSelectionTranslation(); setSideView("workspace"); setTab("notes"); }}><NotebookPen size={14} />笔记 {annotations.length > 0 && <span className="badge">{annotations.length}</span>}</button>
+              {bibliography && <button className={sideView === "bibliography" ? "on" : ""} onClick={() => { setSideOpen(true); setSideView("bibliography"); }}><BookOpen size={14} />参考文献</button>}
+              {narrow && <button className="icon-btn sheet-toggle" aria-label={sheetFull ? "收起为半屏" : "展开为全屏"} title={sheetFull ? "收起为半屏" : "展开为全屏"} onClick={() => setSheetFull((value) => !value)}>{sheetFull ? <Minimize2 size={15} /> : <Maximize2 size={15} />}</button>}
+            </div>
             {selectionTranslation && sideView === "workspace" && (
               <section className="selection-translation" role="region" aria-label="选段翻译">
                 <header className="selection-translation-head">
@@ -3436,29 +3665,26 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
                 </header>
                 <div className="selection-translation-source" title={selectionTranslation.quote}>{selectionTranslation.quote}</div>
                 <div className="selection-translation-actions">
-                  <button type="button" className="btn tiny" onClick={() => void writeClipboard(selectionTranslation.quote)}>复制原文</button>
+                  <button type="button" className="btn tiny" onClick={() => void copyWithToast(selectionTranslation.quote, "原文")}>复制原文</button>
                   {selectionTranslation.loading && <button type="button" className="btn tiny" aria-label="停止翻译" onClick={stopSelectionTranslation}>停止翻译</button>}
                   <button type="button" className="btn tiny" aria-label="清空译文" onClick={clearSelectionTranslation}>清空译文</button>
                 </div>
                 <div className="selection-translation-result">
                   {selectionTranslation.loading && <p className="muted small">正在翻译…</p>}
                   {selectionTranslation.error && <p role="alert">{selectionTranslation.error}</p>}
+                  {selectionTranslation.error && onOpenSettings && settingsTabForError(selectionTranslation.error) && (
+                    <button type="button" className="btn tiny settings-cta" onClick={() => onOpenSettings(settingsTabForError(selectionTranslation.error)!)}>前往配置 API / 登录 Codex →</button>
+                  )}
                   {selectionTranslation.answer && <p className="selection-translation-answer">{selectionTranslation.answer}</p>}
                 </div>
                 <div className="selection-translation-actions">
                   {!selectionTranslation.loading && !selectionTranslation.attempted && <button type="button" className="btn tiny primary" onClick={() => beginSelectionTranslation(selectionTranslation.selection, selectionTranslation.quote)}>翻译选段</button>}
                   {!selectionTranslation.loading && selectionTranslation.attempted && selectionTranslation.error && <button type="button" className="btn tiny primary" onClick={() => beginSelectionTranslation(selectionTranslation.selection, selectionTranslation.quote)}>重试翻译</button>}
-                  <button type="button" className="btn tiny" disabled={!selectionTranslation.answer || selectionTranslation.loading || !!selectionTranslation.error} onClick={() => void writeClipboard(selectionTranslation.answer)}>复制译文</button>
+                  <button type="button" className="btn tiny" disabled={!selectionTranslation.answer || selectionTranslation.loading || !!selectionTranslation.error} onClick={() => void copyWithToast(selectionTranslation.answer, "译文")}>复制译文</button>
                   <button type="button" className="btn tiny" disabled={!selectionTranslation.answer || selectionTranslation.loading || !!selectionTranslation.error} onClick={() => void saveSelectionTranslationAsAnnotation()}>存入高亮批注</button>
                 </div>
               </section>
             )}
-            <div className="side-tabs">
-              <button className={sideView === "workspace" && tab === "ai" ? "on" : ""} onClick={() => { setSideView("workspace"); setTab("ai"); }}><Sparkles size={14} />阅读助手</button>
-              <button className={sideView === "workspace" && tab === "notes" ? "on" : ""} onClick={() => { setSideView("workspace"); setTab("notes"); }}><NotebookPen size={14} />笔记 {annotations.length > 0 && <span className="badge">{annotations.length}</span>}</button>
-              {bibliography && <button className={sideView === "bibliography" ? "on" : ""} onClick={() => { setSideOpen(true); setSideView("bibliography"); }}><BookOpen size={14} />参考文献</button>}
-              {narrow && <button className="icon-btn sheet-toggle" aria-label={sheetFull ? "收起为半屏" : "展开为全屏"} title={sheetFull ? "收起为半屏" : "展开为全屏"} onClick={() => setSheetFull((value) => !value)}>{sheetFull ? <Minimize2 size={15} /> : <Maximize2 size={15} />}</button>}
-            </div>
 
             {!selectionTranslation && tab === "notes" && (
               <div className="notes">
@@ -3473,7 +3699,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
                   {noteConflictActions}
                   <div className="note-tools">
                     <button className="btn tiny" onClick={applyNoteTemplate}>+ 套用精读模板</button>
-                    <button className="btn tiny" onClick={() => insertNoteText(`[p.${page}]`)}>+ 引用当前页 p.{page}</button>
+                    <button className="btn tiny" onClick={() => { setNotePreview(false); insertNoteText(`[p.${page}]`); }}>+ 引用当前页 p.{page}</button>
                     <button className={notePreview ? "btn tiny on" : "btn tiny"} aria-pressed={notePreview} onClick={() => setNotePreview((value) => !value)}>{notePreview ? "编辑" : "预览"}</button>
                     <button className="btn tiny" onClick={() => void exportReadingNotes()}>导出精读笔记 .md</button>
                   </div>
@@ -3511,7 +3737,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
                       </button>
                     )}
                     <div className="note-meta">
-                      <span>第 {annotation.page + 1} 页</span>
+                      <span>第 {(annotation.source_page ?? annotation.page) + 1} 页</span>
                       <button className="link" onClick={() => void goToAnnotation(annotation)}>跳转</button>
                       <button className="link danger" onClick={() => void removeAnnotation(annotation)}>删除</button>
                     </div>
@@ -3579,13 +3805,13 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
                 </div>
 
                 <div className="composer">
-                  {selection && <div className="quote-bar"><MessageSquareQuote size={13} /><span>引用选段：{selection.quote.slice(0, 60)}{selection.quote.length > 60 ? "…" : ""}</span><button className="icon-btn" aria-label="取消引用" onClick={() => setSelection(null)}><X size={12} /></button></div>}
+                  {selection && <div className="quote-bar"><MessageSquareQuote size={13} /><span>引用选段：{selection.quote.slice(0, 60)}{selection.quote.length > 60 ? "…" : ""}</span><button className="icon-btn" aria-label="取消引用" onClick={() => { setSelection(null); selectionRef.current = null; combinedSelectionRef.current = null; setCombinedSelection(null); setAnnotationError(""); setClipboardFallback(null); }}><X size={12} /></button></div>}
                   <textarea ref={composer} aria-label="论文提问" value={aiQuestion} placeholder="输入关于论文的问题" rows={2}
                     onChange={(event) => { aiQuestionRevision.current += 1; setAiQuestion(event.target.value); }}
                     onKeyDown={(event) => { if (event.key === "Enter" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229 && !event.shiftKey) { event.preventDefault(); void ask("ask"); } }} />
                   <div className="composer-controls">
                     <ModelPresetPicker presets={modelPresets} value={qaPresetId} onChange={chooseQaPreset}
-                      provider={aiProvider} codexModel={chatModel} onSelectCodex={chooseCodex}
+                      provider={aiProvider} codexModel={codexModel} onSelectCodex={desktopActions ? chooseCodex : undefined}
                       onManage={onOpenSettings ? () => onOpenSettings("translation") : undefined} disabled={aiBusy} />
                     <label className={chatThinking ? "thinking-pill on" : "thinking-pill"} title="本轮是否让模型先深度思考（公式与推导更准，首次响应稍慢）">
                       <input type="checkbox" aria-label="本轮深度思考" checked={chatThinking} onChange={(event) => setChatThinking(event.target.checked)} />
@@ -3597,7 +3823,7 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
                     {aiBusy
                       // Both providers can be cancelled; the API backend now
                       // honours aiAction("cancel").
-                      ? <button className="btn tiny" aria-label="停止生成" onClick={() => { if (aiRequest.current) void api.aiAction("cancel", { request_id: aiRequest.current }).catch((e) => setAiError(e.message)); }}><Square size={13} />停止</button>
+                      ? <button className="btn tiny" aria-label="停止生成" onClick={() => { if (aiRequest.current) void api.aiAction("cancel", { request_id: aiRequest.current }).catch((e) => setAiError(cleanIpcError(e, "停止生成失败"))); }}><Square size={13} />停止</button>
                       : <button className="btn primary tiny" aria-label="发送问题" disabled={!aiQuestion.trim()} onClick={() => void ask("ask")}><SendIcon /></button>}
                   </div>
                 </div>
@@ -3648,9 +3874,10 @@ export default function Reader({ paper, onBack, onChanged, onToast, onToggleNav,
       {moreOpen && (
         <FloatingLayer x={moreAnchor.x} y={moreAnchor.y} placement="below" gap={6} boundsTop={FLOATING_BOUNDS_TOP}
           onClose={() => setMoreOpen(false)} className="menu more-tools" label="更多工具菜单" ignore={moreBtnRef}>
-          <button onClick={() => { setMoreOpen(false); setFindOpen(true); }}><Search size={14} />文内查找（Ctrl+F）</button>
+          <button onClick={() => { setMoreOpen(false); setFindSide(activePane.current); setFindOpen(true); setFindFocusRequest((value) => value + 1); }}><Search size={14} />文内查找（Ctrl+F）</button>
           <button className="reader-compact-tool" disabled={!!job} onClick={openTranslateMenu}><Languages size={14} />翻译选项</button>
           <button className="reader-compact-tool" aria-pressed={autoTranslateSelection} onClick={() => { setAutoTranslateSelection((value) => !value); autoTranslatedSelectionKeyRef.current = ""; setMoreOpen(false); }}><Languages size={14} />划词即译</button>
+          <button className="reader-compact-tool" aria-pressed={selectionToolbarEnabled} onClick={() => { setSelectionToolbarEnabled((value) => !value); setMoreOpen(false); }}><PanelRightOpen size={14} />选区工具栏</button>
           <button className="reader-compact-tool" aria-pressed={handMode} onClick={() => { setTool(tool === "hand" ? "select" : "hand"); setMoreOpen(false); }}><Hand size={14} />抓手工具</button>
           <button className="reader-compact-tool" onClick={() => { setRotation((value) => ((value + 90) % 360) as Rotation); setMoreOpen(false); }}><RotateCw size={14} />向右旋转 90°</button>
           <button className="reader-compact-tool" onClick={() => { setZenMode((value) => !value); setMoreOpen(false); }}><Maximize2 size={14} />禅模式</button>

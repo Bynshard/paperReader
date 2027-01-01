@@ -44,6 +44,32 @@ describe('ModelPresetPicker', () => {
     await waitFor(() => expect(document.querySelector('.model-picker')).toBeNull());
   });
 
+  it('switches back from Codex to an API preset, including the currently selected one', async () => {
+    const onChange = vi.fn();
+    render(<ModelPresetPicker presets={presets} value="qa-default" provider="codex" codexModel="gpt-5-codex" onChange={onChange} />);
+    const first = await openMenu();
+    for (const button of first.buttons) {
+      expect(button.getAttribute('aria-pressed')).not.toBe('true');
+    }
+    const flash = first.buttons.find((button) => button.textContent?.includes('DeepSeek Flash'));
+    expect(flash).toBeTruthy();
+    fireEvent.click(flash!);
+    expect(onChange).toHaveBeenCalledWith('translation-default');
+
+    const second = await openMenu();
+    const current = second.buttons.find((button) => button.textContent?.includes('DeepSeek V4 Pro'));
+    expect(current).toBeTruthy();
+    fireEvent.click(current!);
+    expect(onChange).toHaveBeenLastCalledWith('qa-default');
+  });
+
+  it('does not leak an API model name when Codex has no explicit model', () => {
+    render(<ModelPresetPicker presets={presets} value="qa-default" provider="codex" onChange={vi.fn()} />);
+    const pill = screen.getByRole('button', { name: 'AI 问答模型' });
+    expect(pill.textContent).toContain('Codex 账号额度');
+    expect(pill.textContent).not.toContain('deepseek-v4-pro');
+  });
+
   it('opens the advanced preset manager without changing the model', async () => {
     const onChange = vi.fn();
     const onManage = vi.fn();

@@ -32,6 +32,7 @@ type Props = {
 
 const PROVIDER_LABEL: Record<string, string> = {
   deepseek: "DeepSeek",
+  opencode_go: "OpenCode Go",
   openai: "OpenAI",
   custom: "自定义",
 };
@@ -66,7 +67,7 @@ export default function ModelPresetPicker({ presets, value, onChange, onManage, 
       >
         <Sparkles size={12} />
         <span className="model-pill-name">{provider === "codex" ? "Codex 账号额度" : current ? current.name : "默认模型"}</span>
-        {provider === "codex" && codexModel ? <span className="model-pill-id">{codexModel}</span> : current && <span className="model-pill-id">{current.model}</span>}
+        {provider === "codex" ? (codexModel ? <span className="model-pill-id">{codexModel}</span> : null) : current && <span className="model-pill-id">{current.model}</span>}
         <ChevronDown size={12} />
       </button>
       {open && (
@@ -104,12 +105,12 @@ export default function ModelPresetPicker({ presets, value, onChange, onManage, 
           {presets.map((preset) => (
             <button
               key={preset.id}
-              className={preset.id === current?.id ? "model-option on" : "model-option"}
-              aria-pressed={preset.id === current?.id}
+              className={provider !== "codex" && preset.id === current?.id ? "model-option on" : "model-option"}
+              aria-pressed={provider !== "codex" && preset.id === current?.id}
               title={`${preset.name} · ${preset.model}`}
               onClick={() => {
                 setOpen(false);
-                if (preset.id !== current?.id) onChange(preset.id);
+                if (provider === "codex" || preset.id !== current?.id) onChange(preset.id);
               }}
             >
               <span className="model-option-main">
@@ -119,7 +120,7 @@ export default function ModelPresetPicker({ presets, value, onChange, onManage, 
                 </span>
               </span>
               {preset.supports_thinking !== false && <span className="chip">思考</span>}
-              {preset.id === current?.id && <Check size={14} />}
+              {provider !== "codex" && preset.id === current?.id && <Check size={14} />}
             </button>
           ))}
           {onManage && (

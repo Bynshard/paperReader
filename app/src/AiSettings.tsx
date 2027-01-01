@@ -1,5 +1,6 @@
 import {useEffect,useState} from 'react';
 import {api,type AiStatus,type TranslationSettings} from './api';
+import {cleanIpcError} from './errorHumanizer';
 import type {ProviderPreset} from './types';
 
 const PRESET_LABELS:Record<ProviderPreset,string>={deepseek:'DeepSeek 官方（推荐）',opencode_go:'OpenCode Go',openai:'OpenAI 兼容接口',custom:'自定义中转 / 本地模型'};
@@ -8,15 +9,24 @@ const presetLabel=(preset?:string)=>preset==='deepseek'||preset==='opencode_go'|
 export default function AiSettings({ onConfigure }: { onConfigure?: () => void } = {}){
   const [state,setState]=useState<AiStatus|null>(null),[error,setError]=useState(''),[busy,setBusy]=useState(false);
   const [translation,setTranslation]=useState<TranslationSettings|null>(null);
-  const refresh=()=>api.aiStatus().then(setState).catch(e=>setError(e.message));
+  const refresh=async()=>{
+    setError('');
+    try { setState(await api.aiStatus()); }
+    catch(e){ setError(cleanIpcError(e,'读取 AI 状态失败')); }
+    try { setTranslation(await api.translationAction('status') as TranslationSettings); }
+    catch { /* Keep the previous summary when the translation bridge is unavailable. */ }
+  };
   useEffect(()=>{
     void refresh();
-    // The API provider reuses the translation engine's Base URL/key; show it so
-    // an API-only user never wonders why a Codex login area is missing.
-    api.translationAction('status').then(v=>setTranslation(v as TranslationSettings)).catch(()=>undefined);
-    return api.onEvent(msg=>{if((msg.event as string)==='ai_status'){if('error'in msg&&msg.error)setError(String(msg.error));void refresh();}});
+    return api.onEvent(msg=>{
+      if((msg.event as string)==='ai_status'){
+        const reported='error' in msg&&msg.error?cleanIpcError(msg.error):'';
+        void refresh().then(()=>{ if(reported) setError(reported); });
+      }
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   },[]);
-  const action=async(name:string,input?:unknown)=>{setBusy(true);setError('');try{await api.aiAction(name,input);await refresh();}catch(e){setError((e as Error).message);}finally{setBusy(false);}};
+  const action=async(name:string,input?:unknown)=>{setBusy(true);setError('');try{await api.aiAction(name,input);await refresh();}catch(e){setError(cleanIpcError(e,'AI 操作失败'));}finally{setBusy(false);}};
   const limits=[state?.limits?.primary,state?.limits?.secondary].filter(Boolean);
   const provider=state?.provider||'api';
   const qa = translation?.presets?.find((preset) => preset.id === translation.qa_preset_id);
@@ -39,12 +49,11 @@ export default function AiSettings({ onConfigure }: { onConfigure?: () => void }
         <button className="btn" disabled={busy} onClick={()=>void refresh()}>刷新状态</button></div>
       {state?.loginPending&&<p role="status">等待你在浏览器完成认证…</p>}
       {state?.account&&<label>对话模型 <select aria-label="Codex 模型" value={state.model} disabled={busy} onChange={e=>void action('configure',{provider:state.provider,model:e.target.value})}>
-        <option value="">Codex 默认模型</option>{state.models.map(m=><option key={m.id} value={m.id}>{m.name}</option>)}
-      </select></label>}
+        <option value="">Codex 默认模型</option>{state.models.map(m=><option key={m.id} value={m.id}>{m.name}</option>)}</select></label>}
       {limits.map((l,i)=><p className="small" key={i}>额度窗口 {l!.windowDurationMins} 分钟：已用 {l!.usedPercent}% · 重置时间 {new Date(l!.resetsAt*1000).toLocaleString()}</p>)}
       {state?.account&&limits.length===0&&<p className="small muted">服务未返回额度信息，可尝试刷新。</p>}
       <p className="small muted">登录仅用于本软件，退出不会影响 Codex 桌面端。凭据由官方 CLI 管理，不随论文库同步。</p>
     </>}
-    {(error||state?.error)&&<p role="alert">{error||state?.error}</p>}
+    {(error||state?.error)&&<p role="alert" className="error-box">{cleanIpcError(error||state?.error,'AI 状态异常')}</p>}
   </section>;
 }

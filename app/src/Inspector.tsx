@@ -5,6 +5,7 @@ import { useConfirm } from "./ConfirmDialog";
 import { folderRows } from "./folders";
 import type { ReaderJump } from "./App";
 import type { Category, Paper, Version } from "./types";
+import { cleanIpcError } from "./errorHumanizer";
 
 type Props = {
   paper: Paper | null;
@@ -12,6 +13,8 @@ type Props = {
   error?: string;
   categories?: Category[];
   onClose: () => void;
+  /** Explicit user close: bypasses implicit-navigation save guards even on conflict. */
+  onForceClose?: () => void;
   onKeepDraft?: () => void;
   onOpen: (paper: Paper, jump?: ReaderJump) => void;
   registerFlush?: (flush: (() => Promise<boolean>) | null) => void;
@@ -75,7 +78,7 @@ function versionLabel(version: Version) {
 }
 
 /** Single-click paper preview with autosaving in-place editing (no PDF reader required). */
-export default function Inspector({ paper, loading, error, categories = [], onClose, onKeepDraft = onClose, onOpen, registerFlush, onSaved, onToast, canRefreshMetadata = true }: Props) {
+export default function Inspector({ paper, loading, error, categories = [], onClose, onForceClose, onKeepDraft = onClose, onOpen, registerFlush, onSaved, onToast, canRefreshMetadata = true }: Props) {
   const askConfirm = useConfirm();
   const [fields, setFields] = useState<Record<string, string>>({});
   const [tags, setTags] = useState("");
@@ -198,7 +201,7 @@ export default function Inspector({ paper, loading, error, categories = [], onCl
       return true;
     }).catch((error) => {
       if (base.current?.id !== current.id) return false;
-      const message = String((error as Error).message || error);
+      const message = cleanIpcError(error, "保存失败，请稍后重试");
       if (/其他位置修改|别处更新|conflict/i.test(message)) markConflict(true);
       setSaveError(message);
       setSaveState("");
@@ -262,7 +265,7 @@ export default function Inspector({ paper, loading, error, categories = [], onCl
       setSaveError("");
       onSaved(latest);
     } catch (error) {
-      if (selectionRevision.current === request) setSaveError((error as Error).message);
+      if (selectionRevision.current === request) setSaveError(cleanIpcError(error));
     } finally {
       if (selectionRevision.current === request) setFilling(false);
     }
@@ -292,7 +295,7 @@ export default function Inspector({ paper, loading, error, categories = [], onCl
       onSaved(fresh);
       onToast(fresh.updated_fields?.length ? `已补全：${fresh.updated_fields.join("、")}` : "字段已是最新，没有可补全内容");
     } catch (e) {
-      if (currentSelection()) setSaveError((e as Error).message);
+      if (currentSelection()) setSaveError(cleanIpcError(e));
     } finally {
       if (currentSelection()) setFilling(false);
     }
@@ -301,8 +304,9 @@ export default function Inspector({ paper, loading, error, categories = [], onCl
   const close = async () => {
     // Closing the panel must stay possible even when an optimistic-lock
     // conflict blocks saving; the local draft is retained for recovery.
-    await flush().catch(() => false);
-    onClose();
+    const saved = await flush().catch(() => false);
+    if (!saved && onForceClose) onForceClose();
+    else onClose();
   };
   const open = async (version?: Version) => {
     if (!paper || !await flush()) return;

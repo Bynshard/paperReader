@@ -1,7 +1,9 @@
 import ModalBackdrop from "./ModalBackdrop";
-import { useMemo, useState } from "react";
-import { Download, Sparkles, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Download, Minus, Sparkles, X } from "lucide-react";
 import { api } from "./api";
+import { useConfirm } from "./ConfirmDialog";
+import { humanizeAiError } from "./errorHumanizer";
 
 /**
  * FEAT-AI-02: cross-paper synthesis.
@@ -74,16 +76,38 @@ type Props = {
   /** One-based page number; App resolves the paper and opens a reader tab. */
   onOpenPaper: (paperId: string, page: number, versionId?: string) => void;
   onClose: () => void;
+  /** When supplied, the modal is minimised to a dock instead of unmounting. */
+  visible?: boolean;
+  onMinimize?: () => void;
+  onOpenSettings?: (tab: "ai" | "translation") => void;
 };
 
-export default function SynthesisModal({ paperIds, mode = "matrix", onOpenPaper, onClose }: Props) {
+/** A credential/API-Key/Codex problem that should link to the settings pane. */
+const isCredentialError = (raw: unknown) => /credential|api[ _-]?key|codex|\b401\b|unauthori[sz]ed|登录|凭据|密钥|未配置/i.test(String(raw ?? ""));
+
+export default function SynthesisModal({ paperIds, mode = "matrix", onOpenPaper, onClose, visible = true, onMinimize, onOpenSettings }: Props) {
   const [dimensionText, setDimensionText] = useState("");
   const [question, setQuestion] = useState("");
   const [matrix, setMatrix] = useState<SynthesisMatrix | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [status, setStatus] = useState("");
+  const askConfirm = useConfirm();
+  const generation = useRef(0);
   const ask = mode === "ask";
+
+  // A different selection or mode is a brand-new comparison: drop stale results
+  // and ignore any in-flight response from the previous selection.
+  const paperKey = paperIds.join(",");
+  useEffect(() => {
+    generation.current += 1;
+    setMatrix(null);
+    setError("");
+    setStatus("");
+    setLoading(false);
+    setDimensionText("");
+    setQuestion("");
+  }, [paperKey, mode]);
 
   const heading = ask ? "跨论文提问" : "生成对比矩阵";
   const intro = ask
@@ -93,16 +117,33 @@ export default function SynthesisModal({ paperIds, mode = "matrix", onOpenPaper,
 
   const generate = async () => {
     if (!ready) { setError("请输入要跨论文比较的问题"); return; }
+    const run = generation.current + 1;
+    generation.current = run;
     setLoading(true); setError(""); setStatus("");
     try {
       const dimensions = ask ? [question.trim()] : parseDimensions(dimensionText);
       const result = await api.synthesisMatrix(paperIds, dimensions.length ? dimensions : undefined);
+      if (run !== generation.current) return;
       setMatrix(normalizeMatrix(result));
     } catch (e) {
-      setError((e as Error).message || String(e));
+      if (run !== generation.current) return;
+      setError(humanizeAiError(e));
     } finally {
-      setLoading(false);
+      if (run === generation.current) setLoading(false);
     }
+  };
+
+  const requestClose = async () => {
+    if (matrix) {
+      const ok = await askConfirm({
+        title: ask ? "放弃本次跨论文提问？" : "放弃本次对比矩阵？",
+        description: "关闭后，当前的对比结果与编辑内容将丢失。",
+        confirmLabel: "放弃并关闭",
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    onClose();
   };
 
   const editCell = (paperId: string, dimension: string, text: string) => {
@@ -123,19 +164,22 @@ export default function SynthesisModal({ paperIds, mode = "matrix", onOpenPaper,
       const result = await api.saveText(name, body);
       setStatus(result.saved ? `已导出 ${format === "markdown" ? "Markdown" : "CSV"}` : "已取消导出");
     } catch (e) {
-      setError(`导出失败：${(e as Error).message}`);
+      setError(`导出失败：${humanizeAiError(e)}`);
     }
   };
 
   return (
-    <ModalBackdrop onClose={onClose} busy={loading}>
+    <ModalBackdrop onClose={requestClose} busy={loading} visible={visible}>
       <section className="modal synthesis-modal" role="dialog" aria-label={heading} onClick={(event) => event.stopPropagation()}>
         <header className="modal-head">
           <div>
             <h2>{ask ? "💬 跨论文提问" : "📊 生成对比矩阵"}</h2>
             <p className="muted small">{intro}</p>
           </div>
-          <button className="icon-btn" aria-label="关闭跨论文面板" disabled={loading} onClick={onClose}><X size={18} /></button>
+          <div className="modal-head-actions">
+            {onMinimize && <button type="button" className="icon-btn" aria-label="最小化" title="最小化（后台继续）" onClick={onMinimize}><Minus size={18} /></button>}
+            <button className="icon-btn" aria-label="关闭跨论文面板" disabled={loading} onClick={requestClose}><X size={18} /></button>
+          </div>
         </header>
 
         {ask ? (
@@ -164,7 +208,12 @@ export default function SynthesisModal({ paperIds, mode = "matrix", onOpenPaper,
         </div>
 
         {loading && <p className="muted synthesis-loading" role="status">正在聚合跨论文证据并生成表格，可能需要几十秒…</p>}
-        {error && <p className="error-box" role="alert">{error}</p>}
+        {error && <div className="error-box" role="alert">
+          <p>{error}</p>
+          {onOpenSettings && isCredentialError(error) && (
+            <button type="button" className="btn tiny" onClick={() => onOpenSettings("ai")}>前往配置 API / 登录 Codex →</button>
+          )}
+        </div>}
         {status && <p className="small" role="status">{status}</p>}
 
         {matrix && (
@@ -202,7 +251,7 @@ export default function SynthesisModal({ paperIds, mode = "matrix", onOpenPaper,
         )}
 
         <div className="modal-actions">
-          <button className="btn" disabled={loading} onClick={onClose}>关闭</button>
+          <button className="btn" disabled={loading} onClick={requestClose}>关闭</button>
         </div>
       </section>
     </ModalBackdrop>

@@ -2,6 +2,8 @@ import ModalBackdrop from "./ModalBackdrop";
 import { useMemo, useState } from "react";
 import { Check, Sparkles, X } from "lucide-react";
 import { api } from "./api";
+import { useConfirm } from "./ConfirmDialog";
+import { humanizeAiError } from "./errorHumanizer";
 import type { Category, PaperSummary, Tag } from "./types";
 
 /**
@@ -34,7 +36,11 @@ type Props = {
   onApplied: () => Promise<void> | void;
   onClose: () => void;
   onToast?: (message: string) => void;
+  onOpenSettings?: (tab: "ai" | "translation") => void;
 };
+
+/** A credential/API-Key/Codex problem that should link to the settings pane. */
+const isCredentialError = (raw: unknown) => /credential|api[ _-]?key|codex|\b401\b|unauthori[sz]ed|登录|凭据|密钥|未配置/i.test(String(raw ?? ""));
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -96,7 +102,7 @@ export function applyBatches(rows: PlanRow[], goal: OrganizeGoal): { kind: Organ
   return [...groups.values()];
 }
 
-export default function LibraryAgentModal({ paperIds, papers, categories, tags, onApplied, onClose, onToast }: Props) {
+export default function LibraryAgentModal({ paperIds, papers, categories, tags, onApplied, onClose, onToast, onOpenSettings }: Props) {
   const [goal, setGoal] = useState<OrganizeGoal>("categorize");
   const [plan, setPlan] = useState<PlanRow[] | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -106,8 +112,10 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
   /** AGENT-01: ids already written by a previous (possibly partial) apply. */
   const [appliedIds, setAppliedIds] = useState<Set<string>>(new Set());
   const [failures, setFailures] = useState<ApplyFailure[]>([]);
+  const askConfirm = useConfirm();
   const selectedRows = useMemo(() => (plan || []).filter((row) => selected.has(row.paper_id)), [plan, selected]);
   const pendingRows = useMemo(() => selectedRows.filter((row) => !appliedIds.has(row.paper_id)), [selectedRows, appliedIds]);
+  const unappliedRows = useMemo(() => (plan || []).filter((row) => !appliedIds.has(row.paper_id)), [plan, appliedIds]);
   const failedIds = useMemo(() => new Set(failures.flatMap((failure) => failure.ids)), [failures]);
   const busy = loading || applying;
 
@@ -127,14 +135,36 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
       setSelected(new Set(rows.map((row) => row.paper_id)));
       if (!rows.length) setError("模型没有给出任何整理建议，可换一个目标再试。");
     } catch (e) {
-      setError((e as Error).message || String(e));
+      setError(humanizeAiError(e));
     } finally {
       setLoading(false);
     }
   };
 
-  const chooseGoal = (next: OrganizeGoal) => {
+  const requestClose = async () => {
+    if (plan?.length || failures.length) {
+      const ok = await askConfirm({
+        title: "放弃当前整理计划？",
+        description: "未应用的变更预览将丢失。",
+        confirmLabel: "放弃并关闭",
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    onClose();
+  };
+
+  const chooseGoal = async (next: OrganizeGoal) => {
     if (busy || next === goal) return;
+    if (plan?.length) {
+      const ok = await askConfirm({
+        title: "切换整理目标？",
+        description: "当前预览的计划将丢失，切换后需要重新生成计划。",
+        confirmLabel: "切换并重新生成",
+        danger: true,
+      });
+      if (!ok) return;
+    }
     setGoal(next); setPlan(null); setSelected(new Set()); setError(""); setAppliedIds(new Set()); setFailures([]);
   };
 
@@ -228,13 +258,13 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
           for (const id of batch.ids) nextApplied.add(id);
           applied += batch.ids.length;
         } catch (e) {
-          nextFailures.push({ ids: batch.ids, titles: rowsInBatch.map((row) => row.title), message: (e as Error).message || String(e) });
+          nextFailures.push({ ids: batch.ids, titles: rowsInBatch.map((row) => row.title), message: humanizeAiError(e) });
         }
       }
     } catch (e) {
       // Grouping itself failed (e.g. a plan row lacks the goal field): nothing
       // from this pending set was written.
-      nextFailures.push({ ids: applicable.map((row) => row.paper_id), titles: applicable.map((row) => row.title), message: (e as Error).message || String(e) });
+      nextFailures.push({ ids: applicable.map((row) => row.paper_id), titles: applicable.map((row) => row.title), message: humanizeAiError(e) });
     }
 
     if (applied) {
@@ -276,23 +306,33 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
     void apply(rows);
   };
 
-  const allSelected = !!plan?.length && selected.size === plan.length;
+  const allSelected = unappliedRows.length > 0 && unappliedRows.every((row) => selected.has(row.paper_id));
+  const toggleAll = (checked: boolean) => {
+    setSelected((current) => {
+      const next = new Set(current);
+      for (const row of unappliedRows) {
+        if (checked) next.add(row.paper_id);
+        else next.delete(row.paper_id);
+      }
+      return next;
+    });
+  };
 
   return (
-    <ModalBackdrop onClose={onClose} busy={applying || loading}>
+    <ModalBackdrop onClose={requestClose} busy={applying || loading}>
       <section className="modal library-agent-modal" role="dialog" aria-label="整理 Agent" onClick={(event) => event.stopPropagation()}>
         <header className="modal-head">
           <div>
             <h2>🤖 整理 Agent</h2>
             <p className="muted small">先预览变更（Plan），逐条勾选确认后再应用（Apply）；不会静默修改论文库。已选 {paperIds.length} 篇。</p>
           </div>
-          <button className="icon-btn" aria-label="关闭整理 Agent" disabled={applying || loading} onClick={onClose}><X size={18} /></button>
+          <button className="icon-btn" aria-label="关闭整理 Agent" disabled={applying || loading} onClick={requestClose}><X size={18} /></button>
         </header>
 
         <div className="segmented agent-goals" role="group" aria-label="整理目标">
           {GOALS.map((item) => (
             <button type="button" key={item.value} className={goal === item.value ? "on" : ""} aria-pressed={goal === item.value}
-              disabled={busy} onClick={() => chooseGoal(item.value)}>{item.label}</button>
+              disabled={busy} onClick={() => void chooseGoal(item.value)}>{item.label}</button>
           ))}
         </div>
 
@@ -303,7 +343,7 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
           {plan && plan.length > 0 && (
             <label className="agent-select-all">
               <input type="checkbox" aria-label="全选整理建议" checked={allSelected}
-                onChange={(event) => setSelected(event.target.checked ? new Set(plan.map((row) => row.paper_id)) : new Set())} />
+                onChange={(event) => toggleAll(event.target.checked)} />
               全选
             </label>
           )}
@@ -312,6 +352,9 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
         {loading && <p className="muted synthesis-loading" role="status">正在读取论文元数据、导读与现有分类…</p>}
         {error && <div className="error-box" role="alert">
           <p>{error}</p>
+          {onOpenSettings && isCredentialError(error) && (
+            <button type="button" className="btn tiny" onClick={() => onOpenSettings("ai")}>前往配置 API / 登录 Codex →</button>
+          )}
           {failures.length > 0 && <>
             <ul className="agent-failure-list" aria-label="应用失败分组">
               {failures.map((failure) => <li key={failure.ids.join(',')}>{failure.titles.join('、')}：{failure.message}</li>)}
@@ -347,8 +390,8 @@ export default function LibraryAgentModal({ paperIds, papers, categories, tags, 
         )}
 
         <div className="modal-actions">
-          <span className="muted small agent-count">已选 {selected.size} / {plan?.length ?? 0} 条{appliedIds.size ? ` · 已应用 ${appliedIds.size} 条` : ""}</span>
-          <button type="button" className="btn" disabled={applying || loading} onClick={onClose}>取消</button>
+          <span className="muted small agent-count">待应用 {pendingRows.length} 条{appliedIds.size ? ` · 已应用 ${appliedIds.size} 条` : ""}</span>
+          <button type="button" className="btn" disabled={applying || loading} onClick={requestClose}>取消</button>
           <button type="button" className="btn primary" disabled={busy || !pendingRows.length} onClick={() => void apply()}>
             <Check size={14} />{applying ? "正在应用…" : "应用已选变更"}
           </button>

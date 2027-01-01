@@ -151,4 +151,28 @@ describe('Batch E desktop keyboard flow (FEAT-UX-05)', () => {
     fireEvent.keyDown(table, { key: 'Enter' });
     expect(p.onOpen).toHaveBeenCalledWith(p.papers[0]);
   });
+
+  it('Enter on a paper title opens that row instead of jumping up one row', async () => {
+    const p = { ...baseProps([paper(1), paper(2)]), inspectedId: '1' };
+    const table = await mountTable(p);
+    const title = within(table).getByRole('button', { name: 'Paper 2' });
+    fireEvent.keyDown(title, { key: 'Enter' });
+    expect(p.onOpen).toHaveBeenCalledWith(expect.objectContaining({ id: '2' }));
+    expect(p.onInspect).not.toHaveBeenCalled();
+  });
+
+  it('confirms before trashing a row from the more-actions menu', async () => {
+    const p = baseProps([paper(1)]);
+    await mountTable(p);
+    fireEvent.click(screen.getByRole('button', { name: '更多操作 Paper 1' }));
+    fireEvent.click(await screen.findByRole('button', { name: '移到回收站' }));
+    const dialog = await waitFor(() => {
+      const card = document.querySelector('.confirm-card');
+      expect(card).not.toBeNull();
+      return card as HTMLElement;
+    });
+    expect(p.onTrash).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole('button', { name: '移到回收站' }));
+    await waitFor(() => expect(p.onTrash).toHaveBeenCalledWith(expect.objectContaining({ id: '1' })));
+  });
 });

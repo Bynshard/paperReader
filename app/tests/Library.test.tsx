@@ -332,4 +332,35 @@ describe('library editing and batch limits', () => {
     expect((await screen.findByRole<HTMLButtonElement>('button', { name: /整理 Agent.*最多 50 篇/ })).disabled).toBe(true);
     expect(onAgent).not.toHaveBeenCalled();
   });
+  it('confirms before moving selected rows to trash from the batch bar', async () => {
+    const p = { ...props([paper(1), paper(2)]), onTrashMany: vi.fn() };
+    render(<Library {...p} />);
+    fireEvent.click(await screen.findByLabelText('选择当前页论文'));
+    const bar = await screen.findByRole('toolbar', { name: '批量操作' });
+    fireEvent.click(within(bar).getByRole('button', { name: '移到回收站' }));
+    const dialog = await waitFor(() => {
+      const card = document.querySelector('.confirm-card');
+      expect(card).not.toBeNull();
+      return card as HTMLElement;
+    });
+    expect(p.onTrashMany).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole('button', { name: '移到回收站' }));
+    await waitFor(() => expect(p.onTrashMany).toHaveBeenCalledWith(['1', '2']));
+  });
+  it('shows contextual empty states for trash, zero-hit search and errors', async () => {
+    const p = props([]);
+    const { rerender } = render(<Library {...p} trashed />);
+    expect(screen.getByText('回收站是空的')).toBeTruthy();
+    expect(screen.queryByLabelText('新手引导')).toBeNull();
+
+    const onQuery = vi.fn();
+    rerender(<Library {...p} query="missing" onQuery={onQuery} />);
+    fireEvent.click(screen.getByRole('button', { name: '清空搜索' }));
+    expect(onQuery).toHaveBeenCalledWith('');
+
+    const onRetry = vi.fn();
+    rerender(<Library {...p} error="网络连接失败" onRetry={onRetry} />);
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
 });

@@ -29,7 +29,7 @@ const baseComponents:Components={
  */
 type MarkdownNode = { type?: string; value?: string; url?: string; children?: MarkdownNode[] };
 type CitationOptions = { numbers?: number[] };
-const CITATION_RE = /\[(p\.(\d+)|(\d+))\]/g;
+const CITATION_RE = /\[(p\.\s*(\d+)|(\d+))\]/g;
 const SKIP_CHILDREN = new Set(['code', 'inlineCode', 'math', 'inlineMath', 'link', 'linkReference', 'image', 'imageReference', 'html', 'definition']);
 
 function splitCitationText(value: string, numbers: Set<number>): MarkdownNode[] {
@@ -42,8 +42,18 @@ function splitCitationText(value: string, numbers: Set<number>): MarkdownNode[] 
     const sourceNumber = match[3];
     // A page reference always links; a numeric source citation only links when
     // the answer actually carries that source number (matrix dimensions like
-    // `[1]` in prose must stay plain text otherwise).
-    const target = page ? `#p-${page}` : sourceNumber && numbers.has(Number(sourceNumber)) ? `#src-${sourceNumber}` : null;
+    // `[1]` in prose must stay plain text otherwise). Page/source 0 is not a
+    // valid target and stays plain text instead of producing a dead link.
+    let target: string | null = null;
+    if (page) {
+      const pageNumber = Number(page);
+      if (!Number.isFinite(pageNumber) || pageNumber < 1) continue;
+      target = `#p-${pageNumber}`;
+    } else if (sourceNumber) {
+      const sourceIndex = Number(sourceNumber);
+      if (!Number.isFinite(sourceIndex) || sourceIndex < 1 || !numbers.has(sourceIndex)) continue;
+      target = `#src-${sourceIndex}`;
+    }
     if (!target) continue;
     if (match.index > last) out.push({ type: 'text', value: value.slice(last, match.index) });
     out.push({ type: 'link', url: target, children: [{ type: 'text', value: match[0] }] });
@@ -91,7 +101,7 @@ export default memo(function MarkdownAnswer({text,onPageRef,sources,onSourceRef,
       const page=href?.match(/^#p-(\d+)$/);
       if(page){
         const target=Number(page[1]);
-        const label = compactPageRefs && typeof children === "string" ? children.replace(/^\[(p\.\d+)\]$/, "$1") : children;
+        const label = compactPageRefs && typeof children === "string" ? children.replace(/^\[(p\.\s*\d+)\]$/, "$1") : children;
         return onPageRef
           ?<button type="button" className="page-ref" title="跳转到原文对应页" onClick={()=>onPageRef(target)}>{label}</button>
           :<span className="page-ref">{children}</span>;
@@ -103,6 +113,7 @@ export default memo(function MarkdownAnswer({text,onPageRef,sources,onSourceRef,
           ?<button type="button" className="source-ref" title={`查看原文引用 [${n}]`} onClick={()=>onSourceRef(n)}>{children}</button>
           :<span className="source-ref">{children}</span>;
       }
+      if (href?.startsWith("#")) return <a {...props} href={href}>{children}</a>;
       return href?<a {...props} href={href} target="_blank" rel="noopener noreferrer">{children}</a>:<span>{children}</span>;
     },
   }),[onPageRef,onSourceRef,compactPageRefs]);

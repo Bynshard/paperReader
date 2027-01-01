@@ -2,7 +2,7 @@ import ModalBackdrop from "./ModalBackdrop";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Clock, ExternalLink, RotateCcw, Settings, Square, Zap } from "lucide-react";
 import { api } from "./api";
-import { ERROR_ACTION_LABELS, humanizeError, type HumanizedError } from "./errorHumanizer";
+import { ERROR_ACTION_LABELS, humanizeAiError, humanizeError, type HumanizedError } from "./errorHumanizer";
 import type { JobEvent, LibraryJob } from "./types";
 
 const labels: Record<string, string> = { queued: "排队中", preparing: "准备中", parsing: "解析中", translating: "翻译中", typesetting: "排版中", validating: "校验中", cancelling: "正在停止", cancelled: "已停止", completed: "已完成", failed: "失败" };
@@ -34,6 +34,7 @@ export default function TaskCenter({ onClose, onOpen, onOpenSettings, onPickBabe
   const [jobs, setJobs] = useState<LibraryJob[] | null>(null);
   const [actionError, setActionError] = useState("");
   const [listError, setListError] = useState("");
+  const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [liveById, setLiveById] = useState<Record<string, LiveProgress>>({});
   const listRequest = useRef(0);
@@ -41,6 +42,8 @@ export default function TaskCenter({ onClose, onOpen, onOpenSettings, onPickBabe
   const refreshing = useRef(0);
   const pendingStatusRefresh = useRef(false);
   const lastApplied = useRef(0);
+  const listRef = useRef<HTMLDivElement>(null);
+  const retryGuard = useRef<Set<string>>(new Set());
   const refresh = useCallback(async (statusChanged = false) => {
     if (refreshing.current >= (statusChanged ? 2 : 1)) return;
     refreshing.current++;
@@ -55,7 +58,7 @@ export default function TaskCenter({ onClose, onOpen, onOpenSettings, onPickBabe
     } catch (error) {
       if (request <= lastApplied.current) return;
       lastApplied.current = request;
-      setListError(String((error as Error).message || error));
+      setListError(humanizeAiError(error));
     } finally {
       refreshing.current--;
       if (pendingStatusRefresh.current && refreshing.current === 0) {
@@ -91,13 +94,30 @@ export default function TaskCenter({ onClose, onOpen, onOpenSettings, onPickBabe
     return () => { clearInterval(timer); off(); };
   }, [refresh]);
   const act = async (job: JobWithThinking, retry: boolean, thinking?: boolean) => {
+    if (busy) return;
+    // Briefly guard against a double-click re-queuing the same failed job.
+    if (retry) {
+      if (retryGuard.current.has(job.id)) return;
+      retryGuard.current.add(job.id);
+    }
     setBusy(true); setActionError("");
+    if (retry) setNotice("已重新加入翻译队列");
     try {
       if (retry) await api.startTranslate(job.paper_id, job.pages || undefined, job.source_version_id || undefined, typeof thinking === "boolean" ? thinking : job.thinking);
       else await api.cancelJob(job.id);
       await refresh();
-    } catch (e) { setActionError(String((e as Error).message || e)); }
-    finally { setBusy(false); }
+      const list = listRef.current;
+      if (list) {
+        list.scrollTop = 0;
+        try { list.scrollTo?.({ top: 0 }); } catch { /* jsdom does not implement scrolling */ }
+      }
+    } catch (e) {
+      setActionError(humanizeAiError(e));
+      if (retry) setNotice("");
+    } finally {
+      setBusy(false);
+      if (retry) setTimeout(() => retryGuard.current.delete(job.id), 1500);
+    }
   };
   const runHumanAction = (job: JobWithThinking, human: HumanizedError) => {
     switch (human.action) {
@@ -114,18 +134,28 @@ export default function TaskCenter({ onClose, onOpen, onOpenSettings, onPickBabe
         <div><h2>任务中心</h2><p className="muted small">最近 100 条翻译任务{active ? ` · ${active} 个进行中` : ""}。异常退出的任务会标记失败，可在此重试。</p></div>
         <button className="icon-btn" aria-label="关闭任务中心" disabled={!!busy} onClick={onClose}>×</button>
       </header>
-      {(actionError || listError) && <p className="error-box" role="alert">{actionError || listError}</p>}
+      {(actionError || listError) && <div className="error-box" role="alert">
+        <p>{actionError || listError}</p>
+        {listError && <button className="btn tiny" onClick={() => void refresh()}>重新加载</button>}
+      </div>}
+      {notice && <p className="report-box" role="status">{notice}</p>}
       {jobs === null && !listError && <p className="muted" role="status">正在读取翻译任务…</p>}
       {jobs?.length === 0 && !listError && <div className="tag-empty"><Clock size={22} /><p>暂无翻译任务</p></div>}
-      <div className="task-list">
+      <div className="task-list" ref={listRef}>
         {jobs?.map((job) => {
           const running = activeStatuses(job.status);
           const end = running ? Date.now() : job.updated_at ?? job.created_at;
           const elapsed = Math.max(0, Math.round((end - job.created_at) / 1000));
           const thinking = (job as JobWithThinking).thinking === true;
           const live = liveById[job.id];
-          const progress = running && typeof live?.progress === "number" ? Math.max(0, Math.min(100, Math.round(live.progress))) : null;
-          const phase = live?.phase && live.phase !== job.status ? labels[live.phase] || live.phase : "";
+          // Fall back to the fields carried by `listJobs` before any live tick
+          // arrives (a freshly queued job already reports progress/phase).
+          const jobProgress = (job as { progress?: number }).progress;
+          const jobPhase = (job as { phase?: string }).phase;
+          const liveProgress = typeof live?.progress === "number" ? live.progress : jobProgress;
+          const progress = running && typeof liveProgress === "number" ? Math.max(0, Math.min(100, Math.round(liveProgress))) : null;
+          const livePhase = live?.phase || jobPhase;
+          const phase = livePhase && livePhase !== job.status ? labels[livePhase] || livePhase : "";
           const human = job.status === "failed" && job.error ? humanizeError(job.error) : null;
           return <article className={`task-row ${job.status}${human ? " has-human-error" : ""}`} key={job.id}>
             <div className="task-main">

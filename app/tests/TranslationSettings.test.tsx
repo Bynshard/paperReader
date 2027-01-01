@@ -61,6 +61,16 @@ describe('translation API configuration',()=>{
   await waitFor(()=>expect(action).toHaveBeenCalledWith('save',expect.objectContaining({provider_preset:'opencode_go',api_key:''})));
  });
 
+ it('keeps the typed API key when the Base URL is edited',async()=>{
+  action.mockImplementation(async(name:string)=>name==='status'?legacy:{});
+  render(<TranslationSettings/>);
+  const url=await screen.findByLabelText('翻译 API 地址');
+  const key=screen.getByLabelText('翻译 API Key') as HTMLInputElement;
+  fireEvent.change(key,{target:{value:'draft-secret-key'}});
+  fireEvent.change(url,{target:{value:'https://changed.example/v1'}});
+  expect(key.value).toBe('draft-secret-key');
+ });
+
  it('keeps a legacy third-party endpoint untouched and marks it as custom',async()=>{
   action.mockImplementation(async(name:string)=>name==='status'?legacy:{});
   render(<TranslationSettings/>);

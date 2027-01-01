@@ -93,7 +93,7 @@ describe('identifier import',()=>{
     expect(await screen.findByText('已复制日志')).toBeTruthy();
   });
 
-  it.each(['关闭', '关闭标识符导入', 'Escape'])('allows %s during import and shows the result after reopening', async (action) => {
+  it('blocks closing while an import is running and resets stale state when reopened', async () => {
     let finish!: (result: {status: string; error: string}) => void;
     importIdentifier.mockClear().mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
     const onClose = vi.fn();
@@ -103,20 +103,21 @@ describe('identifier import',()=>{
     fireEvent.change(screen.getByLabelText('DOI 或 arXiv ID'), {target: {value: 'https://arxiv.org/abs/2505.11329'}});
     fireEvent.click(screen.getByRole('button', {name: '开始导入'}));
 
-    if (action === 'Escape') fireEvent.keyDown(window, {key: 'Escape'});
-    else fireEvent.click(screen.getByRole('button', {name: action}));
+    expect(screen.getByRole<HTMLButtonElement>('button', {name: '关闭'}).disabled).toBe(true);
+    expect(screen.getByRole<HTMLButtonElement>('button', {name: '关闭标识符导入'}).disabled).toBe(true);
+    fireEvent.keyDown(window, {key: 'Escape'});
+    expect(onClose).not.toHaveBeenCalled();
+
+    await act(async () => { finish({status: 'error', error: 'arXiv 元数据超时'}); });
+    expect(screen.getByRole('alert').textContent).toBe('arXiv 元数据超时');
+    fireEvent.click(screen.getByRole('button', {name: '关闭'}));
     expect(onClose).toHaveBeenCalledOnce();
     view.rerender(dialog(false));
     expect(screen.queryByLabelText('DOI 或 arXiv ID')).toBeNull();
 
     view.rerender(dialog(true));
-    const submit = screen.getByRole<HTMLButtonElement>('button', {name: '导入中…'});
-    expect(submit.disabled).toBe(true);
-    view.rerender(dialog(false));
-    await act(async () => { finish({status: 'error', error: 'arXiv 元数据超时'}); });
-
-    view.rerender(dialog(true));
-    expect(screen.getByRole('alert').textContent).toBe('arXiv 元数据超时');
+    expect((screen.getByLabelText('DOI 或 arXiv ID') as HTMLInputElement).value).toBe('');
+    expect(screen.queryByRole('alert')).toBeNull();
     expect(importIdentifier).toHaveBeenCalledOnce();
   });
 });

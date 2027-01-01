@@ -1,8 +1,8 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import TagManager from '../src/TagManager';
-const {tagRename,tagSetColor,tagDelete}=vi.hoisted(()=>({tagRename:vi.fn(),tagSetColor:vi.fn(),tagDelete:vi.fn()}));
-vi.mock('../src/api',()=>({api:{tagRename,tagSetColor,tagDelete}}));
+const {tagRename,tagSetColor,tagDelete,tagCreate}=vi.hoisted(()=>({tagRename:vi.fn(),tagSetColor:vi.fn(),tagDelete:vi.fn(),tagCreate:vi.fn()}));
+vi.mock('../src/api',()=>({api:{tagRename,tagSetColor,tagDelete,tagCreate}}));
 const tags=[{id:'t1',name:'KV Cache',color:'#256353'},{id:'t2',name:'量化',color:null}];
 beforeEach(()=>vi.clearAllMocks());
 describe('tag management',()=>{
@@ -47,5 +47,35 @@ describe('tag management',()=>{
     fireEvent.click(screen.getByText('KV Cache'));
     fireEvent.click(screen.getByRole('button',{name:'查看该标签论文'}));
     expect(select).toHaveBeenCalledWith('KV Cache');
+  });
+  it('focuses the new-tag input instead of the destructive bulk delete button on open', () => {
+    render(<TagManager tags={tags} onChanged={vi.fn().mockResolvedValue(undefined)} onClose={vi.fn()}/>);
+    const input = screen.getByLabelText('新标签名称');
+    expect(document.activeElement).toBe(input);
+    expect(document.activeElement).not.toBe(screen.getByRole('button', { name: '全部删除' }));
+  });
+  it('ignores Enter while an IME composition is active and creates on normal Enter', async () => {
+    tagCreate.mockResolvedValue({ id: 't3', name: '新标签', color: null });
+    const changed = vi.fn().mockResolvedValue(undefined);
+    render(<TagManager tags={tags} onChanged={changed} onClose={vi.fn()}/>);
+    const input = screen.getByLabelText('新标签名称');
+    fireEvent.change(input, { target: { value: '新标签' } });
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 });
+    expect(tagCreate).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(tagCreate).toHaveBeenCalledWith('新标签'));
+    await waitFor(() => expect(changed).toHaveBeenCalled());
+  });
+  it('does not toast 标签已更新 when the name is empty or unchanged', () => {
+    render(<TagManager tags={tags} onChanged={vi.fn().mockResolvedValue(undefined)} onClose={vi.fn()}/>);
+    fireEvent.click(screen.getByText('量化'));
+    fireEvent.click(screen.getByRole('button', { name: '保存标签' }));
+    expect(screen.queryByText('标签已更新')).toBeNull();
+    expect(tagRename).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText('标签名称'), { target: { value: '   ' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存标签' }));
+    expect(screen.getByText('标签名称不能为空')).toBeTruthy();
+    expect(tagRename).not.toHaveBeenCalled();
   });
 });

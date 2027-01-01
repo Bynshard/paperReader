@@ -1,5 +1,5 @@
 import ModalBackdrop from "./ModalBackdrop";
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Cloud, Copy, CopyCheck, DatabaseBackup, Languages, LibraryBig, Sparkles, Tablet, X } from "lucide-react";
 import AiSettings from "./AiSettings";
 import BackupSettings from "./BackupSettings";
@@ -10,6 +10,7 @@ import TranslationSettings from "./TranslationSettings";
 import BrowserConnectorSettings from "./BrowserConnectorSettings";
 import { THEME_CYCLE, THEME_MODE_HINTS, THEME_MODE_LABELS, useTheme } from "./theme";
 import { api } from "./api";
+import { useConfirm } from "./ConfirmDialog";
 import type { AppInfo, Paper, ProviderPreset } from "./types";
 
 export type TabKey = "general" | "translation" | "ai" | "cloud" | "backup" | "tablet";
@@ -69,10 +70,53 @@ function presetLabel(preset?: string): string {
 }
 
 export default function SettingsModal({ info, onClose, onChanged, onOpenPaper, initialTab, desktopActions = true }: { info: AppInfo | null; onClose: () => void; onChanged: () => void; onOpenPaper?: (paper: Paper) => void; initialTab?: TabKey; desktopActions?: boolean }) {
+  const askConfirm = useConfirm();
   const [desktopTab, setTab] = useState<TabKey>(initialTab ?? "general");
   const tab = desktopActions ? desktopTab : "general";
+  const [dirty, setDirty] = useState(false);
+  const [childBusy, setChildBusy] = useState(false);
+  const lastInitialTab = useRef<TabKey | undefined>(initialTab);
   const [duplicates, setDuplicates] = useState(false);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const handleDirtyChange = useCallback((value: boolean) => setDirty(value), []);
+  const handleBusyChange = useCallback((value: boolean) => setChildBusy(value), []);
+  // Keep the active tab in sync when App requests another settings pane, but
+  // never discard an in-progress edit silently.
+  useEffect(() => {
+    if (initialTab === lastInitialTab.current) return;
+    lastInitialTab.current = initialTab;
+    if (initialTab && !dirty) setTab(initialTab);
+  }, [initialTab, dirty]);
+  const requestClose = async () => {
+    if (childBusy) return;
+    if (dirty) {
+      const ok = await askConfirm({
+        title: "放弃未保存的修改？",
+        description: "当前设置页有尚未保存的修改，关闭后将丢失。",
+        confirmLabel: "放弃修改",
+        cancelLabel: "继续编辑",
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    onClose();
+  };
+  const switchTab = async (next: TabKey) => {
+    if (next === tab || childBusy) return;
+    if (dirty) {
+      const ok = await askConfirm({
+        title: "切换设置页并放弃修改？",
+        description: "当前设置页有尚未保存的修改，切换后这些修改将丢失。",
+        confirmLabel: "切换并放弃",
+        cancelLabel: "继续编辑",
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    setDirty(false);
+    setChildBusy(false);
+    setTab(next);
+  };
   // 「通用与论文库」要显示刚保存的模型/凭据：保存后立刻重新拉一次 app_info，
   // 而不是等下一次打开弹窗（C03 实时摘要）。
   const [liveInfo, setLiveInfo] = useState<AppInfo | null>(info);
@@ -89,16 +133,16 @@ export default function SettingsModal({ info, onClose, onChanged, onOpenPaper, i
     catch { setCopyState("failed"); }
   };
   return (
-    <ModalBackdrop onClose={onClose}>
+    <ModalBackdrop onClose={() => void requestClose()} busy={childBusy}>
       <section className="modal settings-modal" role="dialog" aria-modal="true" onClick={(event) => event.stopPropagation()} aria-label="设置与状态">
         <header className="modal-head">
           <h2>设置与状态</h2>
-          <button className="icon-btn" aria-label="关闭设置" onClick={onClose}><X size={18} /></button>
+          <button className="icon-btn" aria-label="关闭设置" disabled={childBusy} onClick={() => void requestClose()}><X size={18} /></button>
         </header>
         <div className="settings-body">
           <nav className="settings-nav" aria-label="设置分类">
             {TABS.filter((item) => desktopActions || item.key === "general").map((item) => (
-              <button key={item.key} className={tab === item.key ? "on" : ""} aria-current={tab === item.key ? "page" : undefined} onClick={() => setTab(item.key)}>
+              <button key={item.key} className={tab === item.key ? "on" : ""} aria-current={tab === item.key ? "page" : undefined} onClick={() => void switchTab(item.key)}>
                 {item.icon}<span>{item.label}</span>
               </button>
             ))}
@@ -152,11 +196,11 @@ export default function SettingsModal({ info, onClose, onChanged, onOpenPaper, i
                 </section></> : <p className="muted small">目录和标签管理、模型配置、云同步与备份可在桌面端使用。</p>}
               </section>
             )}
-            {tab === "translation" && <TranslationSettings onChanged={refreshInfo} />}
-            {tab === "ai" && <AiSettings onConfigure={() => setTab("translation")} />}
-            {tab === "cloud" && <CloudSync onChanged={onChanged} />}
-            {tab === "backup" && <BackupSettings />}
-            {tab === "tablet" && <LanPairing />}
+            {tab === "translation" && <TranslationSettings onChanged={refreshInfo} onDirtyChange={handleDirtyChange} onBusyChange={handleBusyChange} />}
+            {tab === "ai" && <AiSettings onConfigure={() => void switchTab("translation")} />}
+            {tab === "cloud" && <CloudSync onChanged={onChanged} onDirtyChange={handleDirtyChange} onBusyChange={handleBusyChange} />}
+            {tab === "backup" && <BackupSettings onBusyChange={handleBusyChange} />}
+            {tab === "tablet" && <LanPairing onDirtyChange={handleDirtyChange} onBusyChange={handleBusyChange} />}
           </div>
         </div>
         {duplicates && <DuplicateFinder onChanged={onChanged} onClose={() => setDuplicates(false)} onOpen={(paper) => { setDuplicates(false); onOpenPaper?.(paper); }} />}

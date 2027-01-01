@@ -6,6 +6,7 @@ import { api } from './api';
 import { isPaperDrag, readPaperDragData } from './drag';
 import { tagColor } from './PaperTable';
 import type { Tag } from './types';
+import { cleanIpcError } from './errorHumanizer';
 
 const TAG_COLORS = ['#f7ce4b', '#6fce93', '#64b2f2', '#ea7f77', '#8158a0', '#366ca0', '#97601f', '#4d6b34'];
 
@@ -28,7 +29,7 @@ export default function TaxonomyList({ items, selected, onSelect, label, onDropP
   const run = (task: Promise<unknown>) => {
     setError("");
     void task.then(() => onChanged?.()).catch((failure) => {
-      const message = String((failure as Error).message || failure);
+      const message = cleanIpcError(failure);
       setError(message);
       onError?.(message);
     });
@@ -68,7 +69,7 @@ export default function TaxonomyList({ items, selected, onSelect, label, onDropP
       {editing ? <div className="taxonomy-editor">
         <input aria-label="标签名称" autoFocus value={editing.text}
           onChange={(event) => setEditing({ ...editing, text: event.target.value })}
-          onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); saveRename(); } }} />
+          onKeyDown={(event) => { if (event.key === "Enter" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) { event.preventDefault(); saveRename(); } }} />
         <div className="row-actions"><button className="btn tiny primary" onClick={saveRename}>保存</button><button className="btn tiny" onClick={() => setEditing(null)}>取消</button></div>
       </div> : <>
         <button onClick={() => setEditing({ item: menu.item, text: menu.item.name })}>重命名标签</button>

@@ -5,6 +5,7 @@ import { api } from "./api";
 import { useConfirm } from "./ConfirmDialog";
 import { folderRows } from "./folders";
 import type { Category, Paper, Tag } from "./types";
+import { cleanIpcError } from "./errorHumanizer";
 
 const TEXT_FIELDS = ["title", "authors", "year", "venue", "volume", "issue", "pages", "doi", "arxiv"] as const;
 const TEXT_LABELS: Record<(typeof TEXT_FIELDS)[number], string> = { title: "标题", authors: "作者", year: "年份", venue: "期刊或会议", volume: "卷", issue: "期", pages: "页码", doi: "DOI", arxiv: "arXiv" };
@@ -55,7 +56,7 @@ export default function PaperEditor({ paper, onSaved, onClose, desktopActions = 
   latest.current = { revision, fields, tags, ids, dirty, saving: latest.current.saving };
 
   useEffect(() => {
-    api.taxonomy().then((data) => { setTaxonomy(data.categories); setKnownTags(data.tags); }).catch((e) => setError(e.message));
+    api.taxonomy().then((data) => { setTaxonomy(data.categories); setKnownTags(data.tags); }).catch((e) => setError(cleanIpcError(e)));
   }, []);
 
   const rows = useMemo(() => folderRows(taxonomy), [taxonomy]);
@@ -132,7 +133,7 @@ export default function PaperEditor({ paper, onSaved, onClose, desktopActions = 
       }
       setFillMessage(fresh.updated_fields?.length ? `已补全：${fresh.updated_fields.join("、")}（${fresh.metadata_source}）` : "字段已是最新，没有可补全内容");
     } catch (e) {
-      setError((e as Error).message);
+      setError(cleanIpcError(e));
     } finally {
       setFilling(false);
     }
@@ -158,7 +159,7 @@ export default function PaperEditor({ paper, onSaved, onClose, desktopActions = 
       onSaved(fresh);
       return true;
     } catch (e) {
-      setError((e as Error).message);
+      setError(cleanIpcError(e));
       return false;
     } finally {
       latest.current.saving = false;
@@ -188,7 +189,7 @@ export default function PaperEditor({ paper, onSaved, onClose, desktopActions = 
       setDirty(true);
       setCategory("");
     } catch (e) {
-      setError((e as Error).message);
+      setError(cleanIpcError(e));
     } finally {
       setBusy(false);
     }
@@ -262,7 +263,14 @@ export default function PaperEditor({ paper, onSaved, onClose, desktopActions = 
             ))}
           </div>
           {desktopActions && <div className="pill-create">
-            <input aria-label="新分类" value={category} onChange={(e) => setCategory(e.target.value)} placeholder="新建分类" />
+            <input aria-label="新分类" value={category} onChange={(e) => setCategory(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) {
+                  e.preventDefault();
+                  if (!busy && category.trim()) void create();
+                }
+              }}
+              placeholder="新建分类" />
             <button type="button" className="btn tiny" disabled={busy || !category.trim()} onClick={() => void create()}><Plus size={13} />新建</button>
           </div>}
         </fieldset>

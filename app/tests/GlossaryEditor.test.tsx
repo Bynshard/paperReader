@@ -26,17 +26,17 @@ it('round-trips quoted line breaks in an exported translation', () => {
 });
 
 describe('GlossaryEditor loading', () => {
-  it('starts collapsed, loads terms from the bridge on expand and shows the count', async () => {
+  it('starts collapsed, preloads terms on mount and shows a truthful count', async () => {
     render(<GlossaryEditor />);
-    expect(api.glossary).not.toHaveBeenCalled();
+    // Terms preload on mount so the collapsed header already shows the real count.
+    expect(await screen.findByText('2 条')).toBeTruthy();
+    expect(api.glossary).toHaveBeenCalledTimes(1);
     expect(screen.queryByLabelText('第 1 条术语原文')).toBeNull();
 
     openEditor();
     expect(await screen.findByDisplayValue('Attention')).toBeTruthy();
-    expect(api.glossary).toHaveBeenCalledTimes(1);
     expect((screen.getByLabelText('第 2 条术语译法') as HTMLInputElement).value).toBe('轨迹采样');
     expect((screen.getByLabelText('启用第 1 条术语') as HTMLInputElement).checked).toBe(true);
-    expect(screen.getByText('2 条')).toBeTruthy();
   });
 
   it('surfaces a load error without breaking the pane', async () => {

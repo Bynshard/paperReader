@@ -82,12 +82,12 @@ describe('SynthesisModal matrix (FEAT-AI-02)', () => {
     expect(body).toContain('"样本少, 未开源 [p.7]"');
   });
 
-  it('shows backend errors and leaves the modal closable', async () => {
+  it('shows humanized credential errors and leaves the modal closable', async () => {
     mocks.synthesisMatrix.mockRejectedValueOnce(new Error('未配置模型网关'));
     const onClose = vi.fn();
     render(<SynthesisModal paperIds={['p1', 'p2']} onOpenPaper={vi.fn()} onClose={onClose} />);
     fireEvent.click(screen.getByRole('button', { name: '生成矩阵' }));
-    expect((await screen.findByRole('alert')).textContent).toContain('未配置模型网关');
+    expect((await screen.findByRole('alert')).textContent).toContain('API Key');
     fireEvent.click(screen.getByRole('button', { name: '关闭' }));
     expect(onClose).toHaveBeenCalled();
   });

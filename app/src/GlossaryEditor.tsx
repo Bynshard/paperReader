@@ -1,10 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { CheckCircle2, ChevronDown, ChevronRight, Download, Loader2, Plus, Trash2, Upload, Wand2 } from "lucide-react";
 import { api, type GlossaryTerm } from "./api";
+import { cleanIpcError } from "./errorHumanizer";
 import "./glossary.css";
 
 /** A single editable glossary row (all fields are strings so inputs stay controlled). */
-export type GlossaryRow = { source: string; target: string; domain: string; enabled: boolean };
+export type GlossaryRow = { id?: string; source: string; target: string; domain: string; enabled: boolean };
+type EditorRow = GlossaryRow & { id: string };
+let rowSeq = 0;
+const nextRowId = () => `glossary-row-${++rowSeq}`;
+const makeRow = (row: Omit<GlossaryRow, "id"> & { id?: string }): EditorRow => ({ ...row, id: row.id ?? nextRowId() });
 
 /**
  * Small curated AI / CS terminology preset (FEAT-UX-03). These are the terms the
@@ -139,7 +144,7 @@ export function glossaryToCsv(terms: GlossaryTerm[]): string {
 }
 
 /** Merge incoming terms into existing rows, skipping sources that already exist. */
-function mergeRows(rows: GlossaryRow[], incoming: GlossaryTerm[]): { rows: GlossaryRow[]; added: number; skipped: number } {
+function mergeRows(rows: EditorRow[], incoming: GlossaryTerm[]): { rows: EditorRow[]; added: number; skipped: number } {
   const existing = new Set(rows.map((row) => row.source.trim().toLowerCase()).filter(Boolean));
   const next = [...rows];
   let added = 0;
@@ -148,20 +153,22 @@ function mergeRows(rows: GlossaryRow[], incoming: GlossaryTerm[]): { rows: Gloss
     const key = term.source.toLowerCase();
     if (existing.has(key)) { skipped += 1; continue; }
     existing.add(key);
-    next.push({ source: term.source, target: term.target, domain: term.domain ?? "", enabled: term.enabled !== false });
+    next.push(makeRow({ source: term.source, target: term.target, domain: term.domain ?? "", enabled: term.enabled !== false }));
     added += 1;
   }
   return { rows: next, added, skipped };
 }
 
-const toRows = (terms: GlossaryTerm[]): GlossaryRow[] =>
-  normalizeGlossaryTerms(terms).map((term) => ({ source: term.source, target: term.target, domain: term.domain ?? "", enabled: term.enabled !== false }));
+const toRows = (terms: GlossaryTerm[]): EditorRow[] =>
+  normalizeGlossaryTerms(terms).map((term) => makeRow({ source: term.source, target: term.target, domain: term.domain ?? "", enabled: term.enabled !== false }));
 
 export type GlossaryEditorProps = {
   /** Start expanded (defaults to collapsed so the translation pane stays tidy). */
   defaultOpen?: boolean;
   /** Optional callback so the parent pane can show a term count / dirty state. */
   onCountChange?: (count: number) => void;
+  onDirtyChange?: (dirty: boolean) => void;
+  onBusyChange?: (busy: boolean) => void;
 };
 
 /**
@@ -169,18 +176,22 @@ export type GlossaryEditorProps = {
  * Loads via `api.glossary()`, persists via `api.saveGlossary(terms)`; CSV
  * import/export and the AI/CS preset are entirely client-side.
  */
-export default function GlossaryEditor({ defaultOpen = false, onCountChange }: GlossaryEditorProps) {
+export default function GlossaryEditor({ defaultOpen = false, onCountChange, onDirtyChange, onBusyChange }: GlossaryEditorProps) {
   const [open, setOpen] = useState(defaultOpen);
   const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [rows, setRows] = useState<GlossaryRow[]>([]);
+  const [dirty, setDirty] = useState(false);
+  const [rows, setRows] = useState<EditorRow[]>([]);
   const [error, setError] = useState("");
+  const [warning, setWarning] = useState("");
   const [message, setMessage] = useState("");
   const fileRef = useRef<HTMLInputElement | null>(null);
   const loadStarted = useRef(false);
 
   useEffect(() => { onCountChange?.(rows.length); }, [rows.length, onCountChange]);
+  useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
+  useEffect(() => { onBusyChange?.(saving); }, [saving, onBusyChange]);
 
   const load = async () => {
     if (loadStarted.current || loaded) return;
@@ -192,19 +203,31 @@ export default function GlossaryEditor({ defaultOpen = false, onCountChange }: G
       const result = await api.glossary();
       setRows(toRows(result?.terms ?? []));
       setLoaded(true);
+      setDirty(false);
     } catch (reason) {
-      setError((reason as Error).message || "加载术语表失败");
+      setError(cleanIpcError(reason, "加载术语表失败"));
     } finally {
       loadStarted.current = false;
       setLoading(false);
     }
   };
 
-  // `defaultOpen` mounts the editor expanded, so load immediately in that case.
+  // Preload on mount so the collapsed header shows a truthful count.
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   useEffect(() => {
     if (open) void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+
+  const markDirty = () => {
+    setDirty(true);
+    setError("");
+    setMessage("");
+    setWarning("");
+  };
 
   const toggleOpen = () => {
     const next = !open;
@@ -212,20 +235,23 @@ export default function GlossaryEditor({ defaultOpen = false, onCountChange }: G
     if (next) void load();
   };
 
-  const updateRow = (index: number, field: "source" | "target" | "domain", value: string) =>
+  const updateRow = (index: number, field: "source" | "target" | "domain", value: string) => {
+    markDirty();
     setRows((current) => current.map((row, rowIndex) => (rowIndex === index ? { ...row, [field]: value } : row)));
+  };
 
-  const toggleRow = (index: number) =>
+  const toggleRow = (index: number) => {
+    markDirty();
     setRows((current) => current.map((row, rowIndex) => (rowIndex === index ? { ...row, enabled: !row.enabled } : row)));
+  };
 
   const addRow = () => {
-    setMessage("");
-    setError("");
-    setRows((current) => [...current, { source: "", target: "", domain: "", enabled: true }]);
+    markDirty();
+    setRows((current) => [...current, makeRow({ source: "", target: "", domain: "", enabled: true })]);
   };
 
   const removeRow = (index: number) => {
-    setMessage("");
+    markDirty();
     setRows((current) => current.filter((_, rowIndex) => rowIndex !== index));
   };
 
@@ -234,26 +260,46 @@ export default function GlossaryEditor({ defaultOpen = false, onCountChange }: G
     setSaving(true);
     setError("");
     setMessage("");
+    setWarning("");
     const terms = normalizeGlossaryTerms(rows);
     if (!terms.length && rows.some((row) => row.source.trim() || row.target.trim())) {
       setSaving(false);
       setError("请至少填写一条完整的术语，或删除未完成的条目");
       return;
     }
+    const seen = new Set<string>();
+    let incomplete = 0;
+    let duplicates = 0;
+    for (const row of rows) {
+      const source = row.source.trim();
+      const target = row.target.trim();
+      if ((source || target) && (!source || !target)) { incomplete += 1; continue; }
+      if (!source || !target) continue;
+      const key = source.toLowerCase();
+      if (seen.has(key)) { duplicates += 1; continue; }
+      seen.add(key);
+    }
+    if (incomplete || duplicates) {
+      const parts: string[] = [];
+      if (incomplete) parts.push(`${incomplete} 条未填写完整的术语`);
+      if (duplicates) parts.push(`${duplicates} 条原文重复的术语`);
+      setWarning(`保存时已跳过 ${parts.join("、")}；请检查是否需要补全或合并。`);
+    }
     try {
       const result = await api.saveGlossary(terms);
       setRows(toRows(terms));
       setMessage(`已保存 ${result?.count ?? terms.length} 条术语`);
       setLoaded(true);
+      setDirty(false);
     } catch (reason) {
-      setError((reason as Error).message || "保存术语表失败");
+      setError(cleanIpcError(reason, "保存术语表失败"));
     } finally {
       setSaving(false);
     }
   };
 
   const importPresets = () => {
-    setError("");
+    markDirty();
     const merged = mergeRows(rows, AI_CS_PRESET_TERMS);
     setRows(merged.rows);
     setMessage(merged.skipped
@@ -271,6 +317,7 @@ export default function GlossaryEditor({ defaultOpen = false, onCountChange }: G
   const importCsv = async (file: File) => {
     setError("");
     setMessage("");
+    setWarning("");
     try {
       const parsed = parseGlossaryCsv(await readFile(file));
       if (!parsed.length) {
@@ -279,11 +326,12 @@ export default function GlossaryEditor({ defaultOpen = false, onCountChange }: G
       }
       const merged = mergeRows(rows, parsed);
       setRows(merged.rows);
+      setDirty(true);
       setMessage(merged.skipped
         ? `已导入 ${merged.added} 条术语（跳过 ${merged.skipped} 条重复）；点击「保存术语表」生效`
         : `已导入 ${merged.added} 条术语；点击「保存术语表」生效`);
     } catch (reason) {
-      setError((reason as Error).message || "导入 CSV 失败");
+      setError(cleanIpcError(reason, "导入 CSV 失败"));
     }
   };
 
@@ -292,8 +340,8 @@ export default function GlossaryEditor({ defaultOpen = false, onCountChange }: G
     try {
       const result = await api.saveText("glossary.csv", glossaryToCsv(rows)) as { saved?: boolean };
       if (result.saved) setMessage(`已导出 ${normalizeGlossaryTerms(rows).length} 条术语 CSV`);
-    } catch {
-      setError("当前环境不支持下载 CSV，请检查桌面客户端权限");
+    } catch (reason) {
+      setError(cleanIpcError(reason, "当前环境不支持下载 CSV，请检查桌面客户端权限"));
     }
   };
 
@@ -339,7 +387,7 @@ export default function GlossaryEditor({ defaultOpen = false, onCountChange }: G
                 <span>原文</span><span>译法</span><span>领域（可选）</span><span>启用</span><span />
               </li>
               {rows.map((row, index) => (
-                <li className="glossary-row" key={index}>
+                <li className="glossary-row" key={row.id}>
                   <input aria-label={`第 ${index + 1} 条术语原文`} placeholder="Attention" value={row.source} onChange={(event) => updateRow(index, "source", event.target.value)} />
                   <input aria-label={`第 ${index + 1} 条术语译法`} placeholder="注意力机制" value={row.target} onChange={(event) => updateRow(index, "target", event.target.value)} />
                   <input aria-label={`第 ${index + 1} 条术语领域`} placeholder="AI/CS" value={row.domain} onChange={(event) => updateRow(index, "domain", event.target.value)} />
@@ -351,6 +399,7 @@ export default function GlossaryEditor({ defaultOpen = false, onCountChange }: G
               ))}
             </ul>
           )}
+          {warning && <p className="report-box" role="status">{warning}</p>}
           {message && <p className="report-box" role="status">{message}</p>}
           {error && <p className="error-box" role="alert">{error}</p>}
         </div>
